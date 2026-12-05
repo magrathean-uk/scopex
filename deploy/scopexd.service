@@ -1,0 +1,30 @@
+[Unit]
+Description=Scopex authorisation and transparency server
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=scopexd
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/scopexd
+LoadCredential=log.key:/etc/scopexd/log.key
+Environment=SCOPEXD_LOG_KEY_FILE=%d/log.key
+EnvironmentFile=-/etc/scopexd/scopexd.env
+ExecStart=/usr/local/bin/scopexd -config /etc/scopexd/config.json
+Restart=on-failure
+TimeoutStopSec=35s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

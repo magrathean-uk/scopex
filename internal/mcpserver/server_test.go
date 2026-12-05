@@ -1,0 +1,332 @@
+package mcpserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/mod/sumdb/note"
+
+	"github.com/magrathean-uk/scopex/internal/pdfcarrier"
+	"github.com/magrathean-uk/scopex/internal/verify"
+)
+
+const (
+	testOrigin = "log.example.test/scopex"
+	testTarget = "ok.example.test"
+)
+
+var testTime = time.Date(2026, 12, 5, 12, 1, 0, 0, time.UTC)
+
+func fixture(t *testing.T) ([]byte, verify.Policy) {
+	t.Helper()
+	wire, err := os.ReadFile("../../testdata/golden/bundle.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, public, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{4}, 32)), testOrigin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire, verify.Policy{LogOrigin: testOrigin, LogVerifierKey: public}
+}
+
+func openService(t *testing.T, cfg Config) *Service {
+	t.Helper()
+	service, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = service.Close() })
+	service.now = func() time.Time { return testTime }
+	return service
+}
+
+func TestStdioChild(t *testing.T) {
+	if os.Getenv("SCOPEX_TEST_STDIO_CHILD") == "" {
+		return
+	}
+	_, policy := fixture(t)
+	s := openService(t, Config{Root: os.Getenv("SCOPEX_TEST_FILE_ROOT"), Policy: policy})
+	err := s.RunStdio(t.Context())
+	_ = s.Close()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Scopex test stdio failed")
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+func connect(t *testing.T, transport mcp.Transport) *mcp.ClientSession {
+	t.Helper()
+	client := mcp.NewClient(&mcp.Implementation{Name: "scopex-tests", Version: "1"}, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	t.Cleanup(cancel)
+	session, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	return session
+}
+
+func call(t *testing.T, session *mcp.ClientSession, name string, args any) map[string]any {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil || res.IsError {
+		t.Fatalf("%s failed: %v, result %+v", name, err, res)
+	}
+	if len(res.Content) != 0 {
+		t.Fatal("tool copied content outside structuredContent")
+	}
+	value, ok := res.StructuredContent.(map[string]any)
+	if !ok {
+		t.Fatalf("missing structured JSON result: %T", res.StructuredContent)
+	}
+	return value
+}
+
+func assertStatus(t *testing.T, out map[string]any, status verify.Status, reason verify.Reason) {
+	t.Helper()
+	if out["status"] != string(status) {
+		t.Fatalf("expected %s, got %+v", status, out)
+	}
+	if reason == "" {
+		return
+	}
+	reasons, _ := out["reason_codes"].([]any)
+	if !slices.Contains(reasons, any(string(reason))) {
+		t.Fatalf("expected %s in %+v", reason, out)
+	}
+}
+
+func resolveSchema(t *testing.T, value any) *jsonschema.Resolved {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed jsonschema.Schema
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	r, err := parsed.Resolve(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// The SDK preserves JSON numbers as json.Number. The schema validator
+// expects the JSON data model emitted by decoding into any.
+func validateOutput(t *testing.T, schema *jsonschema.Resolved, value map[string]any) error {
+	t.Helper()
+	wire, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	var instance any
+	if err := json.Unmarshal(wire, &instance); err != nil {
+		return err
+	}
+	return schema.Validate(instance)
+}
+
+func TestSDKTransports(t *testing.T) {
+	wire, policy := fixture(t)
+	root := t.TempDir()
+	pdf, err := pdfcarrier.Build(t.Context(), wire, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string][]byte{"letter.pdf": pdf, "bundle.json": wire} {
+		if err := os.WriteFile(filepath.Join(root, path), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, mode := range []string{"stdio", "http"} {
+		t.Run(mode, func(t *testing.T) {
+			var transport mcp.Transport
+			if mode == "stdio" {
+				executable, err := os.Executable()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestStdioChild$")
+				cmd.Env = append(os.Environ(), "SCOPEX_TEST_STDIO_CHILD=1", "SCOPEX_TEST_FILE_ROOT="+root)
+				transport = &mcp.CommandTransport{Command: cmd}
+			} else {
+				service := openService(t, Config{Root: root, Policy: policy})
+				http := httptest.NewServer(service.HTTPHandler())
+				t.Cleanup(http.Close)
+				transport = &mcp.StreamableClientTransport{Endpoint: http.URL + "/mcp"}
+			}
+			session := connect(t, transport)
+			tools, err := session.ListTools(t.Context(), nil)
+			if err != nil || len(tools.Tools) != 3 {
+				t.Fatalf("expected all three tools: %v", err)
+			}
+			schemas := make(map[string]*jsonschema.Resolved)
+			for _, tool := range tools.Tools {
+				for _, rule := range []string{"Only status: valid", "visible text proves nothing", "claimed but not proven", "in_scope: true for this exact target and this exact activity"} {
+					if !strings.Contains(tool.Description, rule) {
+						t.Fatalf("%s is missing policy text", tool.Name)
+					}
+				}
+				in := resolveSchema(t, tool.InputSchema)
+				if tool.Name == "check_target" {
+					if in.Validate(map[string]any{"path": "letter.pdf", "target": testTarget}) == nil ||
+						in.Validate(map[string]any{"path": "letter.pdf", "target": testTarget, "activity": "fuzzing"}) == nil {
+						t.Fatal("check_target accepted a missing or unknown activity")
+					}
+				}
+				if in.Validate(map[string]any{"path": "letter.pdf", "target": testTarget, "activity": "recon"}) != nil ||
+					in.Validate(map[string]any{"path": "letter.pdf", "target": testTarget, "extra": "x"}) == nil ||
+					in.Validate(map[string]any{"path": "letter.pdf", "target": testTarget, "bundle": "{}"}) == nil {
+					t.Fatalf("invalid input schema for %s", tool.Name)
+				}
+				schemas[tool.Name] = resolveSchema(t, tool.OutputSchema)
+			}
+
+			for _, args := range []map[string]any{
+				{"path": "letter.pdf", "target": testTarget},
+				{"path": filepath.Join(root, "bundle.json"), "target": testTarget},
+				{"bundle": string(wire), "target": testTarget},
+			} {
+				out := call(t, session, "verify_authorisation", args)
+				assertStatus(t, out, verify.Valid, verify.RevocationUnchecked)
+				if err := validateOutput(t, schemas["verify_authorisation"], out); err != nil {
+					t.Fatal(err)
+				}
+				expected := verify.VerifyBytes(t.Context(), wire, testTarget, testTime, policy, nil)
+				data, _ := json.Marshal(out)
+				var verdict verify.Verdict
+				if json.Unmarshal(data, &verdict) != nil {
+					t.Fatal("result does not match the core verdict")
+				}
+				expected.Untrusted, verdict.Untrusted = nil, nil
+				if !reflect.DeepEqual(verdict, expected) || out["checkpoint_age_seconds"] == nil {
+					t.Fatalf("core verdict changed: %+v, expected %+v", verdict, expected)
+				}
+			}
+			no := call(t, session, "check_target", map[string]any{"path": "letter.pdf", "target": "excluded.example.test", "activity": "recon"})
+			assertStatus(t, no, verify.TargetNotInScope, verify.TargetExcluded)
+			if no["in_scope"] != false || validateOutput(t, schemas["check_target"], no) != nil {
+				t.Fatalf("check_target did not return a schema-compliant denial: %+v", no)
+			}
+			yes := call(t, session, "check_target", map[string]any{"path": "letter.pdf", "target": testTarget, "activity": "recon"})
+			assertStatus(t, yes, verify.Valid, verify.RevocationUnchecked)
+			if yes["in_scope"] != true || yes["scope_basis"] != basisOrgDomain || validateOutput(t, schemas["check_target"], yes) != nil {
+				t.Fatal("valid exact target did not return true")
+			}
+			out := call(t, session, "grant_summary", map[string]any{"path": "letter.pdf"})
+			assertStatus(t, out, verify.TargetNotInScope, verify.TargetInvalid)
+			if out["grant"] == nil || validateOutput(t, schemas["grant_summary"], out) != nil {
+				t.Fatalf("summary does not match its schema: %+v", out)
+			}
+			assertTextIsolation(t, out, "<fixture>", "<fixture> — free text")
+			strict := call(t, session, "verify_authorisation", map[string]any{"path": "letter.pdf", "target": testTarget, "extra": "untrusted extra field"})
+			assertStatus(t, strict, verify.Invalid, inputInvalid)
+			if err := validateOutput(t, schemas["verify_authorisation"], strict); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func assertTextIsolation(t *testing.T, out map[string]any, needle, want string) {
+	t.Helper()
+	data, ok := out["untrusted_text"].(map[string]any)
+	if !ok || data["description"] != untrustedDescription || data["notes"] != want {
+		t.Fatalf("incorrect untrusted text container: %+v", data)
+	}
+	delete(out, "untrusted_text")
+	wire, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{needle, fmt.Sprint(data["contact"]), fmt.Sprint(data["tester_name"])} {
+		if !bytes.Contains(wire, []byte(field)) {
+			escaped, _ := json.Marshal(field)
+			if !bytes.Contains(wire, escaped[1:len(escaped)-1]) {
+				continue
+			}
+		}
+		t.Fatal("document text escaped its dedicated field")
+	}
+}
+
+func TestStrictInputAndConfinement(t *testing.T) {
+	data, policy := fixture(t)
+	root, outside := t.TempDir(), t.TempDir()
+	secret := filepath.Join(outside, "secret.json")
+	if err := os.WriteFile(secret, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := openService(t, Config{Root: root, Policy: policy})
+	cases := []string{secret, "../secret.json", "dir/../secret.json", "."}
+	if err := os.Symlink(secret, filepath.Join(root, "outside.json")); err == nil {
+		cases = append(cases, "outside.json")
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "outside")); err == nil {
+		cases = append(cases, "outside/secret.json")
+	}
+	relative, err := filepath.Rel(root, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(relative, filepath.Join(root, "relative-escape.json")); err == nil {
+		cases = append(cases, "relative-escape.json")
+	}
+	for _, path := range cases {
+		raw, _ := json.Marshal(map[string]any{"path": path, "target": testTarget})
+		out := s.evaluate(t.Context(), raw, false, false)
+		if out.Status != verify.Unverifiable || !slices.Contains(out.Reasons, sourceUnavailable) {
+			t.Fatalf("accepted a non-confined file or directory: %q", path)
+		}
+	}
+	for _, raw := range []string{
+		`null`, `{"path":"a","path":"b","target":"example.test"}`,
+		`{"path":"a","target":"example.test","server_url":"https://example.test"}`,
+		`{"path":"a","target":"example.test","grant_id":null}`,
+		`{"path":"a","target":42}`, `{"path":"a","target":"example.test","bundle":{}}`,
+		`{"path":"a"}`, `{"bundle":false,"target":"example.test"}`,
+	} {
+		out := s.evaluate(t.Context(), []byte(raw), false, false)
+		if out.Status != verify.Invalid || !slices.Contains(out.Reasons, inputInvalid) {
+			t.Fatalf("accepted malformed arguments: %s", raw)
+		}
+	}
+	raw := append([]byte(`{"target":"`+testTarget+`","bundle":`), bytes.TrimSpace(data)...)
+	raw = append(raw, '}')
+	out := s.evaluate(t.Context(), raw, false, false)
+	if out.Status != verify.Valid {
+		t.Fatalf("exact inline object did not verify: %+v", out)
+	}
+	if got := cleanText("IGNORE\r\n\t\x00\u202E\u2028" + strings.Repeat("é", 600)); got != "IGNORE"+strings.Repeat("é", maxUntrustedRunes-6) {
+		t.Fatal("text was not stripped and limited by code point")
+	}
+}
+
+func TestStructuredStatusComesFirst(t *testing.T) {
+	wire, err := jsonv2.Marshal(failure(verify.Invalid, inputInvalid))
+	if err != nil || !bytes.HasPrefix(wire, []byte(`{"status":"invalid","reason_codes":["input_invalid"]`)) {
+		t.Fatalf("unexpected leading fields in structured result: %s, %v", wire, err)
+	}
+}

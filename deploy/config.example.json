@@ -1,0 +1,24 @@
+{
+  "listen": "127.0.0.1:8080",
+  "public_origin": "https://scopex.example.test",
+  "rp_id": "scopex.example.test",
+  "database": "scopexd.sqlite",
+  "log_origin": "scopex.example.test",
+  "log_key_file": "/run/secrets/scopex-log.key",
+  "trusted_proxies": ["127.0.0.1/32"],
+  "ip_per_minute": 120,
+  "account_per_minute": 60,
+  "max_request_bytes": 2097152,
+  "providers": {
+    "google": {
+      "kind": "google",
+      "client_id": "set-by-operator.apps.googleusercontent.com",
+      "google_admin": false
+    },
+    "entra": {
+      "kind": "entra",
+      "client_id": "set-by-operator",
+      "entra_graph": true
+    }
+  }
+}

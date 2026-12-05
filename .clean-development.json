@@ -1,0 +1,33 @@
+{
+  "$schema": "https://raw.githubusercontent.com/magrathean-uk/clean-development/main/schemas/project-config.schema.json",
+  "schemaVersion": 2,
+  "enabled": true,
+  "heavy": false,
+  "buildDirs": [
+    "bin",
+    "dist"
+  ],
+  "depDirs": [],
+  "lanes": {
+    "test": {
+      "host": "linux",
+      "cmd": "go vet ./... && go test -count=1 ./...",
+      "reason": "pure Go, no cgo; full suite"
+    },
+    "lint": {
+      "host": "linux",
+      "cmd": "test -z \"$(gofmt -l .)\" && go vet ./...",
+      "reason": "format and vet"
+    },
+    "build": {
+      "host": "linux",
+      "cmd": "CGO_ENABLED=0 go build -o bin/ ./cmd/... && GOOS=windows CGO_ENABLED=0 go build -o bin/win/ ./cmd/... && GOOS=darwin CGO_ENABLED=0 go build -o bin/mac/ ./cmd/...",
+      "reason": "cross-build proves portability"
+    },
+    "e2e": {
+      "host": "linux",
+      "cmd": "for s in scripts/e2e.sh scripts/e2e-server.sh scripts/e2e-pdf-mcp.sh scripts/e2e-anchor.sh; do bash $s || exit 1; done",
+      "reason": "full flows: CLI, server with fake IdP, PDF and MCP, anchoring"
+    }
+  }
+}

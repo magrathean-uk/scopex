@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scopex passkeys</title>
+  <script src="/ceremony.js" defer></script>
+</head>
+<body>
+  <main id="passkeys">
+    <h1>Scopex passkeys</h1>
+    <p id="status" role="status"></p>
+    <p><a href="/login">Sign in</a></p>
+    <section>
+      <h2>Register a passkey</h2>
+      <label for="dns-domain">Domain with a DNS key proof (optional)</label>
+      <input id="dns-domain" autocomplete="off">
+      <button id="register" disabled>Register passkey</button>
+    </section>
+    <section>
+      <h2>Review a grant</h2>
+      <label for="grant-id">Grant ID</label>
+      <input id="grant-id" autocomplete="off">
+      <button id="review" disabled>Review canonical grant</button>
+      <p id="asserted-warning" role="alert" hidden><strong>Warning:</strong> targets marked ASSERTED are not under a domain your organisation proved. Sign only if you own or are authorised to approve testing of each one.</p>
+      <ul id="targets"></ul>
+      <p id="tester-text" hidden>Contact and notes below were written by the tester and are not checked.</p>
+      <pre id="grant"></pre>
+      <label for="key">Passkey</label>
+      <select id="key"></select>
+      <button id="sign" disabled>Sign reviewed grant</button>
+      <button id="prepare-revoke" disabled>Prepare revocation</button>
+      <button id="revoke" disabled>Sign revocation</button>
+    </section>
+  </main>
+</body>
+</html>
