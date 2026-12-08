@@ -47,6 +47,27 @@ func TestRegressions(t *testing.T) {
 	}
 }
 
+func BenchmarkSeeds(b *testing.B) {
+	for target, run := range map[string]func([]byte){
+		"bundle_decode_verify": BundleDecodeVerify,
+		"pdfcarrier_extract":   PDFCarrierExtract,
+		"extract":              Extract,
+	} {
+		files, _ := filepath.Glob(filepath.Join("..", "seeds", target, "*"))
+		for _, file := range files {
+			data, err := os.ReadFile(file)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Run(target+"/"+filepath.Base(file), func(b *testing.B) {
+				for range b.N {
+					run(data)
+				}
+			})
+		}
+	}
+}
+
 func FuzzBundleDecodeVerify(f *testing.F) { fuzz(f, "bundle_decode_verify", BundleDecodeVerify) }
 func FuzzPDFCarrierExtract(f *testing.F)  { fuzz(f, "pdfcarrier_extract", PDFCarrierExtract) }
 func FuzzExtract(f *testing.F)            { fuzz(f, "extract", Extract) }

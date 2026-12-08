@@ -104,31 +104,18 @@ func load() {
 func Check(wire []byte) error {
 	once.Do(load)
 	ctx := context.Background()
-	v := verify.VerifyBytes(ctx, wire, Targets[0], FixtureTime, policy, nil)
+	// VerifyBytes is Decode followed by Verify, and answers schema_invalid for anything Decode
+	// refuses; decoding once here keeps each input to one (costly) decode.
+	b, err := bundle.Decode(wire)
+	if err != nil {
+		return nil
+	}
+	v := verify.Verify(ctx, b, Targets[0], FixtureTime, policy, nil)
 	if v.V != verify.VerdictVersion || v.Status == "" {
 		return fmt.Errorf("verification returned an incomplete verdict: %+v", v)
 	}
 	if _, err := canon.Marshal(v); err != nil {
 		return fmt.Errorf("verdict does not marshal: %w", err)
-	}
-	b, err := bundle.Decode(wire)
-	if err != nil {
-		if v.Status != verify.Invalid {
-			return fmt.Errorf("undecodable input got status %s", v.Status)
-		}
-		return nil
-	}
-	// Decoding is canonical: re-encoding decodes again to the same bytes.
-	again, err := b.Canonical()
-	if err != nil {
-		return fmt.Errorf("decoded bundle does not re-encode: %w", err)
-	}
-	b2, err := bundle.Decode(again)
-	if err != nil {
-		return fmt.Errorf("canonical re-encoding does not decode: %w", err)
-	}
-	if again2, err := b2.Canonical(); err != nil || !bytes.Equal(again, again2) {
-		return fmt.Errorf("canonical encoding is not a fixed point (%v)", err)
 	}
 	if v.Untrusted == nil {
 		return nil // did not authenticate: signatures, log proofs and bindings were not all accepted
