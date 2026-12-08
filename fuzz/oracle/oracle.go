@@ -14,6 +14,7 @@ import (
 	"crypto/ed25519"
 	"embed"
 	"fmt"
+	"os"
 	"slices"
 	"sync"
 
@@ -94,6 +95,9 @@ func load() {
 				}
 			}
 			k.statuses[target] = v.Status
+		}
+		if os.Getenv("SCOPEX_FUZZ_SELFTEST") == "forge:"+e.Name() {
+			continue // self-test: pretend this signed bundle was never signed, so it reads as a forgery
 		}
 		universe[canon.Sum(canonical)] = k
 	}

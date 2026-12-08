@@ -60,6 +60,11 @@ By hand: `$FZ/bin/bundle_decode_verify corpus/ fuzz/seeds/bundle_decode_verify -
 -max_len=65536 -timeout=10 -rss_limit_mb=2048`. `-use_value_profile=1` is a runtime flag; the plan's "half with value
 profile" for Go needs the kit to pass it to half of the workers (the kit passes the flags from `campaign.tsv` only).
 
+Self-test of the crash path in a built binary: `SCOPEX_FUZZ_SELFTEST=forge:cloud-app.json $FZ/bin/bundle_decode_verify
+-artifact_prefix=/tmp/ fuzz/seeds/bundle_decode_verify` must die with `FORGERY: authenticated a grant that was never signed`
+and write a `crash-*` file (the variable removes that universe bundle from the oracle's signed set; `forge:golden.json`
+does the same for the PDF targets). Proven on hostman, 8 December 2026.
+
 Quick local check without clang: `cd fuzz && go test ./...` replays all seeds through every oracle;
 `go test ./harness -fuzz FuzzBundleDecodeVerify` runs Go's own engine.
 
