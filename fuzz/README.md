@@ -79,3 +79,9 @@ cp crash-file fuzz/regressions/<target>/<name>     # after the fix; `cd fuzz && 
 ```
 Triage per the plan: oracle violations by meaning (a `FORGERY:` message is critical and stays private), slow inputs
 against the cap first, panics outside the oracle as ordinary crashes. Minimise with `-minimize_crash=1`.
+
+## Campaign observation (AIRR smoke, 9 Dec 2026, linux/arm64)
+
+`pdfcarrier_extract` ended 7 chunks with `libFuzzer: deadly signal` whose only frame is `runtime.raise` (a Go fatal error; the
+worker runs with `-close_fd_mask=3`, so the message is lost). All came from one worker, and none of the artefacts reproduces when
+replayed. Not guarded, no root cause yet; listed as #16 in `/Users/bolyki/dev/records/fuzzing/KNOWN-CRASHES.md`.
