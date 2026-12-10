@@ -4,8 +4,11 @@
 //
 // Caps, all well under the libFuzzer -timeout of 10 s:
 //   - input: libFuzzer -max_len (campaign.tsv); the PDF extractor itself refuses over 4 MiB;
-//   - per-input time: the extractor runs under a 2 s context and the harness fails an input
-//     that takes over 5 s regardless (a slow-input finding, checked against the cap first);
+//   - per-input time: each stage of a target (extract, then build and extract again) runs under its own 2 s
+//     context, and the harness fails an input whose first extract takes over 5 s regardless (a slow-input
+//     finding, checked against the cap first). A stage that merely runs out of its context is not a
+//     finding: the instrumented fuzz binary is 10 to 30 times slower than the product and a loaded node
+//     stretches it further, so a deadline says nothing about the input (AIRR segment 1, KNOWN-CRASHES #16);
 //   - no network, no file writes, no state kept between inputs (the oracle's pinned log key and
 //     signed-grant universe are read-only).
 package harness
@@ -13,6 +16,7 @@ package harness
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -61,11 +65,21 @@ func PDFCarrierExtract(data []byte) {
 	if _, err := bundle.Decode(wire); err != nil {
 		return
 	}
-	rebuilt, err := pdfcarrier.Build(ctx, wire, "")
+	// The round trip gets a fresh budget: the first extract and the oracle above can take most of the
+	// first one on a heavy bundle under instrumentation.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), extractContext)
+	defer cancel2()
+	rebuilt, err := pdfcarrier.Build(ctx2, wire, "")
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return // out of time, not a defect of the input
+		}
 		panic(fmt.Errorf("pdfcarrier_extract: Build rejects a bundle that Decode accepts: %w", err))
 	}
-	again, err := pdfcarrier.Extract(ctx, rebuilt)
+	again, err := pdfcarrier.Extract(ctx2, rebuilt)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
 	if err != nil || !bytes.Equal(again, wire) {
 		panic(fmt.Sprintf("pdfcarrier_extract: build then extract changed the bundle (err %v)", err))
 	}

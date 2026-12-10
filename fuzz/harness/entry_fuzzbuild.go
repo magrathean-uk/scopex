@@ -9,6 +9,6 @@ import "testing"
 // Data. Using it directly, not f.Fuzz, keeps corpus files raw: a seed is a bundle or a PDF,
 // not a go-fuzz-headers framed blob.
 
-func FuzzBundleDecodeVerify(f *testing.F) { BundleDecodeVerify(f.Data) }
-func FuzzPDFCarrierExtract(f *testing.F)  { PDFCarrierExtract(f.Data) }
-func FuzzExtract(f *testing.F)            { Extract(f.Data) }
+func FuzzBundleDecodeVerify(f *testing.F) { ensureSignalStacks(); BundleDecodeVerify(f.Data) }
+func FuzzPDFCarrierExtract(f *testing.F)  { ensureSignalStacks(); PDFCarrierExtract(f.Data) }
+func FuzzExtract(f *testing.F)            { ensureSignalStacks(); Extract(f.Data) }
