@@ -5,9 +5,10 @@
 // Caps, all well under the libFuzzer -timeout of 10 s:
 //   - input: libFuzzer -max_len (campaign.tsv); the PDF extractor itself refuses over 4 MiB;
 //   - per-input time: each stage of a target (extract, then build and extract again) runs under its own 2 s
-//     context, and the harness fails an input whose first extract takes over 5 s regardless (a slow-input
-//     finding, checked against the cap first). A stage that merely runs out of its context is not a
-//     finding: the instrumented fuzz binary is 10 to 30 times slower than the product and a loaded node
+//     context, and the plain build (go test) fails an input whose first extract takes over 5 s regardless
+//     (a slow-input finding, see slowcap_plain.go). The libFuzzer build has no such wall-clock cap, only
+//     libFuzzer's own -timeout (slowcap_fuzzbuild.go: instrumented and pinned it is 20-60x slower).
+//     A stage that merely runs out of its context is not a finding: the instrumented fuzz binary is 10 to 30 times slower than the product and a loaded node
 //     stretches it further, so a deadline says nothing about the input (AIRR segment 1, KNOWN-CRASHES #16);
 //   - no network, no file writes, no state kept between inputs (the oracle's pinned log key and
 //     signed-grant universe are read-only).
@@ -25,10 +26,7 @@ import (
 	"github.com/magrathean-uk/scopex/internal/pdfcarrier"
 )
 
-const (
-	extractContext = 2 * time.Second
-	extractFail    = 5 * time.Second
-)
+const extractContext = 2 * time.Second
 
 // BundleDecodeVerify is the forgery oracle: decode and verify arbitrary bytes against
 // the pinned log key; an input that authenticates must carry exactly a grant that was signed.
@@ -47,7 +45,7 @@ func PDFCarrierExtract(data []byte) {
 	defer cancel()
 	start := time.Now()
 	wire, err := pdfcarrier.Extract(ctx, data)
-	if d := time.Since(start); d > extractFail {
+	if d := time.Since(start); extractFail > 0 && d > extractFail {
 		panic(fmt.Sprintf("pdfcarrier_extract: %s on a %d byte input (cap %s)", d, len(data), extractContext))
 	}
 	if err != nil {
@@ -92,7 +90,7 @@ func Extract(data []byte) {
 	defer cancel()
 	start := time.Now()
 	_, _ = pdfcarrier.Extract(ctx, data)
-	if d := time.Since(start); d > extractFail {
+	if d := time.Since(start); extractFail > 0 && d > extractFail {
 		panic(fmt.Sprintf("extract: %s on a %d byte input (cap %s)", d, len(data), extractContext))
 	}
 }

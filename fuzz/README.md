@@ -14,11 +14,11 @@ the go-118-fuzz-build shim out of the product `go.mod`, and the root lanes (`lan
 | Target | Weight | Input | Oracle beyond "no crash" |
 |---|---|---|---|
 | `bundle_decode_verify` | 3 | raw bundle JSON | **Forgery oracle.** The oracle pins the throwaway log key and holds a universe of 5 really signed and logged bundles (`oracle/universe/`, from `gen`). Any input that gets through `bundle.Decode` and `verify.Verify` far enough to authenticate (signatures, log proofs and bindings all accepted: the verdict carries untrusted text) must carry a grant byte-identical to one of the signed ones, with that grant's signer set and verdict text. For each of 8 concrete targets the verdict may not be authorising (`valid`, `valid-with-warnings`) where the pristine bundle's is not. Anything else is a finding: signature bypass, critical. |
-| `pdfcarrier_extract` | 3 | raw PDF | `Extract` returns inside 5 s (its own context is 2 s), with a nil attachment on error and 1 byte to 2 MiB on success; whatever it extracts goes through the same forgery oracle; a bundle that decodes must survive `Build` then `Extract` byte for byte. |
+| `pdfcarrier_extract` | 3 | raw PDF | `Extract` returns inside 5 s in `go test` (its own context is 2 s; the libFuzzer build leaves hangs to libFuzzer's `-timeout`, see `harness/slowcap_fuzzbuild.go`), with a nil attachment on error and 1 byte to 2 MiB on success; whatever it extracts goes through the same forgery oracle; a bundle that decodes must survive `Build` then `Extract` byte for byte. |
 | `extract` | 2 | raw PDF | Mirrors the existing `FuzzExtract` in `internal/pdfcarrier`: back inside the time budget. Kept as its own target because the plan lists it and its cheaper path (no bundle checks) gives more executions per second. |
 
 Caps (also in `harness/harness.go`): input size = libFuzzer `-max_len` from `campaign.tsv` (the extractor refuses over 4 MiB
-on its own); per input the extractor runs under a 2 s context and the harness fails an input that takes over 5 s;
+on its own); per input the extractor runs under a 2 s context and `go test` fails an input that takes over 5 s (the instrumented libFuzzer build does not, only libFuzzer's `-timeout`);
 libFuzzer `-timeout=10 -rss_limit_mb=2048`. No network, no file writes, no state between inputs (the pinned key and the
 signed universe are read-only). `pdfcarrier.Extract` recovers panics from the PDF library by design (an invalid carrier,
 not a crash), so a panic inside pdfcpu is not visible to libFuzzer; stack overflow, OOM and hangs are.
