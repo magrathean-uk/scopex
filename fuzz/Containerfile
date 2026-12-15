@@ -1,0 +1,56 @@
+# Build image for the scopex fuzz binaries. Multi-arch: builds unchanged for linux/arm64 (AIRR
+# Isambard-AI, Grace) and linux/amd64 (hostman); the base tag is multi-arch and the Go archives
+# below are pinned by checksum for both.
+#
+#   podman build -t fuzz-mp-scopex -f fuzz/Containerfile .              (context: the repository root)
+#   podman build --platform linux/arm64 -t fuzz-mp-scopex:arm64 -f fuzz/Containerfile .
+#
+# Kit manifest row (projects.tsv): scopex <share> containerfile:scopex/fuzz/Containerfile scopex
+# The kit then runs fuzz/hostman-build.sh inside the image. The image carries Go 1.27.4, clang 18,
+# the Go module cache for the product and the fuzz module (the build needs no network, GOPROXY is
+# off) and a prebuilt go-118-fuzz-build (GO118_FUZZ_BUILD_BIN). Rebuild the image when go.mod,
+# go.sum, fuzz/go.mod or fuzz/go.sum change.
+FROM docker.io/library/ubuntu:24.04
+
+ARG TARGETARCH
+ARG GO_VERSION=1.27.4
+ARG GO_SHA256_AMD64=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
+ARG GO_SHA256_ARM64=3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92
+ARG GO118_FUZZ_BUILD=v0.0.0-20250520111509-a70c2aa677fa
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CC=clang-18 \
+    CXX=clang++-18
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends bsdextrautils build-essential ca-certificates clang-18 curl git libclang-rt-18-dev \
+ && rm -rf /var/lib/apt/lists/* \
+ && ln -sf /usr/bin/clang-18 /usr/local/bin/clang \
+ && ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+
+RUN set -eux; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in amd64) sha="$GO_SHA256_AMD64" ;; arm64) sha="$GO_SHA256_ARM64" ;; *) echo "unsupported $arch"; exit 1 ;; esac; \
+    curl --proto '=https' --tlsv1.2 -fsSLo /tmp/go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-${arch}.tar.gz"; \
+    echo "${sha}  /tmp/go.tgz" | sha256sum -c -; \
+    tar -C /usr/local -xzf /tmp/go.tgz; rm /tmp/go.tgz
+
+ENV PATH=/usr/local/go/bin:$PATH \
+    GOTOOLCHAIN=local \
+    GOMODCACHE=/opt/gomod \
+    GO118_FUZZ_BUILD_BIN=/opt/tools/go-118-fuzz-build
+
+# Module cache for both modules, then the prebuilt tool; only after that the network is switched off.
+COPY go.mod go.sum /src/
+COPY fuzz/go.mod fuzz/go.sum /src/fuzz/
+RUN set -eux; \
+    (cd /src && go mod download); \
+    (cd /src/fuzz && go mod download); \
+    mkdir -p /opt/tools; \
+    GOBIN=/opt/tools go install "github.com/AdamKorcz/go-118-fuzz-build@${GO118_FUZZ_BUILD}"; \
+    chmod -R a+rX /opt/gomod /opt/tools /usr/local/go; rm -rf /src
+
+ENV GOPROXY=off GOSUMDB=off
+
+WORKDIR /work
+CMD ["bash"]
