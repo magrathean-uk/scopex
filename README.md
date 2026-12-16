@@ -1,28 +1,35 @@
-# Scopex
+<h1 align="center">Scopex</h1>
 
-Verifiable authorisation for security testing. The organisation that owns a system signs a grant (targets, exclusions, window, activities, tester) with a passkey or Ed25519 key; the grant's digest goes into a public append-only transparency log; an AI agent, tool or person verifies the grant before touching the target. A forged or edited PDF fails; a revoked, expired, out-of-scope or stolen grant is reported as such.
+<p align="center">Signed, logged grants that prove who authorised a security test and what it covers.</p>
 
-- Design and threat model: `docs/DESIGN.md`. Wire formats: `docs/WIRE.md`. Server API: `docs/API.md`. Agents: `docs/MCP.md`. Witnesses, Bitcoin timestamps, monitors: `docs/ANCHORING.md`.
-- Known limitations: `docs/LIMITATIONS.md`. Reporting a vulnerability: `SECURITY.md`.
+<p align="center">
+  <a href="https://github.com/magrathean-uk/scopex/tree/main/docs">Documentation</a> ·
+  <a href="https://github.com/magrathean-uk/scopex/blob/main/docs/LIMITATIONS.md">Limitations</a>
+</p>
 
-## Status
+- The organisation that owns a system signs a **grant** (targets, exclusions, window, activities, tester) with a passkey or an Ed25519 key.
+- The grant's digest goes into a public append-only transparency log. Targets, tester names and test windows are not published.
+- An AI agent, tool or person verifies the grant before touching the target and gets one decision: in scope for this exact target and activity, or not. A forged or edited PDF fails; a revoked, expired, out-of-scope or stolen grant is reported as such.
+- Written in Go with no cgo. Linux first, also macOS and Windows.
 
-Pre-release. The formats are versioned but may still change. There is no hosted service; you run it yourself. It has not been independently audited.
+> [!NOTE]
+> Pre-release. The formats are versioned but may still change. There is no hosted service; you run it yourself. It has not been independently audited.
 
-## Why
+## Documentation
 
-An AI model asked to help with a security test is usually shown a scope letter. It cannot tell a real one from a forgery. Scopex replaces "read the PDF" with "verify the signature, the log entry, the window, the target and the revocation status", and gives the agent one decision: in scope for this exact target and activity, or not.
+- [Design and threat model](docs/DESIGN.md)
+- [Wire formats](docs/WIRE.md) and [server API](docs/API.md)
+- [Agents and the MCP server](docs/MCP.md)
+- [Witnesses, Bitcoin timestamps and monitors](docs/ANCHORING.md)
+- [Known limitations](docs/LIMITATIONS.md)
 
-## Binaries
+### Getting started
 
-| Binary | Role |
-|---|---|
-| `scopex` | CLI: keys, grants, bundles, PDFs, log proofs, monitor, anchoring. Runs the whole flow locally against a SQLite file. |
-| `scopexd` | Multi-tenant server: organisation sign-in through Google Workspace or Microsoft Entra, signer keys, tester accounts, grant drafting and signing, revocation, public log API, verify API. |
-| `scopex-mcp` | MCP server for AI agents: `verify_authorisation`, `check_target`, `grant_summary`. |
-| `scopex-witness` | Independent witness that cosigns log checkpoints. |
+```sh
+go install github.com/magrathean-uk/scopex/cmd/...@latest
+```
 
-## Build and test
+To build and test from a checkout:
 
 ```sh
 CGO_ENABLED=0 go build -o bin/ ./cmd/...
@@ -33,14 +40,17 @@ bash scripts/e2e-pdf-mcp.sh    # PDF carrier and MCP
 bash scripts/e2e-anchor.sh     # witness, timestamps, monitor
 ```
 
-Pure Go, no cgo; Linux first, also macOS and Windows.
+## Features
 
-## Install
+- `scopex`: the CLI for keys, grants, bundles, PDFs, log proofs, the monitor and anchoring. It runs the whole flow locally against a SQLite file.
+- `scopexd`: a multi-tenant server with organisation sign-in through Google Workspace or Microsoft Entra, signer keys, tester accounts, grant drafting and signing, revocation, a public log API and a verify API.
+- `scopex-mcp`: an MCP server for AI agents with `verify_authorisation`, `check_target` and `grant_summary`.
+- `scopex-witness`: an independent witness that cosigns log checkpoints.
 
-```sh
-go install github.com/magrathean-uk/scopex/cmd/...@latest
-```
+## Security
+
+Report vulnerabilities privately through the repository's Security tab; see [SECURITY.md](SECURITY.md).
 
 ## Licence
 
-Apache-2.0. See `LICENSE` and `NOTICE`.
+Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
