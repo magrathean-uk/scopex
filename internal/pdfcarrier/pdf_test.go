@@ -274,8 +274,12 @@ func TestLongLetterAndCompressedXref(t *testing.T) {
 		t.Fatalf("letter pagination: %d pages", len(pages))
 	}
 	var notice, verification bool
+	for _, page := range pages {
+		for _, line := range page {
+			notice = notice || bytes.Contains([]byte(line.text), []byte("further entries in the attached bundle"))
+		}
+	}
 	for _, line := range pages[1] {
-		notice = notice || bytes.Contains([]byte(line.text), []byte("further entries in the attached bundle"))
 		verification = verification || bytes.Contains([]byte(line.text), []byte(address))
 	}
 	if !notice || !verification {

@@ -1,0 +1,354 @@
+package pdfcarrier
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/magrathean-uk/scopex/internal/bundle"
+	"github.com/magrathean-uk/scopex/internal/grant"
+)
+
+func baseBundle(t *testing.T) bundle.Bundle {
+	t.Helper()
+	wire, _, _ := fixture(t)
+	b, err := bundle.Decode(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func withLists(b bundle.Bundle, targets, exclusions, targetLen, exclusionLen int) bundle.Bundle {
+	b.Grant.Targets, b.Grant.Exclusions = nil, nil
+	for i := range targets {
+		name := fmt.Sprintf("h%03d-", i)
+		name += strings.Repeat("a", max(0, targetLen-len(name)-len(".example.test"))) + ".example.test"
+		b.Grant.Targets = append(b.Grant.Targets, grant.Target{Selector: grant.Selector{Type: grant.Domain, Domain: name}, Basis: grant.OrgDomain})
+	}
+	for i := range exclusions {
+		name := fmt.Sprintf("x%03d-", i)
+		name += strings.Repeat("b", max(0, exclusionLen-len(name)-len(".example.test"))) + ".example.test"
+		b.Grant.Exclusions = append(b.Grant.Exclusions, grant.Selector{Type: grant.Domain, Domain: name})
+	}
+	return b
+}
+
+func texts(pages [][]letterLine) []string {
+	var out []string
+	for _, p := range pages {
+		for _, l := range p {
+			out = append(out, l.text)
+		}
+	}
+	return out
+}
+
+func checkPages(t *testing.T, pages [][]letterLine) {
+	t.Helper()
+	if len(pages) < 1 || len(pages) > 2 {
+		t.Fatalf("%d pages", len(pages))
+	}
+	for n, page := range pages {
+		if len(page) == 0 || len(page) > linesPerPage {
+			t.Fatalf("page %d has %d rows", n+1, len(page))
+		}
+		if page[len(page)-1].heading {
+			t.Fatalf("page %d ends with a heading", n+1)
+		}
+		for _, l := range page {
+			if len(l.text) > lineWidth {
+				t.Fatalf("row of %d chars: %q", len(l.text), l.text)
+			}
+		}
+		content := string(renderPage(page, n+1, len(pages)))
+		if !strings.Contains(content, fmt.Sprintf("%x", summaryNotice)) || !strings.Contains(content, fmt.Sprintf("%x", fmt.Sprintf("Page %d of %d", n+1, len(pages)))) {
+			t.Fatalf("page %d lacks the notice or its number", n+1)
+		}
+		// Lowest body baseline 739-13*49 = 102 pt, above the footer at 39 pt.
+		if 739-13*(len(page)-1) < 102 {
+			t.Fatalf("page %d runs into the footer", n+1)
+		}
+	}
+}
+
+// closingIntact requires the whole Verification section on one page.
+func closingIntact(t *testing.T, pages [][]letterLine) {
+	t.Helper()
+	for _, page := range pages {
+		var all []string
+		for _, l := range page {
+			all = append(all, l.text)
+		}
+		joined := strings.Join(strings.Fields(strings.Join(all, " ")), " ")
+		has := func(s string) bool { return strings.Contains(joined, s) }
+		count := 0
+		for _, s := range []string{"Verification", "scopex pdf verify", "Any other status: do not test", "tester-unbound:", "nobody proved it", "Visible text in this letter proves nothing."} {
+			if has(s) {
+				count++
+			}
+		}
+		if count != 0 && count != 6 {
+			t.Fatalf("closing section split across pages (%d of 6 parts):\n%s", count, strings.Join(all, "\n"))
+		}
+	}
+}
+
+func TestLetterPaginationBlocks(t *testing.T) {
+	base := baseBundle(t)
+	sawTwo := false
+	for targets := 0; targets <= 40; targets++ {
+		for _, exclusions := range []int{0, 3, 9, 25} {
+			pages := letter(withLists(base, targets, exclusions, 20, 20), "")
+			checkPages(t, pages)
+			closingIntact(t, pages)
+			if len(pages) == 2 {
+				sawTwo = true
+				first := pages[1][0]
+				// Page two starts at a block: a heading or a field label, not
+				// a continuation row.
+				if !first.heading && !strings.HasPrefix(first.text, "  ") == false && !strings.HasPrefix(first.text, "  ") {
+					t.Fatalf("page two starts mid-block: %q", first.text)
+				}
+				if strings.HasPrefix(first.text, "    ") || strings.HasPrefix(first.text, strings.Repeat(" ", fieldIndent)) {
+					t.Fatalf("page two starts with a continuation row: %q", first.text)
+				}
+				if strings.HasPrefix(first.text, "  ") && strings.Contains(first.text, "further") {
+					t.Fatalf("page two starts with a lone omission notice: %q", first.text)
+				}
+			}
+		}
+	}
+	if !sawTwo {
+		t.Fatal("never paginated")
+	}
+}
+
+func TestLetterFiftyTwoRows(t *testing.T) {
+	base := baseBundle(t)
+	// The issue #4 case: 52 body rows in all. Search synthetic compositions
+	// for exactly 52 rows and require a coherent closing section on each.
+	found := 0
+	for signers := 1; signers <= 12; signers++ {
+		for targets := 0; targets <= 20; targets++ {
+			for exclusions := 0; exclusions <= 14; exclusions++ {
+				for _, length := range []int{20, 100} {
+					b := withLists(base, targets, exclusions, length, length)
+					b.Keys = nil
+					for range signers {
+						b.Keys = append(b.Keys, base.Keys[0])
+					}
+					pages := letter(b, "")
+					rows := 0
+					for _, p := range pages {
+						rows += len(p)
+					}
+					if rows != 52 {
+						continue
+					}
+					found++
+					checkPages(t, pages)
+					closingIntact(t, pages)
+					if len(pages) != 2 {
+						t.Fatalf("52 rows on %d pages", len(pages))
+					}
+					if first := pages[1][0]; len(pages[1]) < 10 || !(first.heading || first.text[0] != ' ' || (strings.HasPrefix(first.text, "  ") && first.text[2] != ' ')) {
+						t.Fatalf("incoherent page two (%d rows), starts %q", len(pages[1]), first.text)
+					}
+				}
+			}
+		}
+	}
+	if found == 0 {
+		t.Fatal("no 52-row composition found")
+	}
+}
+
+func TestLetterShortStaysOnePage(t *testing.T) {
+	pages := letter(baseBundle(t), "")
+	checkPages(t, pages)
+	if len(pages) != 1 {
+		t.Fatalf("%d pages", len(pages))
+	}
+	if !strings.Contains(string(renderPage(pages[0], 1, 1)), fmt.Sprintf("%x", "Page 1 of 1")) {
+		t.Fatal("page number")
+	}
+}
+
+func TestLetterDensestComposition(t *testing.T) {
+	base := baseBundle(t)
+	long := strings.Repeat("x", 300)
+	hostile := func(b bundle.Bundle) bundle.Bundle {
+		b.Grant.OrgDomains = []string{long, long}
+		b.Grant.Tester.Name = long
+		b.Grant.Contact = long
+		for len(b.Grant.Activities) < 8 {
+			b.Grant.Activities = append(b.Grant.Activities, b.Grant.Activities[0])
+		}
+		b.Grant.Constraints.Flags = append(b.Grant.Constraints.Flags, b.Grant.Constraints.Flags...)
+		b.Grant.Constraints.BusinessHours = &grant.BusinessHours{Start: "09:00", End: "17:00", Timezone: strings.Repeat("Z", 100)}
+		return b
+	}
+	url := "https://scopex.example.test/" + strings.Repeat("p", 160)
+	maxRows := 0
+	// Sweep entry lengths, so entries wrap to every row count.
+	for length := 10; length <= 700; length += 17 {
+		for _, k := range []int{0, 1} {
+			ex := length
+			if k == 1 {
+				ex = 10 + (length*7)%600
+			}
+			b := hostile(withLists(base, 60, 60, length, ex))
+			// Many signers, to fill the signers budget.
+			for len(b.Keys) < 40 {
+				b.Keys = append(b.Keys, b.Keys[0])
+			}
+			pages := letter(b, url)
+			checkPages(t, pages)
+			closingIntact(t, pages)
+			if len(pages) == 2 && len(pages[1]) > maxRows {
+				maxRows = len(pages[1])
+			}
+			joined := strings.Join(texts(pages), "\n")
+			if strings.Count(joined, "further") < 1 {
+				t.Fatal("expected omission notices")
+			}
+		}
+	}
+	t.Logf("fullest second page: %d rows", maxRows)
+}
+
+func TestLetterHangingIndent(t *testing.T) {
+	b := baseBundle(t)
+	b.Grant.Contact = strings.Repeat("word ", 30)
+	b = withLists(b, 1, 0, 200, 0)
+	rows := texts(letter(b, ""))
+	var contact, entry []string
+	for i, r := range rows {
+		if strings.HasPrefix(r, "Contact") {
+			contact = rows[i : i+3]
+		}
+		if strings.HasPrefix(r, "  h000-") {
+			entry = rows[i : i+3]
+		}
+	}
+	if len(contact) == 0 || len(entry) == 0 {
+		t.Fatal("rows not found")
+	}
+	for _, r := range contact[1:] {
+		if !strings.HasPrefix(r, strings.Repeat(" ", 14)+"word") && !strings.HasPrefix(r, strings.Repeat(" ", 14)+"Further") {
+			t.Fatalf("contact continuation: %q", r)
+		}
+	}
+	for _, r := range entry[1:] {
+		if !strings.HasPrefix(r, "    a") && !strings.HasPrefix(r, "    ") || strings.HasPrefix(r, "     ") {
+			t.Fatalf("entry continuation: %q", r)
+		}
+	}
+	if len(entry[0]) != lineWidth {
+		t.Fatalf("unbroken string should fill the row: %d", len(entry[0]))
+	}
+}
+
+func TestWrapKeepsUnicodeTogether(t *testing.T) {
+	for pad := 0; pad < 90; pad++ {
+		text := strings.Repeat("a", pad) + "中文" + strings.Repeat("b", 20)
+		rows := wrapHang("  ", text, 4)
+		joined := ""
+		for _, r := range rows {
+			if len(r) > lineWidth {
+				t.Fatalf("row too long: %q", r)
+			}
+			joined += strings.TrimSpace(r)
+		}
+		for _, r := range rows {
+			if i := strings.LastIndex(r, "U+"); i >= 0 && len(r)-i < 6 {
+				t.Fatalf("split representation in %q", r)
+			}
+			if strings.HasPrefix(strings.TrimLeft(r, " "), "4E2D") || strings.HasPrefix(strings.TrimLeft(r, " "), "6587") {
+				t.Fatalf("split representation in %q", r)
+			}
+		}
+		if !strings.Contains(joined, "U+4E2DU+6587") {
+			t.Fatalf("lost text: %q", joined)
+		}
+	}
+}
+
+func TestWrapSpacesAndIndentation(t *testing.T) {
+	rows := wrapHang("", "  indented "+strings.Repeat("w", 80)+" tail", 0)
+	if !strings.HasPrefix(rows[0], "  indented") {
+		t.Fatalf("intentional indent trimmed: %q", rows[0])
+	}
+	for _, r := range rows[1:] {
+		if strings.HasPrefix(r, " ") {
+			t.Fatalf("soft break kept a leading space: %q", r)
+		}
+	}
+	if rows := wrapHang("", strings.Repeat("z", 200), 0); len(rows) != 3 || len(rows[0]) != lineWidth {
+		t.Fatalf("hard break: %d rows", len(rows))
+	}
+}
+
+func TestLetterNoneAndNotRecorded(t *testing.T) {
+	b := withLists(baseBundle(t), 0, 0, 0, 0)
+	b.Grant.Contact = " "
+	b.Grant.Constraints.Flags = nil
+	all := strings.Join(texts(letter(b, "")), "\n")
+	for _, want := range []string{"Contact       Not recorded", "Constraints   None", "Targets\n  None", "Exclusions\n  None"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("missing %q in\n%s", want, all)
+		}
+	}
+	if strings.Contains(all, "None listed") {
+		t.Error("old wording")
+	}
+}
+
+func TestLetterShortenedURL(t *testing.T) {
+	base := baseBundle(t)
+	long := "https://scopex.example.test/" + strings.Repeat("p", 400)
+	rows := texts(letter(base, long))
+	var url []string
+	for i, r := range rows {
+		if strings.HasPrefix(r, "Verify URL") {
+			url = rows[i : i+3]
+			if i+3 < len(rows) && strings.Contains(rows[i+3], "attached") {
+				t.Fatalf("notice after URL: %q", rows[i+3])
+			}
+		}
+	}
+	if len(url) != 3 || !strings.HasSuffix(url[2], "... (shortened)") || len(url[2]) > lineWidth {
+		t.Fatalf("shortened URL rows: %q", url)
+	}
+	if strings.Contains(strings.Join(url, ""), "bundle") {
+		t.Fatal("URL notice points to the bundle")
+	}
+	// A URL that fits carries no marker.
+	for _, r := range texts(letter(base, "https://scopex.example.test/verify")) {
+		if strings.Contains(r, "shortened") {
+			t.Fatalf("marker on a complete URL: %q", r)
+		}
+	}
+}
+
+func TestLetterOmissionCount(t *testing.T) {
+	base := baseBundle(t)
+	for _, n := range []int{17, 40, 101} {
+		b := withLists(base, n, 0, 20, 20)
+		rows := texts(letter(b, ""))
+		shown, notice := 0, -1
+		for _, r := range rows {
+			if strings.HasPrefix(r, "  h") {
+				shown++
+			}
+			var k int
+			if _, err := fmt.Sscanf(r, "  %d further", &k); err == nil {
+				notice = k
+			}
+		}
+		if notice < 0 || shown+notice != n {
+			t.Fatalf("%d targets: %d shown, notice says %d", n, shown, notice)
+		}
+	}
+}

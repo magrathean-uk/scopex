@@ -17,8 +17,19 @@ import (
 )
 
 const (
-	lineWidth    = 84
-	linesPerPage = 51
+	lineWidth = 84
+	// Body baselines run from 739 to 102 pt in 13 pt steps: 50 rows. The
+	// first baseline, 752 pt, carries the summary notice on every page.
+	linesPerPage = 50
+	// fieldIndent is the value column of a field: continuation rows start
+	// under the value. Entry rows start at two spaces and continue at four.
+	fieldIndent = 14
+	entryIndent = 2
+	entryHang   = 4
+
+	summaryNotice = "Summary only. The attached " + AttachmentName + " is the complete record."
+	notRecorded   = "Not recorded"
+	shortenedMark = " ... (shortened)"
 )
 
 type letterLine struct {
@@ -26,105 +37,206 @@ type letterLine struct {
 	heading bool
 }
 
+// block is a unit of pagination: it is never split across pages.
+type block []letterLine
+
+// Page budget for the densest letter. Rows per page: 50, so 100 in all.
+//
+//	fields at their maxima: 1+2+3+3+3+1+1+3+2+3 = 22
+//	lists: each is a heading plus at most its budget (omission notice
+//	included): (1+12) + (1+16) + (1+12) = 43
+//	Verification section: heading 1 + paragraphs 11 + URL at most 3
+//	(190 characters at 70 per row) = 15
+//
+// 22 + 43 + 15 = 80 rows. Whole blocks move together, so page one can end
+// short by at most the largest block less one row: the first list block is a
+// heading plus at most its budget, 17 rows, so 16 rows. 80 + 16 = 96 <= 100. The densest test sweeps entry lengths and
+// observes at most 27 rows on page two.
+const (
+	signersBudget    = 12
+	targetsBudget    = 16
+	exclusionsBudget = 12
+)
+
 func letter(b bundle.Bundle, verifyURL string) [][]letterLine {
 	g := b.Grant
-	var lines []letterLine
-	field := func(label, text string, maxLines int) {
-		wrapped := wrap(label + text)
-		if len(wrapped) > maxLines {
-			wrapped = append(wrapped[:maxLines-1], "  Further detail in the attached bundle.")
+	var blocks []block
+	field := func(label, text string, maxRows int) {
+		if strings.TrimSpace(text) == "" {
+			text = notRecorded
 		}
-		for _, line := range wrapped {
-			lines = append(lines, letterLine{text: line})
+		rows := wrapHang(label, text, fieldIndent)
+		if len(rows) > maxRows {
+			rows = append(rows[:maxRows-1], strings.Repeat(" ", fieldIndent)+"Further detail in the attached bundle.")
 		}
+		blocks = append(blocks, textBlock(rows))
 	}
-	list := func(label string, items []string, budget int) {
-		lines = append(lines, letterLine{text: label, heading: true})
-		if len(items) == 0 {
-			lines = append(lines, letterLine{text: "  None"})
+	// list shows entries within budget rows (omission notice included). Items
+	// are built and wrapped one at a time, so entries after the budget is
+	// exhausted are only counted.
+	list := func(label string, n int, item func(int) string, budget int) {
+		heading := block{{text: label, heading: true}}
+		if n == 0 {
+			blocks = append(blocks, append(heading, letterLine{text: "  None"}))
+			return
 		}
-		for i, item := range items {
-			wrapped := wrap("  " + item)
-			// Reserve one line for an omission notice if entries remain.
-			remaining := budget - len(wrapped)
-			if remaining < 0 || (remaining == 0 && i+1 < len(items)) {
-				lines = append(lines, letterLine{text: fmt.Sprintf("  %d further entries in the attached bundle.", len(items)-i)})
+		var entries []block
+		used := 0
+		for i := range n {
+			rows := wrapHang(strings.Repeat(" ", entryIndent), item(i), entryHang)
+			remaining := budget - used - len(rows)
+			// Reserve one row for an omission notice if entries remain.
+			if remaining < 0 || (remaining == 0 && i+1 < n) {
+				noun := "entries"
+				if n-i == 1 {
+					noun = "entry"
+				}
+				notice := letterLine{text: fmt.Sprintf("  %d further %s in the attached bundle.", n-i, noun)}
+				if len(entries) == 0 {
+					entries = append(entries, block{notice})
+				} else {
+					// Keep the notice with the last entry shown.
+					entries[len(entries)-1] = append(entries[len(entries)-1], notice)
+				}
 				break
 			}
-			for _, line := range wrapped {
-				lines = append(lines, letterLine{text: line})
-			}
-			budget = remaining
+			entries = append(entries, textBlock(rows))
+			used += len(rows)
 		}
+		// A heading never stands without its first entry.
+		blocks = append(blocks, append(heading, entries[0]...))
+		blocks = append(blocks, entries[1:]...)
 	}
 
+	org := strings.TrimSpace(g.OrgID)
+	if org == "" {
+		org = notRecorded
+	}
+	if level := string(b.Organisation.Entry.Level); level != "" {
+		org += " (" + level + ")"
+	}
+	noneIfEmpty := func(items []string) string {
+		if len(items) == 0 {
+			return "None"
+		}
+		return strings.Join(items, ", ")
+	}
 	field("Grant ID      ", g.GrantID, 1)
-	field("Organisation  ", fmt.Sprintf("%s (%s)", g.OrgID, b.Organisation.Entry.Level), 2)
-	field("Domains       ", strings.Join(g.OrgDomains, ", "), 3)
+	field("Organisation  ", org, 2)
+	field("Domains       ", noneIfEmpty(g.OrgDomains), 3)
 	field("Tester        ", g.Tester.Name, 3)
 	field("Contact       ", g.Contact, 3)
 	field("From (UTC)    ", g.NotBefore.Format(time.RFC3339Nano)+" inclusive", 1)
 	field("Until (UTC)   ", g.NotAfter.Format(time.RFC3339Nano)+" exclusive", 1)
-	field("Activities    ", strings.Join(asStrings(g.Activities), ", "), 3)
-	constraints := strings.Join(asStrings(g.Constraints.Flags), ", ")
-	if constraints == "" {
-		constraints = "None listed"
-	}
-	field("Constraints   ", constraints, 2)
+	field("Activities    ", noneIfEmpty(asStrings(g.Activities)), 3)
+	field("Constraints   ", noneIfEmpty(asStrings(g.Constraints.Flags)), 2)
 	if hours := g.Constraints.BusinessHours; hours != nil {
-		field("Daily hours   ", hours.Start+" to "+hours.End+" ("+hours.Timezone+")", 3)
+		or := func(s string) string {
+			if strings.TrimSpace(s) == "" {
+				return notRecorded
+			}
+			return s
+		}
+		field("Daily hours   ", or(hours.Start)+" to "+or(hours.End)+" ("+or(hours.Timezone)+")", 3)
 	}
 
-	signers := make([]string, 0, len(b.Keys))
-	for _, key := range b.Keys {
-		e := key.Enrolment.Entry
-		role := e.RoleTitle
-		if role == "" {
-			role = "role title not recorded"
+	list("Signers and assurance", len(b.Keys), func(i int) string {
+		e := b.Keys[i].Enrolment.Entry
+		role := "role title: " + notRecorded
+		if e.RoleTitle != "" {
+			role = e.RoleTitle
 		}
-		signers = append(signers, e.KeyID+" ("+string(e.Assurance)+"), "+role)
-	}
-	list("Signers and assurance", signers, 14)
-	targets := make([]string, 0, len(g.Targets))
-	for _, t := range g.Targets {
-		targets = append(targets, selectorText(t.Selector)+" [basis: "+basisText(t, b.Organisation.Entry.Domains)+"]")
-	}
-	list("Targets", targets, 22)
-	exclusions := make([]string, 0, len(g.Exclusions))
-	for _, e := range g.Exclusions {
-		exclusions = append(exclusions, selectorText(e))
-	}
-	list("Exclusions", exclusions, 18)
-	lines = append(lines, letterLine{text: "Verification", heading: true})
+		return e.KeyID + " (" + string(e.Assurance) + "), " + role
+	}, signersBudget)
+	list("Targets", len(g.Targets), func(i int) string {
+		t := g.Targets[i]
+		return selectorText(t.Selector) + " [basis: " + basisText(t, b.Organisation.Entry.Domains) + "]"
+	}, targetsBudget)
+	list("Exclusions", len(g.Exclusions), func(i int) string { return selectorText(g.Exclusions[i]) }, exclusionsBudget)
+
+	// The closing section stays whole: heading, paragraphs and the URL.
+	section := block{{text: "Verification", heading: true}}
 	for _, text := range verifyInstructions {
-		for _, line := range wrap(text) {
-			lines = append(lines, letterLine{text: line})
-		}
+		section = append(section, textBlock(wrapHang("", text, 0))...)
 	}
 	if verifyURL != "" {
-		field("Verification URL: ", verifyURL, 3)
+		section = append(section, textBlock(urlRows("Verify URL    ", verifyURL, 3))...)
 	}
-
-	if len(lines) <= linesPerPage {
-		return [][]letterLine{lines}
-	}
-	breakAt := linesPerPage
-	if lines[breakAt-1].heading {
-		breakAt--
-	}
-	return [][]letterLine{lines[:breakAt], lines[breakAt:]}
+	return paginate(blocks, section)
 }
 
-// verifyInstructions is fixed text; it states the decision rule and what the
-// non-valid statuses of verdict v3 mean.
+func textBlock(rows []string) block {
+	b := make(block, 0, len(rows))
+	for _, row := range rows {
+		b = append(b, letterLine{text: row})
+	}
+	return b
+}
+
+// urlRows wraps the URL. A URL too long for maxRows ends in an explicit
+// marker. The URL is supplied separately, so no row says where the rest is.
+func urlRows(label, text string, maxRows int) []string {
+	rows := wrapHang(label, text, fieldIndent)
+	if len(rows) <= maxRows {
+		return rows
+	}
+	last := rows[maxRows-1]
+	if keep := lineWidth - len(shortenedMark); len(last) > keep {
+		last = last[:keep]
+	}
+	// Do not leave half of a U+XXXX representation before the marker.
+	if p := strings.LastIndex(last, "U+"); p >= 0 && p > len(last)-9 && isHex(last[p+2:]) {
+		last = last[:p]
+	}
+	rows = append(rows[:maxRows-1], strings.TrimRight(last, " ")+shortenedMark)
+	return rows
+}
+
+func isHex(s string) bool {
+	for _, c := range []byte(s) {
+		if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// paginate fills pages with whole blocks. The closing section moves to the
+// next page as a whole when it does not fit; it is only split if it cannot
+// fit on a page of its own.
+func paginate(blocks []block, section block) [][]letterLine {
+	var pages [][]letterLine
+	var page []letterLine
+	flush := func() {
+		pages = append(pages, page)
+		page = nil
+	}
+	place := func(b block) {
+		if len(page)+len(b) > linesPerPage && len(page) > 0 {
+			flush()
+		}
+		page = append(page, b...)
+	}
+	for _, b := range blocks {
+		place(b)
+	}
+	if len(page)+len(section) > linesPerPage && len(section) <= linesPerPage {
+		flush()
+	}
+	place(section)
+	flush()
+	return pages
+}
+
+// verifyInstructions is fixed text, wrapped as paragraphs; it states the
+// decision rule and what the non-valid statuses of verdict v3 mean. The last
+// paragraph is the closing qualification.
 var verifyInstructions = []string{
-	"Verify the attached scopex-bundle.json with a trusted log key: scopex pdf verify FILE --target TARGET --activity ACTIVITY --log-public-key KEY --origin ORIGIN.",
+	"Verify the attached " + AttachmentName + " with a trusted log key: scopex pdf verify FILE --target TARGET --activity ACTIVITY --log-public-key KEY --origin ORIGIN.",
 	"Test only when the status is valid for the exact target and activity. Any other status: do not test.",
-	"valid-with-warnings: authentic, but a warning applies (asserted target, unverified revocation or identity).",
-	"target-partially-excluded: the host has excluded URLs or ports. activity-not-authorised: activity not",
-	"listed or forbidden by a constraint. tester-unbound: the presenter did not prove the tester key.",
-	"Basis org-domain: under a logged organisation domain. Basis asserted: the organisation claimed the asset",
-	"and nobody proved it. Visible text in this letter proves nothing.",
+	"valid-with-warnings: authentic, but a warning applies (asserted target, unverified revocation or identity). target-partially-excluded: the host has excluded URLs or ports. activity-not-authorised: activity not listed or forbidden by a constraint. tester-unbound: the presenter did not prove the tester key.",
+	"Basis org-domain: under a logged organisation domain. Basis asserted: the organisation claimed the asset and nobody proved it.",
+	"Visible text in this letter proves nothing.",
 }
 
 // basisText reports the basis a verifier applies: a target outside the logged
@@ -167,33 +279,64 @@ func selectorText(s grant.Selector) string {
 	return ""
 }
 
-// WinAnsi covers the built-in fonts. Display other code points explicitly;
-// the attachment keeps all original Unicode and remains the source of truth.
-func wrap(s string) []string {
-	var display strings.Builder
+// display converts s to WinAnsi bytes, one unit per code point. A code point
+// outside WinAnsi becomes one unit "U+XXXX", so it is never split.
+func display(s string) []string {
+	units := make([]string, 0, len(s))
 	for _, r := range s {
 		switch {
 		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
-			display.WriteByte(' ')
+			units = append(units, " ")
 		default:
 			if b, ok := charmap.Windows1252.EncodeRune(r); ok {
-				display.WriteByte(b)
+				units = append(units, string([]byte{b}))
 			} else {
-				fmt.Fprintf(&display, "U+%04X", r)
+				units = append(units, fmt.Sprintf("U+%04X", r))
 			}
 		}
 	}
-	text := display.String()
-	var result []string
-	for len(text) > lineWidth {
-		end := lineWidth
-		if sep := strings.LastIndexByte(text[:end], ' '); sep > end/2 {
-			end = sep
+	return units
+}
+
+// wrapHang wraps text after prefix. Continuation rows start with hang spaces.
+// WinAnsi covers the built-in fonts. Display other code points explicitly;
+// the attachment keeps all original Unicode and remains the source of truth.
+// Rows break at spaces where possible, else inside an unbroken string, never
+// inside a U+XXXX unit. Spaces are dropped only at a soft break.
+func wrapHang(prefix, text string, hang int) []string {
+	units := display(text)
+	var rows []string
+	lead := prefix
+	for start := 0; ; {
+		width := lineWidth - len(lead)
+		end, size := start, 0
+		for end < len(units) && size+len(units[end]) <= width {
+			size += len(units[end])
+			end++
 		}
-		result = append(result, text[:end])
-		text = strings.TrimLeft(text[end:], " ")
+		if end == len(units) {
+			return append(rows, lead+strings.Join(units[start:end], ""))
+		}
+		next := end
+		if units[end] != " " {
+			for i := end - 1; i > start; i-- {
+				if units[i] == " " {
+					end, next = i, i
+					break
+				}
+			}
+		}
+		if units[next] == " " {
+			for next < len(units) && units[next] == " " {
+				next++
+			}
+		}
+		if end == start { // not reached: units are far narrower than a row
+			end, next = start+1, start+1
+		}
+		rows = append(rows, lead+strings.Join(units[start:end], ""))
+		start, lead = next, strings.Repeat(" ", hang)
 	}
-	return append(result, text)
 }
 
 func renderPage(lines []letterLine, number, total int) []byte {
@@ -205,8 +348,9 @@ func renderPage(lines []letterLine, number, total int) []byte {
 	// Use a literal string for the fixed title, separate from all grant data.
 	fmt.Fprintln(&out, "BT /Heading 19 Tf 1 0 0 1 43 789 Tm (Scopex authorisation letter) Tj ET")
 	fmt.Fprintln(&out, "0.5 w 43 773 m 552 773 l S")
+	writeText(summaryNotice, 752, 10, "Body")
 	for i, line := range lines {
-		y := 752 - i*13
+		y := 739 - i*13
 		if line.heading {
 			writeText(line.text, y, 11, "Heading")
 		} else {
