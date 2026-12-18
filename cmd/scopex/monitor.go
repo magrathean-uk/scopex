@@ -19,15 +19,15 @@ func init() {
 
 func (c *command) monitorFollow(ctx context.Context, args []string) (int, error) {
 	f := flags("monitor follow")
-	server := f.String("server", "", "public log base URL")
-	orgID := f.String("org-id", "", "organisation ID to monitor")
-	domain := f.String("domain", "", "organisation registration domain to monitor")
-	origin := f.String("origin", "", "expected origin (defaults to the pinned log key name)")
-	key := f.String("log-public-key", "", "independently obtained signed-note log verifier key")
-	state := f.String("state", "scopex-monitor.json", "monitor state file")
-	webhook := f.String("webhook", "", "optional HTTP endpoint for event delivery")
-	once := f.Bool("once", false, "verify one checkpoint and exit")
-	interval := f.Duration("interval", time.Minute, "time between polling attempts")
+	server := f.String("server", "", "Public log base `URL`.")
+	orgID := f.String("org-id", "", "Organisation `ID` to monitor.")
+	domain := f.String("domain", "", "Organisation registration `name` to monitor.")
+	origin := f.String("origin", "", descPinnedOrig)
+	key := f.String("log-public-key", "", descPinnedKey)
+	state := f.String("state", "scopex-monitor.json", "Monitor state `file`, which keeps progress between runs. Default: scopex-monitor.json.")
+	webhook := f.String("webhook", "", "HTTP `URL` that receives events instead of standard output. Default: none.")
+	once := f.Bool("once", false, "Verify one checkpoint, report any new events and exit.")
+	interval := f.Duration("interval", time.Minute, "Time between polling attempts, such as 30s. Default: 1 minute. Ignored with -once.")
 	if err := c.parse(f, args); err != nil {
 		return 0, err
 	}

@@ -31,7 +31,8 @@ const usage = `usage: scopex [--json] <command>
   monitor follow
   anchor witness|timestamp|verify
 
-Use <command> -h for flags.
+Run 'scopex <command> -h' for the flags and output of one command, for example
+'scopex log prove -h'. --json may appear anywhere on the command line.
 `
 
 type command struct {
@@ -104,14 +105,13 @@ func flags(name string) *flag.FlagSet {
 func (c *command) parse(f *flag.FlagSet, args []string) error {
 	if err := f.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			f.SetOutput(c.out)
-			f.Usage()
+			printHelp(c.out, f)
 			return err
 		}
-		return errors.New("invalid command flags; use -h for usage")
+		return usageError(f, err)
 	}
 	if f.NArg() != 0 {
-		return errors.New("unexpected positional arguments; use -h for usage")
+		return fmt.Errorf("scopex %s: unexpected argument; run 'scopex %s -h' for usage", f.Name(), f.Name())
 	}
 	return nil
 }

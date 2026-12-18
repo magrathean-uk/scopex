@@ -22,9 +22,9 @@ import (
 func (c *command) keygen(kind string) handler {
 	return func(_ context.Context, args []string) (int, error) {
 		f := flags("keygen " + kind)
-		privatePath := f.String("private", "", "new private key file")
-		publicPath := f.String("public", "", "new public key file")
-		origin := f.String("origin", localOrigin, "log origin for a signed-note key")
+		privatePath := f.String("private", "", newFile("private key"))
+		publicPath := f.String("public", "", newFile("public key")+" It must differ from -private.")
+		origin := f.String("origin", localOrigin, "Log origin for a signed-note key (keygen log only). Default: "+localOrigin+".")
 		if err := c.parse(f, args); err != nil {
 			return 2, err
 		}
@@ -97,12 +97,12 @@ func publicEd(path string) (ed25519.PublicKey, error) {
 
 func (c *command) orgAdd(ctx context.Context, args []string) (int, error) {
 	f := flags("org add")
-	path := f.String("db", localDatabase, "SQLite database file")
-	id := f.String("org", "", "organisation identifier")
-	domainList := f.String("domains", "", "comma-separated verified domains")
-	method := f.String("method", string(tlog.OIDCTenant), "identity method")
-	evidenceFile := f.String("evidence", "", "private identity evidence file")
-	evidenceDigest := f.String("evidence-digest", "", "padded base64 SHA-256 commitment")
+	path := f.String("db", localDatabase, descDBCreated)
+	id := f.String("org", "", descOrg)
+	domainList := f.String("domains", "", "Comma-separated verified domains.")
+	method := f.String("method", string(tlog.OIDCTenant), descMethods)
+	evidenceFile := f.String("evidence", "", "Private identity evidence `file`. Not allowed with -evidence-digest.")
+	evidenceDigest := f.String("evidence-digest", "", "Padded base64 SHA-256 `digest` of the evidence, instead of -evidence.")
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
@@ -158,14 +158,14 @@ func (c *command) orgAdd(ctx context.Context, args []string) (int, error) {
 
 func (c *command) keyAdd(ctx context.Context, args []string) (int, error) {
 	f := flags("key add")
-	path := f.String("db", localDatabase, "SQLite database file")
-	org := f.String("org", "", "organisation identifier")
-	keyID := f.String("key-id", "", "signer key identifier")
-	publicPath := f.String("public", "", "Ed25519 public key or binary COSE public key file")
-	alg := f.String("alg", string(sig.Ed25519), "signature algorithm")
-	assurance := f.String("assurance", string(tlog.IDPMember), "signer assurance")
-	role := f.String("role", "", "public signer role title")
-	rawAt := f.String("at", "", "enrolment time in RFC 3339 (default now)")
+	path := f.String("db", localDatabase, descDBExisting)
+	org := f.String("org", "", descOrg)
+	keyID := f.String("key-id", "", descSignerKey)
+	publicPath := f.String("public", "", "Public key `file`: an Ed25519 key, or a binary COSE key with -alg webauthn.")
+	alg := f.String("alg", string(sig.Ed25519), descAlgs)
+	assurance := f.String("assurance", string(tlog.IDPMember), descAssurance)
+	role := f.String("role", "", "Public signer role `title`.")
+	rawAt := f.String("at", "", "Enrolment `time` in RFC 3339. Default: now. Must not be in the future.")
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
@@ -208,10 +208,10 @@ func (c *command) keyAdd(ctx context.Context, args []string) (int, error) {
 
 func (c *command) keyRevoke(ctx context.Context, args []string) (int, error) {
 	f := flags("key revoke")
-	path := f.String("db", localDatabase, "SQLite database file")
-	org := f.String("org", "", "organisation identifier")
-	keyID := f.String("key-id", "", "signer key identifier")
-	rawAt := f.String("at", "", "revocation time in RFC 3339 (default now)")
+	path := f.String("db", localDatabase, descDBExisting)
+	org := f.String("org", "", descOrg)
+	keyID := f.String("key-id", "", descSignerKey)
+	rawAt := f.String("at", "", descRevokeAt)
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}

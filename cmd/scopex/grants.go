@@ -20,25 +20,25 @@ import (
 
 func (c *command) grantNew(_ context.Context, args []string) (int, error) {
 	f := flags("grant new")
-	in := f.String("in", "", "JSON draft file")
-	out := f.String("out", "", "new canonical grant file")
-	org := f.String("org", "", "organisation identifier")
-	domains := f.String("domains", "", "comma-separated verified organisation domains")
-	tester := f.String("tester-name", "", "tester name")
-	testerKey := f.String("tester-key", "", "tester public key file")
+	in := f.String("in", "", "JSON draft `file`. Not allowed with any flag except -out.")
+	out := f.String("out", "", newFile("canonical grant"))
+	org := f.String("org", "", descOrg)
+	domains := f.String("domains", "", "Comma-separated verified organisation domains.")
+	tester := f.String("tester-name", "", "Tester `name`.")
+	testerKey := f.String("tester-key", "", "Tester public key `file`.")
 	var targets, exclusions stringsFlag
-	f.Var(&targets, "target", "scope selector, repeatable")
-	f.Var(&exclusions, "exclude", "excluded selector, repeatable")
-	start := f.String("not-before", "", "start time in RFC 3339")
-	end := f.String("not-after", "", "end time in RFC 3339")
-	issued := f.String("issued-at", "", "issue time in RFC 3339 (default now)")
-	activities := f.String("activities", "", "comma-separated activity enums")
-	constraints := f.String("constraints", "", "comma-separated constraint flags")
-	timezone := f.String("timezone", "", "IANA timezone for business-hours-only")
-	businessStart := f.String("business-start", "", "local start, HH:MM")
-	businessEnd := f.String("business-end", "", "local end, HH:MM")
-	contact := f.String("contact", "", "emergency contact")
-	notes := f.String("notes", "", "optional notes")
+	f.Var(&targets, "target", "Scope `selector`. Repeatable.")
+	f.Var(&exclusions, "exclude", "Excluded `selector`. Repeatable.")
+	start := f.String("not-before", "", "Start `time` in RFC 3339.")
+	end := f.String("not-after", "", "End `time` in RFC 3339.")
+	issued := f.String("issued-at", "", "Issue `time` in RFC 3339. Default: now.")
+	activities := f.String("activities", "", "Comma-separated activities.")
+	constraints := f.String("constraints", "", "Comma-separated constraint flags.")
+	timezone := f.String("timezone", "", "IANA time zone `name` for business hours.")
+	businessStart := f.String("business-start", "", "Local start `time` of business hours, as HH:MM.")
+	businessEnd := f.String("business-end", "", "Local end `time` of business hours, as HH:MM.")
+	contact := f.String("contact", "", "Emergency contact `details`.")
+	notes := f.String("notes", "", "Optional `notes`.")
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
@@ -136,10 +136,10 @@ func loadGrant(path string) (grant.Grant, error) {
 
 func (c *command) grantSign(_ context.Context, args []string) (int, error) {
 	f := flags("grant sign")
-	grantPath := f.String("grant", "", "canonical grant file")
-	key := f.String("key", "", "private Ed25519 signer key file")
-	keyID := f.String("key-id", "", "registered signer key identifier")
-	out := f.String("out", "", "new detached signature file")
+	grantPath := f.String("grant", "", descGrantFile)
+	key := f.String("key", "", descEd25519Key)
+	keyID := f.String("key-id", "", "Registered signer key `ID`.")
+	out := f.String("out", "", newFile("detached signature"))
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
@@ -195,15 +195,15 @@ func readSignatures(paths []string) ([]sig.Envelope, error) {
 
 func (c *command) grantIssue(ctx context.Context, args []string) (int, error) {
 	f := flags("grant issue")
-	path := f.String("db", localDatabase, "SQLite database file")
-	grantPath := f.String("grant", "", "canonical grant file")
-	out := f.String("out", "", "new bundle file")
-	logKey := f.String("log-key", "", "private signed-note log key file")
-	origin := f.String("origin", localOrigin, "log origin")
-	rp := f.String("rp-id", "", "trusted WebAuthn relying party ID")
+	path := f.String("db", localDatabase, descDBExisting)
+	grantPath := f.String("grant", "", descGrantFile)
+	out := f.String("out", "", newFile("bundle"))
+	logKey := f.String("log-key", "", descLogKey)
+	origin := f.String("origin", localOrigin, descOrigin)
+	rp := f.String("rp-id", "", descRP)
 	var allowedOrigins, sigPaths stringsFlag
-	f.Var(&allowedOrigins, "allowed-origin", "trusted WebAuthn origin, repeatable")
-	f.Var(&sigPaths, "signature", "detached signature file, repeatable")
+	f.Var(&allowedOrigins, "allowed-origin", descOrigins)
+	f.Var(&sigPaths, "signature", "Detached signature `file`. Repeatable: give one to sixteen.")
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
@@ -289,11 +289,11 @@ func issueOrReuse(w store.Writer, g grant.Grant, signatures []sig.Envelope, poli
 
 func (c *command) grantRevoke(ctx context.Context, args []string) (int, error) {
 	f := flags("grant revoke")
-	path := f.String("db", localDatabase, "SQLite database file")
-	grantID := f.String("grant-id", "", "issued grant identifier")
-	keyID := f.String("key-id", "", "active signer key identifier")
-	keyPath := f.String("key", "", "private Ed25519 signer key file")
-	rawAt := f.String("at", "", "revocation time in RFC 3339 (default now)")
+	path := f.String("db", localDatabase, descDBExisting)
+	grantID := f.String("grant-id", "", "Issued grant `ID`.")
+	keyID := f.String("key-id", "", "Active signer key `ID`.")
+	keyPath := f.String("key", "", descEd25519Key)
+	rawAt := f.String("at", "", descRevokeAt)
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}

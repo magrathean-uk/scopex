@@ -40,10 +40,10 @@ func checkpointIn(w store.Writer, origin, private string) (store.Checkpoint, err
 
 func (c *command) logCheckpoint(ctx context.Context, args []string) (int, error) {
 	f := flags("log checkpoint")
-	path := f.String("db", localDatabase, "SQLite database file")
-	privatePath := f.String("log-key", "", "private signed-note log key file")
-	origin := f.String("origin", localOrigin, "log origin")
-	out := f.String("out", "", "new checkpoint file (optional)")
+	path := f.String("db", localDatabase, descDBCreated)
+	privatePath := f.String("log-key", "", descLogKey)
+	origin := f.String("origin", localOrigin, descOrigin)
+	out := f.String("out", "", newFile("checkpoint")+" Optional. See Output below for what is printed.")
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
@@ -81,11 +81,11 @@ func (c *command) logCheckpoint(ctx context.Context, args []string) (int, error)
 
 func (c *command) logProve(ctx context.Context, args []string) (int, error) {
 	f := flags("log prove")
-	path := f.String("db", localDatabase, "SQLite database file")
-	from := f.Int64("from", -1, "old tree size for a consistency proof")
-	index := f.Int64("index", -1, "leaf index for an inclusion proof")
-	to := f.Int64("to", -1, "new tree size (default current leaf count)")
-	out := f.String("out", "", "new proof file (optional)")
+	path := f.String("db", localDatabase, descDBExisting)
+	from := f.Int64("from", -1, "Old tree `size` for a consistency proof. Use this or -index.")
+	index := f.Int64("index", -1, "Leaf `number` for an inclusion proof. Use this or -from.")
+	to := f.Int64("to", -1, "New tree `size`. Default: the current leaf count.")
+	out := f.String("out", "", newFile("proof")+" Optional. The proof is printed in full either way.")
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
@@ -132,11 +132,11 @@ func (c *command) logProve(ctx context.Context, args []string) (int, error) {
 
 func (c *command) logVerifyConsistency(_ context.Context, args []string) (int, error) {
 	f := flags("log verify-consistency")
-	oldPath := f.String("old", "", "older signed checkpoint file")
-	newPath := f.String("new", "", "newer signed checkpoint file")
-	proofPath := f.String("proof", "", "consistency proof file")
-	publicPath := f.String("log-public-key", "", "trusted signed-note public key file")
-	origin := f.String("origin", localOrigin, "expected log origin")
+	oldPath := f.String("old", "", "Older signed checkpoint `file`.")
+	newPath := f.String("new", "", "Newer signed checkpoint `file`.")
+	proofPath := f.String("proof", "", "Consistency proof `file`.")
+	publicPath := f.String("log-public-key", "", descLogPublic)
+	origin := f.String("origin", localOrigin, descExpectOrig)
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}

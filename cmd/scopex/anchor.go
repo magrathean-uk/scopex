@@ -26,11 +26,11 @@ func init() {
 
 func (c *command) anchorWitness(ctx context.Context, args []string) (int, error) {
 	f := flags("anchor witness")
-	db := f.String("db", localDatabase, "existing log database")
-	size := f.Int64("size", -1, "checkpoint size (defaults to latest)")
-	require := f.Int("require", 1, "number of configured witness keys required")
+	db := f.String("db", localDatabase, descDBExisting)
+	size := f.Int64("size", -1, "Checkpoint `size` to cosign. Default: the latest checkpoint.")
+	require := f.Int("require", 1, "Number of witnesses that must cosign. Default: 1.")
 	var remotes stringsFlag
-	f.Var(&remotes, "witness", "submission URL=verifier-key (repeatable)")
+	f.Var(&remotes, "witness", "Witness submission `URL=verifier-key`. Repeatable.")
 	if err := c.parse(f, args); err != nil {
 		return 0, err
 	}
@@ -80,16 +80,16 @@ func anchoringCheckpoint(ctx context.Context, s store.Store, size int64) (cp sto
 
 func (c *command) anchorTimestamp(ctx context.Context, args []string) (int, error) {
 	f := flags("anchor timestamp")
-	db := f.String("db", localDatabase, "existing log database")
-	progress := f.String("progress", "", "anchor progress path (defaults to database path plus .anchor-state.json)")
-	explorerURL := f.String("explorer", "", "trusted Esplora-compatible Bitcoin API base URL")
-	follow := f.Bool("follow", false, "keep timestamping new checkpoints")
-	interval := f.Duration("interval", time.Hour, "interval after a successful anchor")
-	retry := f.Duration("retry", time.Minute, "initial retry delay")
-	retryMax := f.Duration("retry-max", time.Hour, "maximum retry delay")
+	db := f.String("db", localDatabase, descDBExisting)
+	progress := f.String("progress", "", "Anchor progress `file`. Default: the database path plus .anchor-state.json.")
+	explorerURL := f.String("explorer", "", "Trusted Esplora-compatible Bitcoin API base `URL`.")
+	follow := f.Bool("follow", false, "Keep timestamping new checkpoints until interrupted.")
+	interval := f.Duration("interval", time.Hour, "Time to wait after a successful anchor. Default: 1 hour.")
+	retry := f.Duration("retry", time.Minute, "Initial retry delay. Default: 1 minute.")
+	retryMax := f.Duration("retry-max", time.Hour, "Maximum retry delay. Default: 1 hour.")
 	var calendars, aliases stringsFlag
-	f.Var(&calendars, "calendar", "calendar submission and lookup base URL (repeatable)")
-	f.Var(&aliases, "calendar-alias", "additional calendar lookup base URL (repeatable)")
+	f.Var(&calendars, "calendar", "Calendar submission and lookup base `URL`. Repeatable. Default: the built-in calendars.")
+	f.Var(&aliases, "calendar-alias", "Additional calendar lookup base `URL`. Repeatable.")
 	if err := c.parse(f, args); err != nil {
 		return 0, err
 	}
@@ -148,17 +148,17 @@ func (h localHeader) Header(_ context.Context, height uint32) (anchor.BitcoinHea
 
 func (c *command) anchorVerify(ctx context.Context, args []string) (int, error) {
 	f := flags("anchor verify")
-	bundlePath := f.String("bundle", "", "bundle containing checkpoint evidence")
-	db := f.String("db", "", "inspect evidence in an existing log database")
-	size := f.Int64("size", -1, "local checkpoint size (defaults to latest)")
-	logKey := f.String("log-public-key", "", "independently obtained signed-note log verifier key")
-	origin := f.String("origin", "", "expected log origin (defaults to the pinned log key name)")
-	require := f.Int("require", 0, "number of configured witness keys required")
-	height := f.Int64("height", -1, "height of the supplied offline Bitcoin header")
-	headerPath := f.String("header", "", "file containing the trusted raw Bitcoin header in hex")
-	explorerURL := f.String("explorer", "", "optional trusted Esplora-compatible API base URL")
+	bundlePath := f.String("bundle", "", "Bundle `file` containing the checkpoint evidence. Use this or -db.")
+	db := f.String("db", "", "Existing log database `file` holding the evidence. Use this or -bundle.")
+	size := f.Int64("size", -1, "Checkpoint `size` in the database. Default: the latest. Only with -db.")
+	logKey := f.String("log-public-key", "", descPinnedKey)
+	origin := f.String("origin", "", descPinnedOrig)
+	require := f.Int("require", 0, "Number of witnesses that must cosign. Default: every -witness-key given; with none, witnesses are not checked.")
+	height := f.Int64("height", -1, "Bitcoin block `number` of the -header. Needed with -header, otherwise not allowed.")
+	headerPath := f.String("header", "", "Trusted raw Bitcoin header `file`, in hex. Needs -height.")
+	explorerURL := f.String("explorer", "", "Trusted Esplora-compatible API base `URL`, instead of -header. Default: none.")
 	var keys stringsFlag
-	f.Var(&keys, "witness-key", "trusted C2SP witness verifier key (repeatable)")
+	f.Var(&keys, "witness-key", "Trusted C2SP witness verifier `key`. Repeatable.")
 	if err := c.parse(f, args); err != nil {
 		return 0, err
 	}

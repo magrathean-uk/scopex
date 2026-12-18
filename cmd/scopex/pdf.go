@@ -39,10 +39,10 @@ func (c *command) parsePDF(f *flag.FlagSet, args []string, input *string) error 
 }
 
 func (c *command) pdfBuild(ctx context.Context, args []string) (int, error) {
-	f := flags("pdf build [BUNDLE]")
-	input := f.String("bundle", "", "input bundle JSON (or use a leading BUNDLE)")
-	out := f.String("out", "", "new PDF file")
-	verifyURL := f.String("verify-url", "", "optional HTTPS verification URL to print")
+	f := flags("pdf build")
+	input := f.String("bundle", "", "Input bundle JSON `file`, or give BUNDLE first.")
+	out := f.String("out", "", newFile("PDF"))
+	verifyURL := f.String("verify-url", "", "HTTPS verification `URL` to print in the PDF. Default: none.")
 	if err := c.parsePDF(f, args, input); err != nil {
 		return 2, err
 	}
@@ -61,9 +61,9 @@ func (c *command) pdfBuild(ctx context.Context, args []string) (int, error) {
 }
 
 func (c *command) pdfExtract(ctx context.Context, args []string) (int, error) {
-	f := flags("pdf extract [FILE]")
-	input := f.String("pdf", "", "input PDF (or use a leading FILE)")
-	out := f.String("out", "", "new bundle JSON file")
+	f := flags("pdf extract")
+	input := f.String("pdf", "", "Input PDF `file`, or give FILE first.")
+	out := f.String("out", "", newFile("bundle JSON"))
 	if err := c.parsePDF(f, args, input); err != nil {
 		return 2, err
 	}
@@ -78,22 +78,22 @@ func (c *command) pdfExtract(ctx context.Context, args []string) (int, error) {
 }
 
 func (c *command) pdfVerify(ctx context.Context, args []string) (int, error) {
-	f := flags("pdf verify [FILE]")
-	input := f.String("pdf", "", "input PDF (or use a leading FILE)")
-	target := f.String("target", "", "concrete target to check")
-	public := f.String("log-public-key", "", "trusted signed-note public key file")
-	origin := f.String("origin", localOrigin, "expected log origin")
-	rawAt := f.String("at", "", "evaluation time in RFC 3339 (default now)")
-	dbPath := f.String("db", "", "optional live revocation database")
-	age := f.Duration("max-checkpoint-age", 0, "maximum offline checkpoint age (default 24h)")
-	minimum := f.Int("minimum-signers", 0, "required number of distinct signers (default 1)")
-	strong := f.Bool("require-strong-signers", false, "require enough admin or domain-control signers")
-	rp := f.String("rp-id", "", "trusted WebAuthn relying party ID")
-	activity := f.String("activity", "", "requested activity; checked against the grant's activities and constraints")
-	dnsCheck := f.Bool("dns-check", false, "check signing keys against _scopex TXT records with the system resolver")
-	independent := f.Bool("require-independent-identity", false, "treat an operator-attested organisation identity as a warning")
+	f := flags("pdf verify")
+	input := f.String("pdf", "", "Input PDF `file`, or give FILE first.")
+	target := f.String("target", "", descTarget+" Required.")
+	public := f.String("log-public-key", "", descLogPublic)
+	origin := f.String("origin", localOrigin, descExpectOrig)
+	rawAt := f.String("at", "", descEvalTime)
+	dbPath := f.String("db", "", "SQLite database `file` for live revocation checks. Default: none, so no live check.")
+	age := f.Duration("max-checkpoint-age", 0, descMaxAge)
+	minimum := f.Int("minimum-signers", 0, descMinSigners)
+	strong := f.Bool("require-strong-signers", false, descStrong)
+	rp := f.String("rp-id", "", descRP)
+	activity := f.String("activity", "", descActivity)
+	dnsCheck := f.Bool("dns-check", false, descDNS)
+	independent := f.Bool("require-independent-identity", false, descIndep)
 	var origins stringsFlag
-	f.Var(&origins, "allowed-origin", "trusted WebAuthn origin, repeatable")
+	f.Var(&origins, "allowed-origin", descOrigins)
 	if err := c.parsePDF(f, args, input); err != nil {
 		return 2, err
 	}
