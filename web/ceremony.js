@@ -158,8 +158,11 @@ async function passkeys() {
       byID("asserted-warning").hidden = true;
       byID("tester-text").hidden = true;
       byID("grant").textContent = "";
+      byID("grant-box").hidden = true;
     }
     say("review-status", message || "");
+    say("sign-status", "");
+    say("revoke-status", "");
     controls();
   }
 
@@ -169,11 +172,11 @@ async function passkeys() {
     return {id, generation};
   }
 
-  // Shows a review-area result. If the user has moved on, it is labelled as
-  // earlier and kept apart from the current review message.
-  function report(token, message) {
+  // Shows a result beside its action (slot). If the user has moved on, it is
+  // labelled as earlier and kept apart from the current messages.
+  function report(token, message, slot) {
     if (token.generation === generation) {
-      say("review-status", message);
+      say(slot, message);
       say("earlier-status", "");
     } else {
       say("earlier-status", "Earlier action on grant " + token.id + ": " + message);
@@ -199,7 +202,10 @@ async function passkeys() {
       if (key.alg !== "webauthn" || key.revoked) continue;
       const option = document.createElement("option");
       option.value = key.key_id;
-      option.textContent = key.key_id;
+      // Long IDs are shortened in the middle so the list stays narrow; the
+      // value stays the full ID and the title shows it.
+      option.textContent = key.key_id.length > 40 ? key.key_id.slice(0, 22) + "\u2026" + key.key_id.slice(-14) : key.key_id;
+      option.title = key.key_id;
       select.append(option);
     }
     if (select.options.length === 0) {
@@ -212,7 +218,8 @@ async function passkeys() {
       } else if (previous) {
         select.insertBefore(placeholder("Choose a passkey"), select.firstChild);
         select.value = "";
-        resetReview("The passkey you selected is no longer available. Choose a passkey; any prepared revocation was dropped.", true);
+        resetReview(reviewed ? "Review the exact grant below before signing." : "", true);
+        say("sign-status", "The passkey you selected is no longer available. Choose a passkey; any prepared revocation was dropped.");
       }
     }
     controls();
@@ -227,7 +234,7 @@ async function passkeys() {
       button.textContent = label;
       controls();
       const context = {token: undefined, nothing: "Nothing was changed.", say: (message) => {
-        if (context.token) report(context.token, message); else say(slot, message);
+        if (context.token) report(context.token, message, slot); else say(slot, message);
       }};
       try {
         await action(context);
@@ -290,7 +297,7 @@ async function passkeys() {
       if (target.basis === "asserted") {
         asserted = true;
         const label = document.createElement("strong");
-        label.textContent = "ASSERTED, NOT YOUR DOMAIN: ";
+        label.textContent = "Asserted: ";
         item.append(label);
       }
       item.append(describe(target));
@@ -308,9 +315,8 @@ async function passkeys() {
   byID("grant-id").addEventListener("input", () => resetReview(""));
   byID("key").addEventListener("change", () => {
     const hadPreparation = Boolean(revocation);
-    resetReview(hadPreparation
-      ? "Passkey changed. The prepared revocation was dropped; prepare it again for this passkey."
-      : (reviewed ? "Review the exact grant below before signing." : ""), true);
+    resetReview(reviewed ? "Review the exact grant below before signing." : "", true);
+    if (hadPreparation) say("revoke-status", "Passkey changed. The prepared revocation was dropped; prepare it again for this passkey.");
   });
 
   onClick("review", "Loading grant...", "review-status", async (context) => {
@@ -324,12 +330,13 @@ async function passkeys() {
     say("review-status", "Loading grant " + id + "...");
     const canonical = await (await request("/v1/grants/" + id)).text();
     if (token.generation !== generation) {
-      report(token, "the grant finished loading after you changed the ID, so it was not shown. Review it again if you still need it.");
+      report(token, "the grant finished loading after you changed the ID, so it was not shown. Review it again if you still need it.", "review-status");
       return;
     }
     reviewed = {id, canonical};
     showTargets(JSON.parse(canonical));
     byID("grant").textContent = canonical;
+    byID("grant-box").hidden = false;
     say("review-status", "Review the exact grant below before signing.");
   });
 
@@ -352,32 +359,32 @@ async function passkeys() {
     }, howToCheck);
   }
 
-  onClick("sign", "Signing...", "review-status", async (context) => {
+  onClick("sign", "Signing...", "sign-status", async (context) => {
     context.nothing = "Nothing was signed.";
     const {id, canonical} = reviewed;
     const token = begin(id);
     context.token = token;
     const key = byID("key").value;
     const path = "/v1/org/drafts/" + id + "/sign";
-    say("review-status", "Preparing signature for grant " + id + "...");
+    say("sign-status", "Preparing signature for grant " + id + "...");
     const options = await (await request(path + "/options", csrf, {key_id: key})).json();
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical));
     if (encode(digest) !== options.challenge) {
       if (token.generation === generation) {
         resetReview("The grant changed since you reviewed it, so nothing was signed. Review it again.");
       } else {
-        report(token, "the grant changed since it was reviewed, so nothing was signed.");
+        report(token, "the grant changed since it was reviewed, so nothing was signed.", "sign-status");
       }
       return;
     }
-    if (token.generation === generation) say("review-status", "Waiting for passkey to sign grant " + id + "...");
+    if (token.generation === generation) say("sign-status", "Waiting for passkey to sign grant " + id + "...");
     const result = await assertion(path, key, options, "Review the grant again to check whether it was signed.");
     report(token, result.status === 202
       ? "Partly signed: your signature is recorded, but another signer is still required before the grant is issued."
-      : "Grant issued.");
+      : "Grant issued.", "sign-status");
   });
 
-  onClick("prepare-revoke", "Preparing revocation...", "review-status", async (context) => {
+  onClick("prepare-revoke", "Preparing revocation...", "revoke-status", async (context) => {
     context.nothing = "Nothing was revoked.";
     revocation = undefined;
     const id = reviewed.id;
@@ -385,25 +392,25 @@ async function passkeys() {
     context.token = token;
     const key = byID("key").value;
     const path = "/v1/org/grants/" + id + "/revoke";
-    say("review-status", "Preparing revocation of grant " + id + "...");
+    say("revoke-status", "Preparing revocation of grant " + id + "...");
     const options = await (await request(path + "/options", csrf, {key_id: key})).json();
     if (token.generation !== generation) {
-      report(token, "the revocation was prepared but you have since changed the grant or passkey, so it was discarded. Nothing was revoked.");
+      report(token, "the revocation was prepared but you have since changed the grant or passkey, so it was discarded. Nothing was revoked.", "revoke-status");
       return;
     }
     revocation = {id, path, key, options};
-    say("review-status", "Revocation prepared. Time of revocation: " + options.revoked_at + ". Next step: select “Sign revocation”.");
+    say("revoke-status", "Revocation prepared. Time of revocation: " + options.revoked_at + ". Next step: select “Sign revocation”.");
   });
 
-  onClick("revoke", "Signing revocation...", "review-status", async (context) => {
+  onClick("revoke", "Signing revocation...", "revoke-status", async (context) => {
     context.nothing = "Nothing was revoked.";
     const {id, path, key, options} = revocation;
     const token = begin(id);
     context.token = token;
     revocation = undefined;
-    say("review-status", "Waiting for passkey to sign the revocation of grant " + id + "...");
+    say("revoke-status", "Waiting for passkey to sign the revocation of grant " + id + "...");
     await assertion(path, key, options, "Review the grant again to check whether it was revoked.");
-    report(token, "Grant revoked.");
+    report(token, "Grant revoked.", "revoke-status");
   });
 
   try {

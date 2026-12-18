@@ -154,7 +154,7 @@ func TestDraftBreadthAndAssertedTargets(t *testing.T) {
 		t.Fatalf("basis not recorded: %+v", g.Targets)
 	}
 	page := string(expect(t, f.call(http.MethodGet, "/ceremony.js", nil, nil, nil), http.StatusOK))
-	if !strings.Contains(page, `target.basis === "asserted"`) || !strings.Contains(page, "ASSERTED, NOT YOUR DOMAIN") {
+	if !strings.Contains(page, `target.basis === "asserted"`) || !strings.Contains(page, `"Asserted: "`) {
 		t.Fatal("review page does not flag asserted targets")
 	}
 	rawBundle := expect(t, f.org(alice, http.MethodPost, "/v1/org/drafts/"+g.GrantID+"/sign",
