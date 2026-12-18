@@ -1,25 +1,99 @@
 "use strict";
 
 const byID = (id) => document.getElementById(id);
-const status = (message) => { byID("status").textContent = message; };
+const say = (id, message) => { byID(id).textContent = message; };
 const decode = (value) => Uint8Array.from(atob(value), (character) => character.charCodeAt(0));
 const encode = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)));
 
+// Plain next steps for the error codes the server returns.
+const advice = {
+  session_required: "You are not signed in, or your session has ended. Use \u201cSign in again\u201d, then retry.",
+  csrf: "The page's security token is no longer valid. Reload the page and try again.",
+  login_failed: "Sign-in did not complete. Go back to the sign-in page and try again.",
+  tester_token_required: "This action needs a tester token that was not supplied.",
+  forbidden: "Your account is not allowed to do this.",
+  not_found: "Nothing was found for that request. Check the grant ID and try again.",
+  conflict: "The grant is not in a state that allows this (for example it was already signed or revoked, or it changed). Review the grant again.",
+  invalid_request: "The server did not accept the request. Check the details and try again.",
+  invalid_json: "The server did not accept the request. Reload the page and try again.",
+  expected_json: "The server did not accept the request. Reload the page and try again.",
+  unexpected_body: "The server did not accept the request. Reload the page and try again.",
+  invalid_url: "The server did not accept the request. Reload the page and try again.",
+  request_too_large: "The request was too large for the server.",
+  rate_limited: "Too many requests. Wait a minute, then try again.",
+  quota_exceeded: "A usage limit has been reached. Try again later or contact the administrator.",
+  busy: "The server is busy. Try again shortly.",
+  not_ready: "The server is not ready yet. Try again shortly.",
+  internal_error: "The server hit an internal error. Try again shortly."
+};
+
+class RequestError extends Error {
+  constructor(message, code, httpStatus, network) {
+    super(message);
+    this.code = code;
+    this.httpStatus = httpStatus;
+    this.network = Boolean(network);
+  }
+}
+
 async function request(path, csrf, body) {
-  const response = await fetch(path, body === undefined ? {} : {
-    method: "POST",
-    headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
-    body: JSON.stringify(body)
-  });
+  let response;
+  try {
+    response = await fetch(path, body === undefined ? {} : {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+      body: JSON.stringify(body)
+    });
+  } catch (error) {
+    throw new RequestError("Could not reach the server. Check your connection and try again.", undefined, 0, true);
+  }
   if (!response.ok) {
-    const problem = await response.json();
-    throw new Error(problem.error || "request_failed");
+    let code;
+    try { code = (await response.json()).error; } catch (ignored) { code = undefined; }
+    const text = advice[code] || "The server refused the request.";
+    throw new RequestError(code ? text + " (" + code + ")" : text, code, response.status, false);
   }
   return response;
 }
 
+// Sends the final request of a ceremony. If the server may have acted but we
+// cannot tell, the outcome is reported as unknown with a way to check.
+async function submit(path, csrf, body, howToCheck) {
+  try {
+    return await request(path, csrf, body);
+  } catch (error) {
+    if (error instanceof RequestError && (error.network || error.httpStatus >= 500)) {
+      throw new Error("The result is unknown: the request was sent, but no clear answer came back. " + howToCheck);
+    }
+    throw error;
+  }
+}
+
+// Turns any failure into a message with a next step. `nothing` says what did
+// not happen when the user dismisses the passkey prompt.
+function explain(error, nothing) {
+  if (error && (error.name === "NotAllowedError" || error.name === "AbortError")) {
+    return "The passkey prompt was closed or timed out. " + nothing + " Try again.";
+  }
+  if (error && error.name === "InvalidStateError") {
+    return "This passkey is already registered. Use a different passkey.";
+  }
+  if (error && error.name === "SecurityError") {
+    return "The browser refused the passkey request for this site address. Check you are on the correct address.";
+  }
+  return (error && error.message) || "Something went wrong. Try again.";
+}
+
 async function showProviders() {
-  const providers = await (await request("/v1/providers")).json();
+  say("status", "Loading sign-in options...");
+  let providers;
+  try {
+    providers = await (await request("/v1/providers")).json();
+  } catch (error) {
+    say("status", "Could not load sign-in options. Reload to try again.");
+    return;
+  }
+  byID("providers").replaceChildren();
   for (const name of providers) {
     const row = document.createElement("li");
     const link = document.createElement("a");
@@ -28,31 +102,33 @@ async function showProviders() {
     row.append(link);
     byID("providers").append(row);
   }
-  if (providers.length === 0) status("No identity provider is configured.");
+  say("status", providers.length === 0 ? "No sign-in option is configured." : "");
 }
 
 async function passkeys() {
+  const unavailable = (message) => {
+    say("register-status", message);
+    say("review-status", message);
+  };
   if (!window.PublicKeyCredential || !window.crypto.subtle) {
-    status("This browser cannot use passkeys on this origin.");
+    unavailable("This browser cannot use passkeys on this origin.");
     return;
   }
-  const session = await (await request("/v1/session")).json();
-  const csrf = session.csrf_token;
+  let csrf;
+  try {
+    csrf = (await (await request("/v1/session")).json()).csrf_token;
+  } catch (error) {
+    unavailable(error.code === "session_required"
+      ? "You are not signed in. Use “Sign in again”, then return to this page."
+      : "Could not start a passkey session. Reload the page, or use “Sign in again”.");
+    return;
+  }
   let reviewed;
   let revocation;
   let busy = false;
-
-  async function refreshKeys() {
-    const keys = await (await request("/v1/org/keys")).json();
-    byID("key").replaceChildren();
-    for (const key of keys) {
-      if (key.alg !== "webauthn" || key.revoked) continue;
-      const option = document.createElement("option");
-      option.value = key.key_id;
-      option.textContent = key.key_id;
-      byID("key").append(option);
-    }
-  }
+  // Bumped whenever the review area is reset. An action whose generation no
+  // longer matches finished after the user moved on.
+  let generation = 0;
 
   function controls() {
     const canSign = Boolean(reviewed && byID("key").value);
@@ -63,24 +139,113 @@ async function passkeys() {
     byID("revoke").disabled = busy || !revocation;
   }
 
-  function onClick(id, action) {
-    byID(id).addEventListener("click", async () => {
+  function placeholder(text) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = text;
+    return option;
+  }
+
+  // The one place the review area is cleared: targets, warnings, exact text,
+  // review message and any prepared revocation. keepGrant retains the reviewed
+  // grant (used when only the selected passkey changes).
+  function resetReview(message, keepGrant) {
+    generation++;
+    revocation = undefined;
+    if (!keepGrant) {
+      reviewed = undefined;
+      byID("targets").replaceChildren();
+      byID("asserted-warning").hidden = true;
+      byID("tester-text").hidden = true;
+      byID("grant").textContent = "";
+    }
+    say("review-status", message || "");
+    controls();
+  }
+
+  // Starts a review-area action and remembers which grant and generation it
+  // belongs to.
+  function begin(id) {
+    return {id, generation};
+  }
+
+  // Shows a review-area result. If the user has moved on, it is labelled as
+  // earlier and kept apart from the current review message.
+  function report(token, message) {
+    if (token.generation === generation) {
+      say("review-status", message);
+      say("earlier-status", "");
+    } else {
+      say("earlier-status", "Earlier action on grant " + token.id + ": " + message);
+    }
+  }
+
+  async function refreshKeys() {
+    const select = byID("key");
+    const previous = select.value;
+    select.disabled = true;
+    select.replaceChildren(placeholder("Loading passkeys..."));
+    controls();
+    let keys;
+    try {
+      keys = await (await request("/v1/org/keys")).json();
+    } catch (error) {
+      select.replaceChildren(placeholder("Passkeys unavailable"));
+      controls();
+      throw error;
+    }
+    select.replaceChildren();
+    for (const key of keys) {
+      if (key.alg !== "webauthn" || key.revoked) continue;
+      const option = document.createElement("option");
+      option.value = key.key_id;
+      option.textContent = key.key_id;
+      select.append(option);
+    }
+    if (select.options.length === 0) {
+      select.replaceChildren(placeholder("No passkey registered yet"));
+      select.disabled = true;
+    } else {
+      select.disabled = false;
+      if (previous && [...select.options].some((option) => option.value === previous)) {
+        select.value = previous;
+      } else if (previous) {
+        select.insertBefore(placeholder("Choose a passkey"), select.firstChild);
+        select.value = "";
+        resetReview("The passkey you selected is no longer available. Choose a passkey; any prepared revocation was dropped.", true);
+      }
+    }
+    controls();
+  }
+
+  function onClick(id, label, slot, action) {
+    const button = byID(id);
+    const original = button.textContent;
+    button.addEventListener("click", async () => {
       if (busy) return;
       busy = true;
+      button.textContent = label;
       controls();
+      const context = {token: undefined, nothing: "Nothing was changed.", say: (message) => {
+        if (context.token) report(context.token, message); else say(slot, message);
+      }};
       try {
-        await action();
+        await action(context);
       } catch (error) {
-        status(error.message);
+        context.say(explain(error, context.nothing));
       } finally {
         busy = false;
+        button.textContent = original;
         controls();
       }
     });
   }
 
-  onClick("register", async () => {
+  onClick("register", "Registering passkey...", "register-status", async (context) => {
+    context.nothing = "No passkey was registered.";
+    say("register-status", "Registering passkey...");
     const options = await (await request("/v1/org/keys/webauthn/options", csrf, {})).json();
+    say("register-status", "Waiting for passkey to register...");
     const credential = await navigator.credentials.create({publicKey: {
       challenge: decode(options.challenge), timeout: options.timeout_ms,
       rp: {id: options.rp_id, name: "Scopex"},
@@ -97,9 +262,14 @@ async function passkeys() {
     };
     const domain = byID("dns-domain").value.trim();
     if (domain) data.dns_domain = domain;
-    await request("/v1/org/keys/webauthn", csrf, data);
-    await refreshKeys();
-    status("Passkey registered.");
+    say("register-status", "Saving passkey...");
+    await submit("/v1/org/keys/webauthn", csrf, data, "Reload the page and check the passkey list before trying again.");
+    try {
+      await refreshKeys();
+      say("register-status", "Passkey registered.");
+    } catch (error) {
+      say("register-status", "Passkey registered, but the passkey list could not be refreshed. Reload the page.");
+    }
   });
 
   function describe(selector) {
@@ -135,46 +305,41 @@ async function passkeys() {
     byID("tester-text").hidden = !(g.contact || g.notes);
   }
 
-  function clearTargets() {
-    byID("targets").replaceChildren();
-    byID("asserted-warning").hidden = true;
-    byID("tester-text").hidden = true;
-  }
-
-  byID("grant-id").addEventListener("input", () => {
-    reviewed = undefined;
-    revocation = undefined;
-    clearTargets();
-    byID("grant").textContent = "";
-    controls();
-  });
+  byID("grant-id").addEventListener("input", () => resetReview(""));
   byID("key").addEventListener("change", () => {
-    revocation = undefined;
-    controls();
+    const hadPreparation = Boolean(revocation);
+    resetReview(hadPreparation
+      ? "Passkey changed. The prepared revocation was dropped; prepare it again for this passkey."
+      : (reviewed ? "Review the exact grant below before signing." : ""), true);
   });
 
-  onClick("review", async () => {
-    reviewed = undefined;
-    revocation = undefined;
-    clearTargets();
-    byID("grant").textContent = "";
+  onClick("review", "Loading grant...", "review-status", async (context) => {
+    resetReview("");
+    say("earlier-status", "");
     const id = byID("grant-id").value.trim();
-    if (!/^[A-Z2-7]{26}$/.test(id)) throw new Error("Enter a grant ID.");
+    if (id === "") throw new Error("Enter a grant ID.");
+    if (!/^[A-Z2-7]{26}$/.test(id)) throw new Error("A grant ID is 26 characters, A-Z and 2-7.");
+    const token = begin(id);
+    context.token = token;
+    say("review-status", "Loading grant " + id + "...");
     const canonical = await (await request("/v1/grants/" + id)).text();
-    if (byID("grant-id").value.trim() !== id) return;
+    if (token.generation !== generation) {
+      report(token, "the grant finished loading after you changed the ID, so it was not shown. Review it again if you still need it.");
+      return;
+    }
     reviewed = {id, canonical};
     showTargets(JSON.parse(canonical));
     byID("grant").textContent = canonical;
-    status("Review the exact grant before signing.");
+    say("review-status", "Review the exact grant below before signing.");
   });
 
-  async function assertion(path, key, options) {
+  async function assertion(path, key, options, howToCheck) {
     const credential = await navigator.credentials.get({publicKey: {
       challenge: decode(options.challenge), rpId: options.rp_id, timeout: options.timeout_ms,
       allowCredentials: [{type: "public-key", id: decode(options.credential_id)}],
       userVerification: "required"
     }});
-    return request(path, csrf, {
+    return submit(path, csrf, {
       ceremony_id: options.ceremony_id,
       credential_id: encode(credential.rawId),
       signature: {
@@ -184,41 +349,71 @@ async function passkeys() {
         authenticator_data: encode(credential.response.authenticatorData),
         client_data_json: encode(credential.response.clientDataJSON)
       }
-    });
+    }, howToCheck);
   }
 
-  onClick("sign", async () => {
+  onClick("sign", "Signing...", "review-status", async (context) => {
+    context.nothing = "Nothing was signed.";
     const {id, canonical} = reviewed;
+    const token = begin(id);
+    context.token = token;
     const key = byID("key").value;
     const path = "/v1/org/drafts/" + id + "/sign";
+    say("review-status", "Preparing signature for grant " + id + "...");
     const options = await (await request(path + "/options", csrf, {key_id: key})).json();
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical));
-    if (encode(digest) !== options.challenge) throw new Error("The grant changed. Review it again.");
-    const result = await assertion(path, key, options);
-    status(result.status === 202 ? "Signed. Another signer is required." : "Grant issued.");
+    if (encode(digest) !== options.challenge) {
+      if (token.generation === generation) {
+        resetReview("The grant changed since you reviewed it, so nothing was signed. Review it again.");
+      } else {
+        report(token, "the grant changed since it was reviewed, so nothing was signed.");
+      }
+      return;
+    }
+    if (token.generation === generation) say("review-status", "Waiting for passkey to sign grant " + id + "...");
+    const result = await assertion(path, key, options, "Review the grant again to check whether it was signed.");
+    report(token, result.status === 202
+      ? "Partly signed: your signature is recorded, but another signer is still required before the grant is issued."
+      : "Grant issued.");
   });
 
-  onClick("prepare-revoke", async () => {
+  onClick("prepare-revoke", "Preparing revocation...", "review-status", async (context) => {
+    context.nothing = "Nothing was revoked.";
     revocation = undefined;
     const id = reviewed.id;
+    const token = begin(id);
+    context.token = token;
     const key = byID("key").value;
     const path = "/v1/org/grants/" + id + "/revoke";
+    say("review-status", "Preparing revocation of grant " + id + "...");
     const options = await (await request(path + "/options", csrf, {key_id: key})).json();
-    if (!reviewed || reviewed.id !== id || byID("key").value !== key) return;
-    revocation = {path, key, options};
-    status("Revocation prepared for " + options.revoked_at + ". Sign to revoke this grant.");
+    if (token.generation !== generation) {
+      report(token, "the revocation was prepared but you have since changed the grant or passkey, so it was discarded. Nothing was revoked.");
+      return;
+    }
+    revocation = {id, path, key, options};
+    say("review-status", "Revocation prepared. Time of revocation: " + options.revoked_at + ". Next step: select “Sign revocation”.");
   });
 
-  onClick("revoke", async () => {
-    const {path, key, options} = revocation;
+  onClick("revoke", "Signing revocation...", "review-status", async (context) => {
+    context.nothing = "Nothing was revoked.";
+    const {id, path, key, options} = revocation;
+    const token = begin(id);
+    context.token = token;
     revocation = undefined;
-    await assertion(path, key, options);
-    status("Grant revoked.");
+    say("review-status", "Waiting for passkey to sign the revocation of grant " + id + "...");
+    await assertion(path, key, options, "Review the grant again to check whether it was revoked.");
+    report(token, "Grant revoked.");
   });
 
-  await refreshKeys();
+  try {
+    await refreshKeys();
+  } catch (error) {
+    say("register-status", "");
+    say("review-status", "Could not load your passkeys. Reload the page to try again.");
+  }
   controls();
 }
 
-if (byID("providers")) showProviders().catch((error) => status(error.message));
-if (byID("passkeys")) passkeys().catch((error) => status(error.message));
+if (byID("providers")) showProviders();
+if (byID("passkeys")) passkeys();
