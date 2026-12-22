@@ -39,9 +39,20 @@ type Witness struct {
 	originBy map[string]string // Lowercase SHA-256 of an origin to the configured origin.
 }
 
-// OpenWitness pins Ed25519 log note keys and opens a durable state file.
+// OpenWitness pins Ed25519 log note keys and opens a durable state file. It
+// creates a missing file, but refuses an existing one without a pinned identity.
 // The same witness identity must retain this state across restarts.
 func OpenWitness(ctx context.Context, path string, signer *WitnessSigner, logKeys []string, clock func() time.Time) (*Witness, error) {
+	return openWitness(ctx, path, signer, logKeys, clock, false)
+}
+
+// InitWitness is OpenWitness for the first start of a new identity. It refuses a
+// state file that already holds one.
+func InitWitness(ctx context.Context, path string, signer *WitnessSigner, logKeys []string, clock func() time.Time) (*Witness, error) {
+	return openWitness(ctx, path, signer, logKeys, clock, true)
+}
+
+func openWitness(ctx context.Context, path string, signer *WitnessSigner, logKeys []string, clock func() time.Time, initialise bool) (*Witness, error) {
 	if signer == nil || clock == nil || len(logKeys) == 0 || len(logKeys) > 1024 {
 		return nil, errors.New("witness requires a key, clock and configured log keys")
 	}
@@ -70,7 +81,7 @@ func OpenWitness(ctx context.Context, path string, signer *WitnessSigner, logKey
 	if path == "" || path == ":memory:" {
 		return nil, errors.New("witness state file is required")
 	}
-	db, err := openWitnessDB(ctx, path, signer.VerifierKey())
+	db, err := openWitnessDB(ctx, path, signer.VerifierKey(), initialise)
 	if err != nil {
 		return nil, err
 	}
@@ -83,13 +94,14 @@ func OpenWitness(ctx context.Context, path string, signer *WitnessSigner, logKey
 	return w, nil
 }
 
-func openWitnessDB(ctx context.Context, path, verifier string) (*sql.DB, error) {
+func openWitnessDB(ctx context.Context, path, verifier string, initialise bool) (*sql.DB, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, errors.New("invalid witness state path")
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err == nil {
+		initialise = true
 		if err := file.Close(); err != nil {
 			return nil, errors.New("could not create witness state")
 		}
@@ -107,7 +119,10 @@ func openWitnessDB(ctx context.Context, path, verifier string) (*sql.DB, error) 
 	}
 	u := url.URL{Scheme: "file", Path: uriPath}
 	u.RawQuery = url.Values{
-		"_pragma": {"busy_timeout(5000)", "synchronous(FULL)", "trusted_schema(OFF)"},
+		"mode": {"rw"}, // Never create a database here.
+		// EXTRA also syncs the directory after the journal is removed, so that a
+		// power cut cannot undo a commit whose cosignature was already sent.
+		"_pragma": {"busy_timeout(5000)", "synchronous(EXTRA)", "trusted_schema(OFF)"},
 		"_txlock": {"immediate"},
 	}.Encode()
 	db, err := sql.Open("sqlite", u.String())
@@ -115,15 +130,27 @@ func openWitnessDB(ctx context.Context, path, verifier string) (*sql.DB, error) 
 		return nil, errors.New("could not open witness state database")
 	}
 	db.SetMaxOpenConns(8)
-	if err := initialiseWitnessDB(ctx, db, verifier); err != nil {
+	if err := checkWitnessDB(ctx, db, verifier, initialise); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return db, nil
 }
 
-func initialiseWitnessDB(ctx context.Context, db *sql.DB, verifier string) error {
+// checkWitnessDB pins the verifier key in a new state, or compares it with the
+// one that an existing state holds.
+func checkWitnessDB(ctx context.Context, db *sql.DB, verifier string, initialise bool) error {
 	bad := errors.New("could not initialise witness state")
+	if !initialise {
+		var pinned string
+		if err := db.QueryRowContext(ctx, "SELECT verifier FROM witness_identity WHERE id=1 AND length(verifier)<=2048").Scan(&pinned); err != nil {
+			return errors.New("could not read a pinned identity from the witness state")
+		}
+		if pinned != verifier {
+			return errors.New("witness key does not match stored identity")
+		}
+		return nil
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return bad
@@ -139,16 +166,14 @@ func initialiseWitnessDB(ctx context.Context, db *sql.DB, verifier string) error
 	if err != nil {
 		return bad
 	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO witness_identity (id, verifier) VALUES (1, ?) ON CONFLICT (id) DO NOTHING", verifier)
+	result, err := tx.ExecContext(ctx, "INSERT INTO witness_identity (id, verifier) VALUES (1, ?) ON CONFLICT (id) DO NOTHING", verifier)
 	if err != nil {
 		return bad
 	}
-	var pinned string
-	if err := tx.QueryRowContext(ctx, "SELECT verifier FROM witness_identity WHERE id=1 AND length(verifier)<=2048").Scan(&pinned); err != nil {
+	if added, err := result.RowsAffected(); err != nil {
 		return bad
-	}
-	if pinned != verifier {
-		return errors.New("witness key does not match stored identity")
+	} else if added == 0 {
+		return errors.New("witness state already holds an identity")
 	}
 	if err := tx.Commit(); err != nil {
 		return bad

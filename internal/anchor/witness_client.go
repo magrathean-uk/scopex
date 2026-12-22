@@ -46,6 +46,10 @@ type WitnessClient struct {
 	remotes []witnessRemote
 	require int
 	prove   ConsistencySource
+
+	// Report, if set before use, receives the failure of each numbered witness
+	// when the others still meet the quorum.
+	Report func(error)
 }
 
 var _ tlog.Augmenter = (*WitnessClient)(nil)
@@ -72,7 +76,7 @@ func NewWitnessClient(endpoints []WitnessEndpoint, require int, prove Consistenc
 		key, _ := parseWitnessKey(witness.VerifierKey)
 		remotes = append(remotes, witnessRemote{u.JoinPath("add-checkpoint").String(), keys[key.keyIdentity]})
 	}
-	return &WitnessClient{remotes, require, prove}, nil
+	return &WitnessClient{remotes: remotes, require: require, prove: prove}, nil
 }
 
 // Augment implements tlog.Augmenter. Verified partial evidence is returned
@@ -121,6 +125,11 @@ func (w *WitnessClient) Augment(ctx context.Context, signed []byte) (tlog.Extras
 	}
 	if len(extras.Cosignatures) < w.require {
 		return extras, errors.Join(append([]error{errors.New("witness quorum not met")}, failures...)...)
+	}
+	if w.Report != nil {
+		for _, failure := range failures {
+			w.Report(failure)
+		}
 	}
 	return extras, nil
 }
