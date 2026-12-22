@@ -135,7 +135,10 @@ func loopbackURL(u *url.URL) bool {
 
 func (p *Provider) AuthorizationURL(redirect, state, nonce, verifier string) string {
 	challenge := sha256.Sum256([]byte(verifier))
-	scope := "openid email profile"
+	scope := "openid email"
+	if p.config.Kind != "google" {
+		scope += " profile" // Entra: preferred_username
+	}
 	if p.config.GoogleAdmin {
 		scope += " " + googleScope
 	}
@@ -146,6 +149,7 @@ func (p *Provider) AuthorizationURL(redirect, state, nonce, verifier string) str
 		"client_id": {p.config.ClientID}, "response_type": {"code"}, "redirect_uri": {redirect},
 		"scope": {scope}, "state": {state}, "nonce": {nonce},
 		"code_challenge": {base64.RawURLEncoding.EncodeToString(challenge[:])}, "code_challenge_method": {"S256"},
+		"prompt": {"select_account"},
 	}
 	return p.config.Authorization + "?" + q.Encode()
 }

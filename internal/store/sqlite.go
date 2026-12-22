@@ -102,6 +102,7 @@ func OpenSQLite(ctx context.Context, path string) (*SQLite, error) {
 		return nil, storageError(err)
 	}
 	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(8)
 	var mode string
 	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err != nil || mode != "wal" {
 		db.Close()

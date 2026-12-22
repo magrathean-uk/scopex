@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/magrathean-uk/scopex/internal/sig"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
+	"github.com/magrathean-uk/scopex/internal/verify"
 	"github.com/magrathean-uk/scopex/internal/webauthnreg"
 )
 
@@ -42,26 +44,39 @@ func ceremonyIndex(org string, c ceremony) authz.Hash {
 	return authz.Digest(stableID("ceremony", org, c.purpose, c.grantID, c.keyID))
 }
 
+// ceremonyTable keeps registrations apart, so that they never use the space
+// that signing and revocation need.
+func (s *Server) ceremonyTable(purpose string) *authz.Expiring[ceremony] {
+	if purpose == registerPasskey {
+		return s.registrations
+	}
+	return s.ceremonies
+}
+
 func (s *Server) giveCeremony(r *http.Request, a actor, c *ceremony) error {
-	_, binding, ok := s.currentSession(r)
+	_, binding, ok, err := s.currentSession(r)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		return errForbidden
 	}
 	c.id = authz.Token()
 	c.session = binding
-	if !s.ceremonies.Put(ceremonyIndex(a.org, *c), *c, s.now(), challengeTTL) {
-		return errBusy
-	}
+	s.ceremonyTable(c.purpose).PutFor(a.org+"/"+a.principal, ceremonyQuota, ceremonyIndex(a.org, *c), *c, s.now(), challengeTTL)
 	return nil
 }
 
 func (s *Server) takeCeremony(r *http.Request, a actor, purpose, id, grantID, keyID string) (ceremony, error) {
-	_, binding, ok := s.currentSession(r)
+	_, binding, ok, err := s.currentSession(r)
+	if err != nil {
+		return ceremony{}, err
+	}
 	if !ok || !authz.ValidToken(id) {
 		return ceremony{}, errForbidden
 	}
 	requested := ceremony{purpose: purpose, id: id, grantID: grantID, keyID: keyID}
-	c, ok := s.ceremonies.Take(ceremonyIndex(a.org, requested), s.now(), func(c ceremony) bool {
+	c, ok := s.ceremonyTable(purpose).Take(ceremonyIndex(a.org, requested), s.now(), func(c ceremony) bool {
 		return c.purpose == purpose && c.grantID == grantID && c.keyID == keyID &&
 			authz.Equal([]byte(c.id), []byte(id)) && authz.Equal(c.session[:], binding[:])
 	})
@@ -113,6 +128,17 @@ func (s *Server) activeKey(ctx context.Context, a actor, id string) (keyOwner, s
 		}
 		return err
 	})
+	return owner, key, err
+}
+
+// approvalKey is activeKey for signing a grant. A key logged as idp-admin
+// vouches for that role, so its owner must still hold it. Revoking a grant
+// with such a key stays possible without the role.
+func (s *Server) approvalKey(ctx context.Context, a actor, id string) (keyOwner, store.Key, error) {
+	owner, key, err := s.activeKey(ctx, a, id)
+	if err == nil && key.Entry.Assurance == tlog.IDPAdmin && !a.admin {
+		err = errAdminRole
+	}
 	return owner, key, err
 }
 
@@ -301,8 +327,19 @@ func (s *Server) checkDNS(ctx context.Context, org, untrustedDomain string, fing
 	dnsCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	txt, err := s.resolver.LookupTXT(dnsCtx, "_scopex."+domain+".")
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		return errInvalid
+	}
+	if err != nil {
+		s.logFailure(ctx, "DNS lookup at key enrolment failed", err)
+		return errDNS
+	}
 	wanted := base64.StdEncoding.EncodeToString(fingerprint[:])
-	if err != nil || !slices.ContainsFunc(txt, func(record string) bool { return strings.TrimSpace(record) == wanted }) {
+	if !slices.ContainsFunc(txt, func(record string) bool {
+		value := strings.TrimPrefix(strings.TrimSpace(record), verify.DNSKeyRecordPrefix)
+		return strings.TrimSpace(value) == wanted
+	}) {
 		return errInvalid
 	}
 	return nil
