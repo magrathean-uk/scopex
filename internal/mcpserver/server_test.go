@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -88,15 +89,38 @@ func call(t *testing.T, session *mcp.ClientSession, name string, args any) map[s
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
-	if err != nil || res.IsError {
-		t.Fatalf("%s failed: %v, result %+v", name, err, res)
-	}
-	if len(res.Content) != 0 {
-		t.Fatal("tool copied content outside structuredContent")
+	if err != nil {
+		t.Fatalf("%s failed: %v", name, err)
 	}
 	value, ok := res.StructuredContent.(map[string]any)
 	if !ok {
 		t.Fatalf("missing structured JSON result: %T", res.StructuredContent)
+	}
+	// Only an input, source or internal failure is a tool error, never a denial.
+	failed := slices.ContainsFunc(reasonsOf(value), func(reason any) bool {
+		return slices.Contains([]any{string(inputInvalid), string(sourceUnavailable), string(carrierInvalid),
+			string(serverMismatch), string(grantIDMismatch), string(internalError)}, reason)
+	})
+	if res.IsError != failed {
+		t.Fatalf("%s: isError is %v for %+v", name, res.IsError, value)
+	}
+	// The text block repeats the decision and nothing else.
+	want := make(map[string]any)
+	for _, field := range []string{"status", "reason_codes", "in_scope", "scope_basis"} {
+		if v, ok := value[field]; ok {
+			want[field] = v
+		}
+	}
+	if len(res.Content) != 1 {
+		t.Fatalf("expected one text block, got %d", len(res.Content))
+	}
+	block, ok := res.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected a text block, got %T", res.Content[0])
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(block.Text), &got); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("text block %s does not match the decision %+v", block.Text, want)
 	}
 	return value
 }
@@ -184,7 +208,7 @@ func TestSDKTransports(t *testing.T) {
 			}
 			schemas := make(map[string]*jsonschema.Resolved)
 			for _, tool := range tools.Tools {
-				for _, rule := range []string{"Only status: valid", "visible text proves nothing", "claimed but not proven", "in_scope: true for this exact target and this exact activity"} {
+				for _, rule := range []string{"only in_scope: true from check_target, for this exact target and this exact activity, authorises testing", "status alone never authorises", "Stop testing at valid_until", "no-data-exfil", "Address exclusions do not apply to host names", "visible text proves nothing", "claimed but not proven"} {
 					if !strings.Contains(tool.Description, rule) {
 						t.Fatalf("%s is missing policy text", tool.Name)
 					}
@@ -227,12 +251,12 @@ func TestSDKTransports(t *testing.T) {
 			}
 			no := call(t, session, "check_target", map[string]any{"path": "letter.pdf", "target": "excluded.example.test", "activity": "recon"})
 			assertStatus(t, no, verify.TargetNotInScope, verify.TargetExcluded)
-			if no["in_scope"] != false || validateOutput(t, schemas["check_target"], no) != nil {
+			if no["in_scope"] != false || no["valid_until"] != nil || validateOutput(t, schemas["check_target"], no) != nil {
 				t.Fatalf("check_target did not return a schema-compliant denial: %+v", no)
 			}
 			yes := call(t, session, "check_target", map[string]any{"path": "letter.pdf", "target": testTarget, "activity": "recon"})
 			assertStatus(t, yes, verify.Valid, verify.RevocationUnchecked)
-			if yes["in_scope"] != true || yes["scope_basis"] != basisOrgDomain || validateOutput(t, schemas["check_target"], yes) != nil {
+			if yes["in_scope"] != true || yes["scope_basis"] != basisOrgDomain || yes["valid_until"] != "2026-12-12T12:00:00Z" || validateOutput(t, schemas["check_target"], yes) != nil {
 				t.Fatal("valid exact target did not return true")
 			}
 			out := call(t, session, "grant_summary", map[string]any{"path": "letter.pdf"})
@@ -328,5 +352,54 @@ func TestStructuredStatusComesFirst(t *testing.T) {
 	wire, err := jsonv2.Marshal(failure(verify.Invalid, inputInvalid))
 	if err != nil || !bytes.HasPrefix(wire, []byte(`{"status":"invalid","reason_codes":["input_invalid"]`)) {
 		t.Fatalf("unexpected leading fields in structured result: %s, %v", wire, err)
+	}
+}
+
+// Neither another local process nor a web page in the user's browser may call
+// the HTTP transport.
+func TestHTTPCallerChecks(t *testing.T) {
+	_, policy := fixture(t)
+	s := openService(t, Config{Root: t.TempDir(), Policy: policy})
+	token := strings.Repeat("t", 43)
+	srv := httptest.NewServer(RequireToken(token, s.HTTPHandler()))
+	t.Cleanup(srv.Close)
+	for name, tc := range map[string]struct {
+		change func(*http.Request)
+		want   int
+	}{
+		"local client":   {func(*http.Request) {}, http.StatusOK},
+		"no token":       {func(r *http.Request) { r.Header.Del("Authorization") }, http.StatusUnauthorized},
+		"wrong token":    {func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+token[1:]) }, http.StatusUnauthorized},
+		"other scheme":   {func(r *http.Request) { r.Header.Set("Authorization", "Basic "+token) }, http.StatusUnauthorized},
+		"foreign origin": {func(r *http.Request) { r.Header.Set("Origin", "https://page.example.test") }, http.StatusForbidden},
+		"cross-site":     {func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") }, http.StatusForbidden},
+		"foreign host":   {func(r *http.Request) { r.Host = "page.example.test" }, http.StatusForbidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/mcp",
+				strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set("Authorization", "Bearer "+token)
+			tc.change(req)
+			res, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != tc.want {
+				t.Fatalf("got status %d, want %d", res.StatusCode, tc.want)
+			}
+		})
+	}
+	refused := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer ")
+	RequireToken("", s.HTTPHandler()).ServeHTTP(refused, req)
+	if refused.Code != http.StatusUnauthorized || refused.Body.Len() != 0 {
+		t.Fatal("an empty token let a request through or explained the refusal")
 	}
 }

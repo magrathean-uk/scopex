@@ -20,6 +20,7 @@ import (
 
 // logFixture is a live log with the same grant as testdata/golden/bundle.json,
 // so the MCP client can be tested against a real signed revocation status.
+// The optional edits change the grant before it is signed.
 type logFixture struct {
 	db     store.Store
 	logKey string
@@ -29,7 +30,7 @@ type logFixture struct {
 	digest canon.Digest
 }
 
-func makeLogFixture(t *testing.T) logFixture {
+func makeLogFixture(t *testing.T, edits ...func(*grant.Grant)) logFixture {
 	t.Helper()
 	ctx := context.Background()
 	at := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
@@ -57,6 +58,9 @@ func makeLogFixture(t *testing.T) logFixture {
 		Activities: []grant.Activity{grant.Recon}, Constraints: grant.Constraints{Flags: []grant.ConstraintFlag{grant.NoDoS}},
 		Contact: "soc@example.test", Notes: "<fixture> — free text", Salt: bytes.Repeat([]byte{0x44}, 32),
 		IssuedAt: at.Add(-30 * time.Minute),
+	}
+	for _, edit := range edits {
+		edit(&g)
 	}
 	digest, err := g.Digest()
 	if err != nil {

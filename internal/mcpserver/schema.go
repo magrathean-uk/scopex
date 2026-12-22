@@ -43,7 +43,7 @@ func inputSchema(targetRequired, activityRequired bool) schema {
 		"server_url": serverURL,
 		"activity": func() schema {
 			a := activityEnum()
-			a["description"] = "The exact activity you intend to run against the target. The grant must list it and no constraint may forbid it."
+			a["description"] = "The exact activity you intend to run against the target. The grant must list it, and no-dos forbids dos."
 			return a
 		}(),
 	})
@@ -68,12 +68,14 @@ func activityEnum() schema {
 }
 
 func constraintSchema() schema {
-	return object(schema{
+	s := object(schema{
 		"flags": array(enum(grant.NoDoS, grant.NoDataExfil, grant.BusinessHoursOnly)),
 		"business_hours": object(schema{
 			"timezone": text(128, ""), "start": text(5, ""), "end": text(5, ""),
 		}, "timezone", "start", "end"),
 	}, "flags")
+	s["description"] = constraintPolicy
+	return s
 }
 
 func outputSchema(targetCheck, summary bool) schema {
@@ -104,7 +106,7 @@ func outputSchema(targetCheck, summary bool) schema {
 			verify.CheckpointFromFuture, verify.TesterUnbound, verify.TesterProofRequired, verify.TesterProofInvalid,
 			verify.DomainControlUnverified, verify.IdentityOperatorAttestedReason,
 			verify.ActivityNotListed, verify.ActivityForbidden, verify.ActivityInvalid,
-			inputInvalid, sourceUnavailable, carrierInvalid, serverMismatch, grantIDMismatch,
+			inputInvalid, sourceUnavailable, carrierInvalid, serverMismatch, grantIDMismatch, internalError,
 		)),
 		"v": schema{"type": "integer", "const": verify.VerdictVersion},
 		"targets": array(object(schema{
@@ -132,6 +134,8 @@ func outputSchema(targetCheck, summary bool) schema {
 		properties["scope_basis"] = schema{"type": "string",
 			"enum":        []string{basisNone, basisOrgDomain, basisAssertedAccepted, basisAssertedRefused},
 			"description": "org-domain: target under a logged organisation domain. asserted-*: the organisation claimed the asset and nobody proved it; accepted only when the MCP host operator started the server with --accept-asserted. none: no target matched."}
+		properties["valid_until"] = schema{"type": "string", "format": "date-time",
+			"description": "Present only when in_scope is true: the earlier of the end of the grant and the end of today's business hours. Stop testing at this time. It does not foresee a revocation, so call check_target again every few minutes during long work."}
 		required = append(required, "in_scope", "scope_basis")
 	}
 	if summary {

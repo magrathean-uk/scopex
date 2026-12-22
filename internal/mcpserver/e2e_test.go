@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -28,17 +29,22 @@ func TestBuiltTransports(t *testing.T) {
 	if binary == "" || root == "" {
 		t.Skip("run via scripts/e2e-pdf-mcp.sh")
 	}
-	args := []string{"--root", root, "--log-public-key", filepath.Join(root, "log.pub")}
+	args := []string{"--root", root, "--log-public-key", filepath.Join(root, "log.pub"), "--dns-check=false"}
 	for _, mode := range []string{"stdio", "http"} {
 		t.Run(mode, func(t *testing.T) {
 			var transport mcp.Transport
 			if mode == "stdio" {
 				transport = &mcp.CommandTransport{Command: exec.CommandContext(t.Context(), binary, args...)}
 			} else {
-				addr := startLocal(t, binary, append(args, "--http", "127.0.0.1:0"), func(line string) string {
+				token := strings.Repeat("t", 43)
+				tokenPath := filepath.Join(t.TempDir(), "http.token")
+				if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				addr := startLocal(t, binary, append(args, "--http", "127.0.0.1:0", "--http-token-file", tokenPath), func(line string) string {
 					return strings.TrimPrefix(line, "scopex-mcp listening on ")
 				})
-				transport = &mcp.StreamableClientTransport{Endpoint: "http://" + addr + "/mcp"}
+				transport = &mcp.StreamableClientTransport{Endpoint: "http://" + addr + "/mcp", HTTPClient: &http.Client{Transport: bearer(token)}}
 			}
 			session := connect(t, transport)
 			in := map[string]any{"path": "letter.pdf", "target": e2eTarget}
@@ -57,6 +63,15 @@ func TestBuiltTransports(t *testing.T) {
 			}
 		})
 	}
+}
+
+// bearer adds the token of the HTTP transport to each request.
+type bearer string
+
+func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+string(b))
+	return http.DefaultTransport.RoundTrip(r)
 }
 
 // This part runs when the sibling scopexd binary is available. It uses the
@@ -89,28 +104,18 @@ func TestBuiltScopexd(t *testing.T) {
 		return event.Address
 	})
 	cmd := exec.CommandContext(t.Context(), binary,
-		"--root", root, "--log-public-key", filepath.Join(root, "log.pub"),
+		"--root", root, "--log-public-key", filepath.Join(root, "log.pub"), "--dns-check=false",
 		"--server-url", "http://"+addr, "--tester-key", filepath.Join(root, "tester.key"))
 	session := connect(t, &mcp.CommandTransport{Command: cmd})
 	in := map[string]any{"path": "letter.pdf", "target": e2eTarget, "activity": "recon"}
 	out := call(t, session, "check_target", in)
-	// A scopexd with POST /v1/revocation-status gives valid; one without it
-	// gives an unverified revocation, which must never be in scope.
-	switch out["status"] {
-	case string(verify.Valid):
-		if out["in_scope"] != true {
-			t.Fatalf("signed status did not authorise: %+v", out)
-		}
-	default:
-		assertStatus(t, out, verify.ValidWithWarnings, verify.RevocationUnverified)
-		if out["in_scope"] != false {
-			t.Fatal("unverified revocation status was in scope")
-		}
+	assertStatus(t, out, verify.Valid, "")
+	if out["in_scope"] != true {
+		t.Fatalf("signed status did not authorise: %+v", out)
 	}
 	if out["tester_bound"] != true {
 		t.Fatal("the real Scopex server did not bind the tester")
 	}
-	signed := out["status"] == string(verify.Valid)
 
 	revoke := exec.CommandContext(t.Context(), filepath.Join(root, "scopex"), "grant", "revoke",
 		"--db", filepath.Join(root, "state.sqlite"), "--grant-id", os.Getenv("SCOPEX_E2E_GRANT_ID"),
@@ -119,9 +124,7 @@ func TestBuiltScopexd(t *testing.T) {
 		t.Fatalf("fixture revocation failed: %v %s", err, output)
 	}
 	out = call(t, session, "check_target", in)
-	if signed {
-		assertStatus(t, out, verify.Revoked, verify.GrantRevoked)
-	}
+	assertStatus(t, out, verify.Revoked, verify.GrantRevoked)
 	if out["in_scope"] != false {
 		t.Fatal("online revocation should deny the target")
 	}
