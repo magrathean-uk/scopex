@@ -3,5 +3,5 @@ package web
 
 import "embed"
 
-//go:embed login.html complete.html passkeys.html ceremony.js
+//go:embed login.html complete.html passkeys.html passkeys.css ceremony.js
 var Assets embed.FS
