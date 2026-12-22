@@ -9,11 +9,11 @@
 
 - The organisation that owns a system signs a **grant** (targets, exclusions, window, activities, tester) with a passkey or an Ed25519 key.
 - The grant's digest goes into a public append-only transparency log. Targets, tester names and test windows are not published.
-- An AI agent, tool or person verifies the grant before touching the target and gets one decision: in scope for this exact target and activity, or not. A forged or edited PDF fails; a revoked, expired, out-of-scope or stolen grant is reported as such.
+- An AI agent, tool or person verifies the grant before touching the target and gets one decision: in scope for this exact target and activity, or not. An altered grant fails, and an expired or out-of-scope one is reported as such. A stolen grant is reported when the tester's key is checked, a revoked one when revocation is checked live. The visible text of the PDF is never checked, so read the grant from the verifier and not from the page.
 - Written in Go with no cgo. Linux first, also macOS and Windows.
 
 > [!NOTE]
-> Pre-release. The formats are versioned but may still change. There is no hosted service; you run it yourself. It has not been independently audited.
+> Pre-release. The formats are versioned but may still change. There is no hosted service; you run it yourself. It has not been independently audited. Sign-in has been tested only against a local fake provider, not against a live Google or Entra tenant.
 
 ## Documentation
 
@@ -29,11 +29,14 @@
 go install github.com/magrathean-uk/scopex/cmd/...@latest
 ```
 
+`@latest` gives the newest commit on `main`. `@2026.12.0` asks for the release.
+
 To build and test from a checkout:
 
 ```sh
 CGO_ENABLED=0 go build -o bin/ ./cmd/...
 go test ./...
+(cd fuzz && go test ./...)     # fuzz seeds through every oracle
 bash scripts/e2e.sh            # CLI flow
 bash scripts/e2e-server.sh     # server with a fake identity provider
 bash scripts/e2e-pdf-mcp.sh    # PDF carrier and MCP

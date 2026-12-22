@@ -1,12 +1,10 @@
-# Build image for the scopex fuzz binaries. Multi-arch: builds unchanged for linux/arm64 (AIRR
-# Isambard-AI, Grace) and linux/amd64 (hostman); the base tag is multi-arch and the Go archives
-# below are pinned by checksum for both.
+# Build image for the scopex fuzz binaries. Multi-arch: builds unchanged for linux/arm64 and
+# linux/amd64; the base tag is multi-arch and the Go archives below are pinned by checksum for both.
 #
-#   podman build -t fuzz-mp-scopex -f fuzz/Containerfile .              (context: the repository root)
-#   podman build --platform linux/arm64 -t fuzz-mp-scopex:arm64 -f fuzz/Containerfile .
+#   podman build -t scopex-fuzz -f fuzz/Containerfile .              (context: the repository root)
+#   podman build --platform linux/arm64 -t scopex-fuzz:arm64 -f fuzz/Containerfile .
 #
-# Kit manifest row (projects.tsv): scopex <share> containerfile:scopex/fuzz/Containerfile scopex
-# The kit then runs fuzz/hostman-build.sh inside the image. The image carries Go 1.27.4, clang 18,
+# Run fuzz/hostman-build.sh inside the image. The image carries Go 1.27.4, clang 18,
 # the Go module cache for the product and the fuzz module (the build needs no network, GOPROXY is
 # off) and a prebuilt go-118-fuzz-build (GO118_FUZZ_BUILD_BIN). Rebuild the image when go.mod,
 # go.sum, fuzz/go.mod or fuzz/go.sum change.
