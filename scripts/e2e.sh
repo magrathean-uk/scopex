@@ -4,7 +4,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 work="$(mktemp -d "${TMPDIR:-/tmp}/scopex-e2e.XXXXXXXX")"
 cleanup() {
-    rm -f -- "$work"/{scopex,state.sqlite,state.sqlite-shm,state.sqlite-wal,signer.key,signer.pub,tester.key,tester.pub,log.key,log.pub,evidence,grant.json,draft-copy.json,signature.json,bundle.json,tampered.json,refreshed.json,old.note,new.note,consistency.json,inclusion.json}
+    rm -f -- "$work"/{scopex,state.sqlite,state.sqlite-shm,state.sqlite-wal,signer.key,signer.pub,tester.key,tester.pub,log.key,log.pub,evidence,grant.json,draft-copy.json,signature.json,bundle.json,tampered.json,refreshed.json,old.note,new.note,consistency.json,inclusion.json,member-grant.json,member-signature.json,member-bundle.json}
     rmdir -- "$work"
 }
 trap cleanup EXIT
@@ -20,6 +20,15 @@ expect_json() {
     if [[ "$actual" != "$want_code" || "$output" != *"\"status\":\"$want_status\""* || "$output" != *"$required"* ]]; then
         printf 'Expected status %s, exit %s and field %s; got exit %s and %s\n' \
             "$want_status" "$want_code" "$required" "$actual" "$output" >&2
+        exit 1
+    fi
+}
+
+expect_usage_error() {
+    local actual=0 output
+    output="$("$scopex" "$@" 2>/dev/null)" || actual=$?
+    if [[ "$actual" != 2 || -n "$output" ]]; then
+        printf 'Expected exit 2 and no output; got exit %s and %s\n' "$actual" "$output" >&2
         exit 1
     fi
 }
@@ -58,6 +67,7 @@ copied="$("$scopex" --json grant new --in "$work/grant.json" --out "$work/draft-
 "$scopex" grant sign --grant "$work/grant.json" --key "$work/signer.key" --key-id key-1 --out "$work/signature.json" > /dev/null
 issue=(grant issue --db "$db" --grant "$work/grant.json" --signature "$work/signature.json" --log-key "$work/log.key")
 "$scopex" "${issue[@]}" --out "$work/bundle.json" > /dev/null
+[[ "$(<"$work/bundle.json")" != *'"identity_evidence"'* ]]
 
 verify=(bundle verify --bundle "$work/bundle.json" --log-public-key "$work/log.pub")
 expect_json 0 valid '"tester_bound":true' "${verify[@]}" --target 'https://OK.example.test.:443/api' --tester-key "$work/tester.key"
@@ -74,6 +84,12 @@ expect_json 1 target-not-in-scope '"target_excluded"' "${verify[@]}" --target 'h
 expect_json 0 valid '"matched":true' "${verify[@]}" --target 'https://skip.example.test/privateers'
 expect_json 1 expired '"window_ended"' "${verify[@]}" --target 'ok.example.test' --at "$end"
 expect_json 1 invalid '"tester_proof_invalid"' "${verify[@]}" --target 'ok.example.test' --tester-key "$work/signer.key"
+
+expect_json 0 valid '"matched":true' "${verify[@]}" --target 'ok.example.test' --origin scopex-local
+expect_usage_error "${verify[@]}" --target 'ok.example.test' --origin other.example.test
+expect_usage_error bundle verify --bundle "$work/bundle.json" --log-public-key "$work/signer.pub" --target 'ok.example.test'
+expect_usage_error "${verify[@]}"
+expect_usage_error "${verify[@]}" --target 'ok.example.test' --activity ''
 
 sed 's/demonstration record/tampered record/' "$work/bundle.json" > "$work/tampered.json"
 expect_json 1 invalid '"signature_invalid"' bundle verify --bundle "$work/tampered.json" --log-public-key "$work/log.pub" --target 'ok.example.test'
@@ -94,11 +110,24 @@ expect_json 0 valid '"revocation_unchecked"' "${verify[@]}" --target 'ok.example
 consistency=(log verify-consistency --proof "$work/consistency.json" --log-public-key "$work/log.pub")
 expect_json 0 valid '' "${consistency[@]}" --old "$work/old.note" --new "$work/new.note"
 expect_json 1 invalid '' "${consistency[@]}" --old "$work/new.note" --new "$work/old.note"
+expect_usage_error "${consistency[@]}" --old "$work/old.note" --new "$work/new.note" --origin other.example.test
 
 "$scopex" key revoke --db "$db" --org demo --key-id key-1 > /dev/null
 reused="$("$scopex" --json "${issue[@]}" --out "$work/refreshed.json")"
 [[ "$reused" == *'"index":2'* ]]
 expect_json 1 valid-with-warnings '"key_revoked_after_issuance"' bundle verify --bundle "$work/refreshed.json" \
+    --log-public-key "$work/log.pub" --target 'ok.example.test'
+
+# A key enrolled at the default assurance can give a warning at best.
+"$scopex" key add --db "$db" --org demo --key-id key-2 --public "$work/tester.pub" > /dev/null
+"$scopex" grant new --org demo --domains example.test --tester-name 'Example Tester' \
+    --tester-key "$work/tester.pub" --target '*.example.test' --not-before "$start" --not-after "$end" \
+    --activities recon --contact 'soc@example.test' --out "$work/member-grant.json" > /dev/null
+"$scopex" grant sign --grant "$work/member-grant.json" --key "$work/tester.key" --key-id key-2 \
+    --out "$work/member-signature.json" > /dev/null
+"$scopex" grant issue --db "$db" --grant "$work/member-grant.json" --signature "$work/member-signature.json" \
+    --log-key "$work/log.key" --out "$work/member-bundle.json" > /dev/null
+expect_json 1 valid-with-warnings '"signer_member_assurance"' bundle verify --bundle "$work/member-bundle.json" \
     --log-public-key "$work/log.pub" --target 'ok.example.test'
 
 printf '%s\n' 'Scopex local workflow passed.'

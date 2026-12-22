@@ -20,7 +20,7 @@ import (
 
 func (c *command) grantNew(_ context.Context, args []string) (int, error) {
 	f := flags("grant new")
-	in := f.String("in", "", "JSON draft `file`. Not allowed with any flag except -out.")
+	in := f.String("in", "", "JSON draft `file`. Not allowed with any flag except -out. Its issued_at is kept if it has one; the grant ID and salt are always new.")
 	out := f.String("out", "", newFile("canonical grant"))
 	org := f.String("org", "", descOrg)
 	domains := f.String("domains", "", "Comma-separated verified organisation domains.")
@@ -33,7 +33,7 @@ func (c *command) grantNew(_ context.Context, args []string) (int, error) {
 	end := f.String("not-after", "", "End `time` in RFC 3339.")
 	issued := f.String("issued-at", "", "Issue `time` in RFC 3339. Default: now.")
 	activities := f.String("activities", "", "Comma-separated activities.")
-	constraints := f.String("constraints", "", "Comma-separated constraint flags.")
+	constraints := f.String("constraints", "", "Comma-separated constraint flags. business-hours-only applies every day, including weekends.")
 	timezone := f.String("timezone", "", "IANA time zone `name` for business hours.")
 	businessStart := f.String("business-start", "", "Local start `time` of business hours, as HH:MM.")
 	businessEnd := f.String("business-end", "", "Local end `time` of business hours, as HH:MM.")
@@ -123,7 +123,15 @@ func (c *command) grantNew(_ context.Context, args []string) (int, error) {
 	if err := writeFile(*out, encoded, 0o600); err != nil {
 		return 2, err
 	}
+	c.warnEnded(g)
 	return 0, c.output(map[string]string{"grant_id": g.GrantID}, g.GrantID)
+}
+
+// warnEnded reports a grant that grant issue would refuse, without its times.
+func (c *command) warnEnded(g grant.Grant) {
+	if !time.Now().Before(g.NotAfter) {
+		fmt.Fprintln(c.err, "warning: the test window of this grant has already ended; grant issue will refuse it")
+	}
 }
 
 func loadGrant(path string) (grant.Grant, error) {
@@ -166,6 +174,7 @@ func (c *command) grantSign(_ context.Context, args []string) (int, error) {
 	if err := writeFile(*out, wire, 0o600); err != nil {
 		return 2, err
 	}
+	c.warnEnded(g)
 	return 0, c.output(map[string]string{"key_id": signature.KeyID}, "grant signed")
 }
 
@@ -204,6 +213,8 @@ func (c *command) grantIssue(ctx context.Context, args []string) (int, error) {
 	var allowedOrigins, sigPaths stringsFlag
 	f.Var(&allowedOrigins, "allowed-origin", descOrigins)
 	f.Var(&sigPaths, "signature", "Detached signature `file`. Repeatable: give one to sixteen.")
+	includeEvidence := f.Bool("include-identity-evidence", false, "Put the raw identity evidence from org add into the bundle. "+
+		"This discloses it, for example a whole ID token, to everyone who gets the bundle or its PDF. Default: left out.")
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
@@ -247,6 +258,9 @@ func (c *command) grantIssue(ctx context.Context, args []string) (int, error) {
 		if err != nil {
 			return err
 		}
+		if !*includeEvidence {
+			b.IdentityEvidence = nil
+		}
 		data, err = b.Canonical()
 		return err
 	})
@@ -262,6 +276,9 @@ func (c *command) grantIssue(ctx context.Context, args []string) (int, error) {
 func issueOrReuse(w store.Writer, g grant.Grant, signatures []sig.Envelope, policy sig.WebAuthnPolicy) (int64, error) {
 	saved, err := w.Grant(g.GrantID)
 	if errors.Is(err, store.ErrNotFound) {
+		if !time.Now().Before(g.NotAfter) {
+			return 0, errors.New("the test window of this grant has already ended; create and sign a new grant")
+		}
 		return w.IssueGrant(g, signatures, policy)
 	}
 	if err != nil {
