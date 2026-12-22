@@ -3,6 +3,7 @@ package grant
 import (
 	"bytes"
 	"crypto/ed25519"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -42,16 +43,42 @@ func TestGrantCanonicalAndLimits(t *testing.T) {
 			t.Errorf("accepted malformed or noncanonical grant")
 		}
 	}
-	for _, modify := range []func(*Grant){
+	exclusion := []Exclusion{{Type: Domain, Domain: "skip.example.com"}}
+	full := g
+	full.Targets, full.Exclusions = slices.Repeat(g.Targets, MaxTargets), slices.Repeat(exclusion, MaxTargets)
+	if err := full.Validate(); err != nil {
+		t.Errorf("rejected a grant at the target and exclusion limits: %v", err)
+	}
+	for i, modify := range []func(*Grant){
 		func(g *Grant) { g.Notes += "é" },
 		func(g *Grant) { g.NotAfter = g.NotAfter.Add(time.Nanosecond) },
-		func(g *Grant) { g.Targets = make([]Target, MaxTargets+1) },
+		func(g *Grant) { g.Targets = slices.Repeat(g.Targets, MaxTargets+1) },
+		func(g *Grant) { g.Exclusions = slices.Repeat(exclusion, MaxTargets+1) },
 		func(g *Grant) { g.Constraints.Flags = []ConstraintFlag{BusinessHoursOnly} },
+		func(g *Grant) { g.Constraints.Flags = []ConstraintFlag{"no-such-flag"} },
+		func(g *Grant) { g.Constraints.Flags = []ConstraintFlag{NoDoS, NoDoS} },
+		func(g *Grant) { g.Activities = []Activity{"no-such-activity"} },
+		func(g *Grant) { g.Activities = []Activity{Recon, Recon} },
 	} {
 		invalid := g
 		modify(&invalid)
 		if err := invalid.Validate(); err == nil {
-			t.Error("accepted grant beyond a schema limit")
+			t.Errorf("case %d: accepted grant beyond a schema limit", i)
+		}
+	}
+	for _, selector := range []Selector{
+		{Type: Domain, Domain: "other.example"},
+		{Type: CIDR, CIDR: "192.0.2.0/24"},
+		{Type: CloudAccount, Provider: "aws", AccountID: "123"},
+	} {
+		claimed := g
+		claimed.Targets = []Target{{Selector: selector, Basis: Asserted}}
+		if err := claimed.Validate(); err != nil {
+			t.Fatalf("rejected asserted %s target: %v", selector.Type, err)
+		}
+		claimed.Targets = []Target{{Selector: selector, Basis: OrgDomain}}
+		if err := claimed.Validate(); err == nil {
+			t.Errorf("accepted a false org-domain label on a %s target", selector.Type)
 		}
 	}
 }
@@ -93,10 +120,19 @@ func TestTargetMatching(t *testing.T) {
 	}
 	for _, input := range []string{"127.1", "0x7f000001", "2130706433", "*.example.com",
 		"https://user@example.com/", "https://example.com/a%2Fb", "https://example.com/a/%2e%2e",
+		"https://example.com/a/..%20/b", "https://example.com/a/.%20%20/b",
 		"https://example.com/a%252Fb", "https://example.com:0", "http://[fe80::1%25eth0]/"} {
 		if _, err := ParseTarget(input); err == nil {
 			t.Errorf("accepted ambiguous target %q", input)
 		}
+	}
+	// Trailing spaces make a query ambiguous but leave a signed selector valid.
+	if _, err := (Selector{Type: URL, Scheme: "https", Host: "example.com", PathPrefix: "/a/.. /b"}).Normalize(); err != nil {
+		t.Errorf("rejected a selector that may already be signed: %v", err)
+	}
+	app := Grant{Targets: []Target{{Selector: Selector{Type: URL, Scheme: "https", Host: "example.com", PathPrefix: "/app"}}}}
+	if match, err := app.MatchTarget("https://example.com/app/..%20/admin"); err == nil || len(match.Targets) != 0 {
+		t.Error("a parent segment with a trailing space matched the prefix it leaves")
 	}
 	g := Grant{
 		Targets:    []Target{{Selector: Selector{Type: Domain, Domain: "*.example.com"}}},
@@ -123,5 +159,9 @@ func TestBusinessHours(t *testing.T) {
 	if c.AllowsTime(start.Add(-time.Second)) || !c.AllowsTime(start) ||
 		c.AllowsTime(start.Add(8*time.Hour)) {
 		t.Fatal("business hours did not apply the local time and half-open boundaries")
+	}
+	saturday := start.AddDate(0, 0, 3)
+	if saturday.Weekday() != time.Saturday || !c.AllowsTime(saturday) {
+		t.Fatal("business hours did not apply to every calendar day")
 	}
 }

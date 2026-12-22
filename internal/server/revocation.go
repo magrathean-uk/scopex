@@ -130,14 +130,13 @@ func (s *Server) signedStatus(w http.ResponseWriter, r *http.Request, q verify.R
 		status, err = verify.RevocationsFromSnapshot(view, q, s.cfg.LogOrigin, s.signer, s.now())
 		return err
 	})
-	switch {
-	case errors.Is(err, store.ErrNotFound):
-		failed(w, r, err)
-		return
-	case err != nil:
+	if errors.Is(err, verify.ErrRevocationQuery) {
 		// Mismatched signers, a tree size before the issuance leaf or beyond
 		// the head: the query does not describe a logged grant.
-		failed(w, r, errInvalid)
+		err = errInvalid
+	}
+	if err != nil {
+		failed(w, r, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
