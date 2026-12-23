@@ -117,7 +117,10 @@ func TestStatusIsNotSignedFromADamagedLog(t *testing.T) {
 	}{
 		{"revocation row points to another leaf", "UPDATE grants SET revoke_idx = 2", store.ErrInconsistent},
 		{"revocation leaf removed", "PRAGMA foreign_keys = 0; DELETE FROM leaves WHERE idx = 4", store.ErrInconsistent},
-		{"tree hash changed", "UPDATE hashes SET hash = zeroblob(32) WHERE idx = (SELECT MAX(idx) FROM hashes)", logsign.ErrHeadMismatch},
+		{"revocation leaf changed", "UPDATE leaves SET body = CAST(replace(CAST(body AS TEXT), '12:00:00', '13:00:00') AS BLOB) WHERE idx = 4", store.ErrInconsistent},
+		{"hash of the revocation leaf changed", "UPDATE hashes SET hash = zeroblob(32) WHERE idx = 7", store.ErrInconsistent},
+		// Position 6 holds the hash over leaves 0 to 3.
+		{"tree hash changed", "UPDATE hashes SET hash = zeroblob(32) WHERE idx = 6", logsign.ErrHeadMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l, _, q, revoke := grantLog(t)

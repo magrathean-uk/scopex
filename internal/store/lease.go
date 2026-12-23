@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+
+	"github.com/magrathean-uk/scopex/internal/anchor/statefile"
 )
 
 var (
@@ -34,10 +36,12 @@ func Lease(ctx context.Context, path string) (release func() error, err error) {
 	if err != nil {
 		return nil, errLeaseFolder
 	}
-	path = filepath.Join(dir, filepath.Base(path)+".scopexd-lease")
+	database := filepath.Join(dir, filepath.Base(path))
+	path = database + ".scopexd-lease"
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	switch {
 	case err == nil:
+		statefile.GiveTo(file, database)
 		if file.Close() != nil {
 			return nil, errLeaseAccess
 		}

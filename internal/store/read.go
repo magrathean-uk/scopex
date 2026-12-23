@@ -1,9 +1,13 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
+
+	merkle "golang.org/x/mod/sumdb/tlog"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/grant"
@@ -38,13 +42,51 @@ func (t *transaction) ReadHashes(indices []int64) ([]tlog.Hash, error) {
 	return out, nil
 }
 
+// record loads a leaf and compares it with its stored hash, because the signed
+// tree is made from the hashes and says nothing about a body that no longer
+// matches. Somebody who changed the hash as well is not noticed here: see proven.
 func (t *transaction) record(index int64) (Record, error) {
 	raw, err := t.Leaf(index)
 	if err != nil {
 		return Record{}, err
 	}
+	changed := fmt.Errorf("%w: leaf %d does not match its tree hash", ErrInconsistent, index)
+	hashes, err := t.ReadHashes([]int64{merkle.StoredHashIndex(0, index)})
+	if errors.Is(err, ErrNotFound) || (err == nil && hashes[0] != merkle.RecordHash(raw)) {
+		return Record{}, changed
+	}
+	if err != nil {
+		return Record{}, err
+	}
 	entry, err := tlog.DecodeEntry(raw)
 	return Record{Index: index, Entry: entry}, err
+}
+
+// proven refuses leaves that are not in the tree of the newest checkpoint. Every
+// leaf that decides whether something may be added to the log goes through it. A
+// leaf that the checkpoint does not cover yet cannot be proved and passes. The
+// signer refuses a log that had such leaves before the change.
+func (t *transaction) proven(records ...Record) error {
+	cp, err := t.LatestCheckpoint()
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		if r.Index >= cp.Head.Size {
+			continue
+		}
+		proof, err := tlog.ProveInclusion(t, cp.Head.Size, r.Index)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if err != nil || tlog.VerifyInclusion(cp.Head, r.Entry, proof) != nil {
+			return fmt.Errorf("%w: leaf %d is not in the signed tree", ErrInconsistent, r.Index)
+		}
+	}
+	return nil
 }
 
 // indexed loads the leaf that a row points to. The leaves are the record that is
@@ -118,6 +160,30 @@ func (t *transaction) Registrations() ([]Record, error) {
 	return out, nil
 }
 
+func (t *transaction) DomainHolders() (map[string]string, error) {
+	version, err := t.schema()
+	if err != nil {
+		return nil, err
+	}
+	if version < 2 {
+		return nil, ErrNotFound
+	}
+	rows, err := t.tx.QueryContext(t.ctx, "SELECT domain, org_id FROM organisation_domains")
+	if err != nil {
+		return nil, storageError(err)
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var domain, orgID string
+		if err := rows.Scan(&domain, &orgID); err != nil {
+			return nil, storageError(err)
+		}
+		out[domain] = orgID
+	}
+	return out, storageError(rows.Err())
+}
+
 // Each column holds the positions of one kind of leaf.
 var orgLeafQueries = []string{
 	"SELECT register_idx FROM organisations WHERE id = ? AND register_idx >= ? AND register_idx < ? ORDER BY register_idx LIMIT ?",
@@ -146,8 +212,9 @@ func (t *transaction) OrgLeaves(orgID string, from, to int64, limit int) ([]int6
 func (t *transaction) Key(orgID, keyID string) (Key, error) {
 	var index int64
 	var revoked sql.NullInt64
-	err := t.row("SELECT add_idx, revoke_idx FROM signer_keys WHERE org_id = ? AND key_id = ?", orgID, keyID).
-		Scan(&index, &revoked)
+	var stored []byte
+	err := t.row("SELECT add_idx, revoke_idx, fingerprint FROM signer_keys WHERE org_id = ? AND key_id = ?", orgID, keyID).
+		Scan(&index, &revoked, &stored)
 	if err != nil {
 		return Key{}, storageError(err)
 	}
@@ -156,6 +223,10 @@ func (t *transaction) Key(orgID, keyID string) (Key, error) {
 	})
 	if err != nil {
 		return Key{}, err
+	}
+	// The fingerprint keeps an organisation from enrolling one key twice.
+	if fingerprint, err := sig.KeyFingerprint(r.Entry.Alg, r.Entry.PublicKey); err != nil || !bytes.Equal(stored, fingerprint[:]) {
+		return Key{}, ErrInconsistent
 	}
 	revoke, err := t.revocation(r, revoked, func(e tlog.Entry) bool { return tlog.SameKey(r.Entry, e) })
 	return Key{Record: r, Revocation: revoke}, err
@@ -223,11 +294,12 @@ func (t *transaction) loadGrant(row *sql.Row) (IssuedGrant, error) {
 		return IssuedGrant{}, err
 	}
 	var signatures []sig.Envelope
-	if err := canon.Decode(encodedSigs, &signatures); err != nil {
-		return IssuedGrant{}, err
+	err = canon.Decode(encodedSigs, &signatures)
+	if err == nil {
+		err = sig.ValidateSet(signatures)
 	}
-	if err := sig.ValidateSet(signatures); err != nil {
-		return IssuedGrant{}, err
+	if err != nil {
+		return IssuedGrant{}, fmt.Errorf("%w: the signatures of a grant are damaged: %w", ErrInconsistent, err)
 	}
 	return IssuedGrant{Record: r, Grant: g, Signatures: signatures, Revocation: revoke}, nil
 }

@@ -81,6 +81,9 @@ func (t *transaction) RevokeKey(e tlog.Entry) (index int64, err error) {
 	if err != nil {
 		return 0, err
 	}
+	if err := t.proven(key.Record); err != nil {
+		return 0, err
+	}
 	if key.Revocation != nil || !tlog.SameKey(key.Entry, e) {
 		return 0, ErrConflict
 	}
@@ -122,6 +125,7 @@ func (t *transaction) IssueGrant(g grant.Grant, signatures []sig.Envelope, polic
 	}
 	digest, purpose := canon.Sum(body), sig.GrantPurpose(g.V)
 	signerIDs := make([]string, 0, len(signatures))
+	relied := []Record{org.Record}
 	for _, envelope := range signatures {
 		key, err := t.Key(g.OrgID, envelope.KeyID)
 		if err != nil {
@@ -134,6 +138,10 @@ func (t *transaction) IssueGrant(g grant.Grant, signatures []sig.Envelope, polic
 			return 0, err
 		}
 		signerIDs = append(signerIDs, envelope.KeyID)
+		relied = append(relied, key.Record)
+	}
+	if err := t.proven(relied...); err != nil {
+		return 0, err
 	}
 	slices.Sort(signerIDs)
 	rawSigs, err := canon.Marshal(signatures)
@@ -168,6 +176,9 @@ func (t *transaction) RevokeGrant(e tlog.Entry, policy sig.WebAuthnPolicy) (inde
 	envelope := *e.RevocationSignature
 	key, err := t.Key(e.OrgID, envelope.KeyID)
 	if err != nil {
+		return 0, err
+	}
+	if err := t.proven(issue, key.Record); err != nil {
 		return 0, err
 	}
 	if key.Revocation != nil || key.Entry.Alg != envelope.Alg || e.RevokedAt.Before(key.Entry.AddedAt) {

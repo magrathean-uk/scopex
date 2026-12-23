@@ -6,19 +6,23 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/bits"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"golang.org/x/mod/sumdb/note"
+	merkle "golang.org/x/mod/sumdb/tlog"
 	_ "modernc.org/sqlite"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
@@ -171,10 +175,12 @@ const witnessTables = `
 		origin TEXT PRIMARY KEY, signed BLOB NOT NULL, cosignature TEXT NOT NULL
 	) STRICT;`
 
-// The first pair of notes per origin that the log signed for one size with two roots.
+// The first pair of notes per origin that the log signed for two histories. proof
+// holds a JSON list of hashes: empty for two notes of one size, otherwise the
+// consistency proof that ties the larger one to another tree of the accepted size.
 const witnessForkTable = `
 	CREATE TABLE witness_forks (
-		origin TEXT PRIMARY KEY, accepted BLOB NOT NULL, conflicting BLOB NOT NULL
+		origin TEXT PRIMARY KEY, accepted BLOB NOT NULL, conflicting BLOB NOT NULL, proof BLOB NOT NULL
 	) STRICT;`
 
 // checkWitnessDB pins the verifier key in a new state, or compares it with the
@@ -284,8 +290,10 @@ func (w *Witness) addCheckpoint(rw http.ResponseWriter, r *http.Request) {
 
 	currentSize, cosignature, status, cause := w.advance(r.Context(), cp, proof, noteBytes)
 	if cause != nil {
+		// The checkpoint itself carries the log's signature. Where the witness
+		// cannot prove a fork from it, this line is the only place that keeps it.
 		w.Logger.Error("witness did not cosign a checkpoint", "origin", cp.Origin, "status", status,
-			"witnessed_size", currentSize, "submitted_size", cp.Size, "error", cause.Error())
+			"witnessed_size", currentSize, "submitted_size", cp.Size, "error", cause.Error(), "submitted_checkpoint", string(noteBytes))
 	}
 	switch status {
 	case http.StatusOK:
@@ -400,13 +408,16 @@ func (w *Witness) advance(ctx context.Context, cp cosign.Checkpoint, proof tlog.
 		if proof.From != old.Size {
 			status = http.StatusConflict // The protocol's answer. The evidence is as good.
 		}
-		return old.Size, "", status, recordFork(ctx, tx, old.Checkpoint, signed)
+		return old.Size, "", status, recordFork(ctx, tx, old.Checkpoint, signed, nil)
 	}
 	if old.Size != proof.From {
 		return old.Size, "", http.StatusConflict, nil
 	}
 	if err := tlog.VerifyConsistency(old.Head, cp.Head, proof); err != nil {
-		return old.Size, "", http.StatusUnprocessableEntity, fmt.Errorf("the consistency proof does not link the submitted checkpoint to the witnessed one: %w", err)
+		if extendsAnotherTree(cp.Head, proof) {
+			return old.Size, "", http.StatusUnprocessableEntity, recordFork(ctx, tx, old.Checkpoint, signed, proof.Hashes)
+		}
+		return old.Size, "", http.StatusUnprocessableEntity, fmt.Errorf("the consistency proof does not link the submitted checkpoint to the witnessed one (the log has forked if it cannot give a valid one): %w", err)
 	}
 	if w.reusable(old, cp, proof) {
 		return old.Size, old.line.Wire, http.StatusOK, nil // Another request was faster.
@@ -430,12 +441,56 @@ func (w *Witness) advance(ctx context.Context, cp cosign.Checkpoint, proof tlog.
 	return cp.Size, cosignature, http.StatusOK, nil
 }
 
+// extendsAnotherTree reports whether a proof that does not fit the witnessed tree
+// leads from some other tree of that size to the signed root. Nobody can make up
+// such hashes, so the signed root then holds another history. If the witnessed
+// size is a power of two, the proof leaves the old root out, because the reader is
+// supposed to know it. Such a proof cannot be told from a wrong one.
+func extendsAnotherTree(signed tlog.Head, proof tlog.ConsistencyProof) bool {
+	// The proof runs from the bottom of the tree to the top. Going down from the
+	// top, the sibling on the left belongs to the old tree and the one on the
+	// right does not.
+	var left []tlog.Hash
+	hashes, low, high := proof.Hashes, int64(0), signed.Size
+	for 0 < proof.From && proof.From < high {
+		if len(hashes) == 0 {
+			return false
+		}
+		sibling := hashes[len(hashes)-1]
+		hashes = hashes[:len(hashes)-1]
+		// The left subtree is the largest power of two below the width.
+		middle := low + 1<<(bits.Len64(uint64(high-low-1))-1)
+		if proof.From <= middle {
+			high = middle
+		} else {
+			left = append(left, sibling)
+			low = middle
+		}
+	}
+	if low == 0 || len(hashes) != 1 {
+		return false
+	}
+	root := hashes[0]
+	for _, sibling := range slices.Backward(left) {
+		root = merkle.NodeHash(sibling, root)
+	}
+	other := tlog.Head{Origin: signed.Origin, Size: proof.From, Root: root}
+	return tlog.VerifyConsistency(other, signed, proof) == nil
+}
+
 // recordFork keeps the first contradiction per origin: two notes that the log
-// signed for the same size with different roots. It always returns an error.
-func recordFork(ctx context.Context, tx *sql.Tx, accepted cosign.Checkpoint, conflicting []byte) error {
+// signed for different histories. hashes is the proof that the later one needs if
+// it is of a larger tree. It always returns an error.
+func recordFork(ctx context.Context, tx *sql.Tx, accepted cosign.Checkpoint, conflicting []byte, hashes []tlog.Hash) error {
 	fork := "FORKED LOG: the log signed two different trees of the same size"
-	_, err := tx.ExecContext(ctx, `INSERT INTO witness_forks (origin, accepted, conflicting)
-		VALUES (?, ?, ?) ON CONFLICT (origin) DO NOTHING`, accepted.Origin, accepted.Signed, conflicting)
+	if len(hashes) != 0 {
+		fork = "FORKED LOG: the log signed a larger tree that does not contain the witnessed one"
+	}
+	proof, err := canon.Marshal(slices.Concat([]tlog.Hash{}, hashes)) // Never null.
+	if err == nil {
+		_, err = tx.ExecContext(ctx, `INSERT INTO witness_forks (origin, accepted, conflicting, proof)
+			VALUES (?, ?, ?, ?) ON CONFLICT (origin) DO NOTHING`, accepted.Origin, accepted.Signed, conflicting, proof)
+	}
 	if err == nil {
 		err = tx.Commit()
 	}
@@ -465,23 +520,25 @@ func (w *Witness) getCheckpoint(rw http.ResponseWriter, r *http.Request) {
 	_, _ = rw.Write(append(bytes.Clone(cp.Signed), cp.line.Wire...))
 }
 
-// getFork serves the two contradicting notes. Both carry the log's signature, so
-// anyone can check them without trusting this witness.
+// getFork serves the two contradicting notes and, if the second is of a larger
+// tree, the proof that it contains another tree of the first one's size. Both
+// notes carry the log's signature, so anyone can check them without trusting this
+// witness.
 func (w *Witness) getFork(rw http.ResponseWriter, r *http.Request) {
 	origin, ok := w.originBy[r.PathValue("originHash")]
 	if !ok {
 		http.NotFound(rw, r)
 		return
 	}
-	var accepted, conflicting []byte
-	err := w.db.QueryRowContext(r.Context(), "SELECT accepted, conflicting FROM witness_forks WHERE origin=?", origin).Scan(&accepted, &conflicting)
+	var accepted, conflicting, proof []byte
+	err := w.db.QueryRowContext(r.Context(), "SELECT accepted, conflicting, proof FROM witness_forks WHERE origin=?", origin).Scan(&accepted, &conflicting, &proof)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(rw, r)
 		return
 	}
 	var data []byte
 	if err == nil {
-		data, err = canon.Marshal(map[string]string{"accepted": string(accepted), "conflicting": string(conflicting)})
+		data, err = canon.Marshal(map[string]any{"accepted": string(accepted), "conflicting": string(conflicting), "proof": json.RawMessage(proof)})
 	}
 	if err != nil {
 		w.Logger.Error("could not read the evidence of a forked log", "origin", origin, "error", err.Error())

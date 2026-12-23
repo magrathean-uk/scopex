@@ -55,6 +55,9 @@ const (
 	abandonAfter  = 7 * 24 * time.Hour
 
 	maxProgress = 512
+
+	// saveTimeout limits a write that goes on after the caller's time is up.
+	saveTimeout = 5 * time.Second
 )
 
 // anchorProgress pins one checkpoint. Version 1 had no times.
@@ -315,7 +318,11 @@ func attach(ctx context.Context, s store.Store, cp store.Checkpoint, witnesses *
 	if len(collected.Cosignatures) == 0 {
 		return collected, quorumErr
 	}
-	err := s.Update(ctx, func(w store.Writer) error {
+	// A slow witness may have used up the caller's time. What the others gave is
+	// saved all the same.
+	saving, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+	defer cancel()
+	err := s.Update(saving, func(w store.Writer) error {
 		current, err := w.Checkpoint(cp.Head.Size)
 		if err != nil {
 			return err

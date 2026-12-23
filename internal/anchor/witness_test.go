@@ -2,6 +2,7 @@ package anchor
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -474,15 +475,122 @@ func TestWitnessKeepsProofOfFork(t *testing.T) {
 	}
 	res := get()
 	checkStatus(t, res, http.StatusOK)
-	var pair struct {
-		Accepted    string `json:"accepted"`
-		Conflicting string `json:"conflicting"`
-	}
+	var pair forkEvidence
 	if err := canon.Decode(res.Body.Bytes(), &pair); err != nil {
 		t.Fatal(err)
 	}
-	if pair.Accepted != string(accepted.Signed) || pair.Conflicting != string(conflicting.Signed) {
+	if pair.Accepted != string(accepted.Signed) || pair.Conflicting != string(conflicting.Signed) || pair.Proof == nil || len(pair.Proof) != 0 {
 		t.Fatalf("wrong evidence of a fork: %+v", pair)
+	}
+}
+
+// A log that was restored from an old copy usually comes back with a tree that is
+// larger than the witnessed one, and with a proof from its own history.
+func TestWitnessKeepsProofOfLargerFork(t *testing.T) {
+	log, fork := testStore(t), testStore(t)
+	private, public := testLogKeys(t, logOrigin)
+	const largest = 9
+	var accepted, forked [largest + 1]store.Checkpoint
+	for size := 1; size <= largest; size++ {
+		org := string(rune('a' + size))
+		accepted[size] = addTestOrg(t, log, private, logOrigin, org)
+		if size == 1 {
+			org = "other"
+		}
+		forked[size] = addTestOrg(t, fork, private, logOrigin, org)
+	}
+	signer := signerForTest(t, "witness.example/one", "ed25519")
+	for from := 1; from < largest; from++ {
+		for to := from + 1; to <= largest; to++ {
+			w := openTestWitness(t, filepath.Join(t.TempDir(), "witness.sqlite"), signer, public)
+			var logged bytes.Buffer
+			w.Logger = slog.New(slog.NewTextHandler(&logged, nil))
+			h := w.Handler()
+			evidence := func() *httptest.ResponseRecorder {
+				res := httptest.NewRecorder()
+				h.ServeHTTP(res, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/%x/fork", sha256.Sum256([]byte(logOrigin))), nil))
+				return res
+			}
+			checkStatus(t, witnessPost(h, accepted[from].Signed, 0), http.StatusOK)
+			proof, err := StoreConsistency(fork)(t.Context(), int64(from), int64(to))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Anyone can send a checkpoint of the log with hashes that they made up.
+			wrong := slices.Clone(proof.Hashes)
+			wrong[0][0] ^= 1
+			checkStatus(t, witnessPost(h, accepted[to].Signed, int64(from), wrong...), http.StatusUnprocessableEntity)
+			checkStatus(t, evidence(), http.StatusNotFound)
+
+			logged.Reset()
+			checkStatus(t, witnessPost(h, forked[to].Signed, int64(from), proof.Hashes...), http.StatusUnprocessableEntity)
+			signature := strings.Fields(string(forked[to].Signed))
+			if !strings.Contains(logged.String(), signature[len(signature)-1]) {
+				t.Errorf("%d to %d: the signed checkpoint is not in the log line: %s", from, to, logged.String())
+			}
+			if from&(from-1) == 0 { // The proof does not name the old root.
+				checkStatus(t, evidence(), http.StatusNotFound)
+				continue
+			}
+			res := evidence()
+			checkStatus(t, res, http.StatusOK)
+			var found forkEvidence
+			if err := canon.Decode(res.Body.Bytes(), &found); err != nil {
+				t.Fatal(err)
+			}
+			if found.Accepted != string(accepted[from].Signed) || found.Conflicting != string(forked[to].Signed) ||
+				!slices.Equal(found.Proof, proof.Hashes) || !strings.Contains(logged.String(), "FORKED LOG") {
+				t.Errorf("%d to %d: wrong evidence of a fork: %+v", from, to, found)
+			}
+		}
+	}
+}
+
+type forkEvidence struct {
+	Accepted    string      `json:"accepted"`
+	Conflicting string      `json:"conflicting"`
+	Proof       []tlog.Hash `json:"proof"`
+}
+
+// The cosignatures that arrived in time are kept when a witness is too slow.
+func TestSlowWitnessDoesNotCostTheOthers(t *testing.T) {
+	private, public := testLogKeys(t, logOrigin)
+	good := signerForTest(t, "witness.example/one", "ed25519")
+	w := openTestWitness(t, filepath.Join(t.TempDir(), "witness.sqlite"), good, public)
+	server := httptest.NewServer(w.Handler())
+	defer server.Close()
+	stop := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-stop }))
+	defer slow.Close()
+	defer close(stop)
+	routes := []WitnessEndpoint{{server.URL, good.VerifierKey()}, {slow.URL, signerForTest(t, "witness.example/slow", "ed25519").VerifierKey()}}
+	for _, test := range []struct {
+		name    string
+		require int
+		met     bool
+	}{{"quorum met", 1, true}, {"quorum not met", 2, false}} {
+		t.Run(test.name, func(t *testing.T) {
+			log := testStore(t)
+			cp := addTestOrg(t, log, private, logOrigin, "alpha")
+			client, err := NewWitnessClient(routes, test.require, StoreConsistency(log))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			result, err := AttachCosignatures(ctx, log, cp, client)
+			if (err == nil) != test.met || (err != nil && !errors.Is(err, context.DeadlineExceeded)) {
+				t.Errorf("unexpected result: %v", err)
+			}
+			if len(result.Cosignatures) != 1 || len(result.Failures) != 1 || result.Failures[0].Witness != 2 {
+				t.Errorf("wrong account of the round: %+v", result)
+			}
+			saved, err := latestCheckpoint(t.Context(), log)
+			if err != nil || len(saved.Extras.Cosignatures) != 1 {
+				t.Errorf("%d cosignatures are stored: %v", len(saved.Extras.Cosignatures), err)
+			}
+		})
 	}
 }
 

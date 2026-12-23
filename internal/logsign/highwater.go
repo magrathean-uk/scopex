@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,7 +34,10 @@ import (
 // with the checked head to keep that gap as short as the crash itself.
 type HighWater struct{ Path string }
 
-const highWaterVersion = 1
+const (
+	highWaterVersion = 1
+	highWaterSuffix  = ".head"
+)
 
 type highWaterRecord struct {
 	V      int       `json:"v"`
@@ -47,7 +51,7 @@ type highWaterRecord struct {
 var recording sync.Mutex
 
 // HighWaterFor names the record that belongs to a database file.
-func HighWaterFor(database string) HighWater { return HighWater{Path: database + ".head"} }
+func HighWaterFor(database string) HighWater { return HighWater{Path: database + highWaterSuffix} }
 
 // Check refuses a log that is behind the record or does not extend it. A missing
 // record passes: a new log and one from before the record have none. Call it in a
@@ -93,7 +97,8 @@ func (h HighWater) Record(head tlog.Head) error {
 	if err != nil {
 		return err
 	}
-	if statefile.Replace(h.Path, data) != nil {
+	// A command that root runs once must not take the record from the log's user.
+	if statefile.ReplaceLike(h.Path, data, strings.TrimSuffix(h.Path, highWaterSuffix)) != nil {
 		return errors.New("could not save the record of the last published head beside the database; check that the folder is writable and has free space")
 	}
 	return nil
@@ -103,6 +108,9 @@ func (h HighWater) read() (tlog.Head, error) {
 	raw, err := statefile.Read(h.Path, 1<<10)
 	if errors.Is(err, os.ErrNotExist) {
 		return tlog.Head{}, os.ErrNotExist
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return tlog.Head{}, fmt.Errorf("this user may not read the record of the last published head; run this as the owner of the database, and give that user the record if another one has it: %w", err)
 	}
 	var saved highWaterRecord
 	if err != nil || canon.Decode(raw, &saved) != nil || saved.V != highWaterVersion || saved.Origin == "" ||

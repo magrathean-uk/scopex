@@ -3,11 +3,16 @@ package logsign_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	merkle "golang.org/x/mod/sumdb/tlog"
+
+	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/logsign"
 	"github.com/magrathean-uk/scopex/internal/logsign/logtest"
 	"github.com/magrathean-uk/scopex/internal/store"
@@ -108,6 +113,57 @@ func TestChangedTreeIsNotSigned(t *testing.T) {
 			}
 			if after := leaves(t, l); after != before {
 				t.Errorf("the refused change grew the log from %d to %d leaves", before, after)
+			}
+		})
+	}
+}
+
+// A grant must be signed by the key that the signed tree holds, not by one that
+// somebody wrote over it in the database.
+func TestGrantNeedsTheEnrolledKey(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(leaf, hash []byte) string
+	}{
+		{"leaf changed", func(leaf, _ []byte) string {
+			return fmt.Sprintf("UPDATE leaves SET body = X'%x' WHERE idx = 1", leaf)
+		}},
+		// Position 1 holds the hash of leaf 1. The root at position 2 stays.
+		{"leaf and its hash changed", func(leaf, hash []byte) string {
+			return fmt.Sprintf("UPDATE leaves SET body = X'%x' WHERE idx = 1; UPDATE hashes SET hash = X'%x' WHERE idx = 1", leaf, hash)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := logtest.New(t)
+			l.Append(t, logtest.Time, logtest.Register(logtest.OrgID, "example.test"), l.AddKey(t, "a"))
+			var entry tlog.Entry
+			if err := l.Store.View(t.Context(), func(r store.Reader) error {
+				key, err := r.Key(logtest.OrgID, "a")
+				entry = key.Entry
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			l.AddKey(t, "a") // Only makes another private key, which signs the grant.
+			g, issue := l.Issue(t, "a")
+			entry.PublicKey = g.Tester.PublicKey
+			leaf, err := entry.Canonical()
+			if err != nil {
+				t.Fatal(err)
+			}
+			hash := merkle.RecordHash(leaf)
+			l.Exec(t, tc.change(leaf, hash[:]))
+			l.Exec(t, fmt.Sprintf("UPDATE signer_keys SET fingerprint = X'%x'", canon.Sum(entry.PublicKey)))
+			if _, err := update(t, l, func(w store.Writer) (store.Checkpoint, error) {
+				if _, err := l.Signer.CheckHead(w); err != nil {
+					t.Fatalf("the signed root shows the change by itself: %v", err)
+				}
+				return l.Signer.Append(w, logtest.Time, issue)
+			}); !errors.Is(err, store.ErrInconsistent) {
+				t.Errorf("got %v, want ErrInconsistent", err)
+			}
+			if n := leaves(t, l); n != 2 {
+				t.Errorf("the refused grant left %d leaves", n)
 			}
 		})
 	}
@@ -255,6 +311,7 @@ func TestAudit(t *testing.T) {
 		l.Append(t, logtest.Time, issueKept, issueRevoked, l.RevokeKey("b", logtest.Time), l.RevokeGrant(t, revoked, "a", logtest.Time))
 		return l
 	}
+	sound := []string{"unchanged", "identity evidence not kept", "database not upgraded yet"}
 	for _, tc := range []struct{ name, change string }{
 		{"unchanged", ""},
 		{"leaf changed", "UPDATE leaves SET body = CAST(replace(CAST(body AS TEXT), 'idp-admin', 'idp-member') AS BLOB) WHERE idx = 1"},
@@ -263,6 +320,19 @@ func TestAudit(t *testing.T) {
 		{"key revocation cleared", "UPDATE signer_keys SET revoke_idx = NULL"},
 		{"grant row removed", "DELETE FROM grants WHERE issue_idx = 3"},
 		{"identity evidence changed", "UPDATE organisations SET evidence = X'00'"},
+		{"identity evidence not kept", "UPDATE organisations SET evidence = NULL"},
+		{"grant text changed", "UPDATE grants SET body = CAST(replace(CAST(body AS TEXT), 'Test Tester', 'Other Tester') AS BLOB) WHERE issue_idx = 3"},
+		{"grant ID changed", "UPDATE grants SET id = 'AAAAAAAAAAAAAAAAAAAAAAAAAA' WHERE issue_idx = 3"},
+		{"grant signatures removed", "UPDATE grants SET signatures = CAST('[]' AS BLOB) WHERE issue_idx = 3"},
+		{"grant signatures of another key", "UPDATE grants SET signatures = (SELECT signatures FROM grants WHERE issue_idx = 4)"},
+		{"grant signature forged", `UPDATE grants SET signatures = (SELECT CAST(replace(CAST(signatures AS TEXT), '"key_id":"b"', '"key_id":"a"') AS BLOB)
+			FROM grants WHERE issue_idx = 4) WHERE issue_idx = 3`},
+		{"key fingerprint changed", "UPDATE signer_keys SET fingerprint = zeroblob(32) WHERE key_id = 'a'"},
+		{"domain released", "DELETE FROM organisation_domains"},
+		{"domain held without a registration", "INSERT INTO organisation_domains VALUES ('free.test', 'test')"},
+		// Schema version 1 has no table of domains.
+		{"database not upgraded yet", `DROP TABLE organisation_domains; DROP INDEX grants_by_issue; DROP INDEX grants_by_revocation;
+			UPDATE scopex_schema SET version = 1`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := build(t)
@@ -275,7 +345,7 @@ func TestAudit(t *testing.T) {
 			}
 			var done, total int64
 			err := logsign.Audit(t.Context(), l.Store, l.Signer, func(d, n int64) { done, total = d, n })
-			if tc.change != "" {
+			if !slices.Contains(sound, tc.name) {
 				if !errors.Is(err, logsign.ErrHeadMismatch) {
 					t.Fatalf("got %v, want ErrHeadMismatch", err)
 				}

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	merkle "golang.org/x/mod/sumdb/tlog"
+
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/sig"
@@ -311,6 +313,84 @@ func TestRowsMustPointToTheirLeaves(t *testing.T) {
 		t.Fatalf("got %v, want ErrInconsistent", err)
 	}
 }
+
+// A leaf that was changed together with its own hash still belongs to its row, but
+// not to the signed tree. No write may rely on it.
+func TestWritesNeedLeavesOfTheSignedTree(t *testing.T) {
+	var f *logFixture
+	var candidate grant.Grant
+	later := fixtureTime.Add(time.Minute)
+	issue := func(w Writer) error {
+		_, err := w.IssueGrant(candidate, f.sign(t, candidate, "key"), noPolicy)
+		return err
+	}
+	revokeGrant := func(w Writer) error {
+		_, err := w.RevokeGrant(f.revocation(t, f.active, "key", later), noPolicy)
+		return err
+	}
+	revokeKey := func(w Writer) error {
+		key, err := w.Key("test", "key")
+		if err != nil {
+			return err
+		}
+		entry := key.Entry
+		entry.Type, entry.RevokedAt = tlog.KeyRevoke, later
+		_, err = w.RevokeKey(entry)
+		return err
+	}
+	for _, tc := range []struct {
+		name   string
+		leaf   int64
+		change func(*tlog.Entry)
+		writes []func(Writer) error
+	}{
+		{"organisation", 0, func(e *tlog.Entry) { e.EvidenceDigest[0] ^= 1 }, []func(Writer) error{issue}},
+		{"key", 1, func(e *tlog.Entry) { e.Assurance = tlog.IDPMember }, []func(Writer) error{issue, revokeGrant, revokeKey}},
+		{"grant", 5, func(e *tlog.Entry) { e.SignerKeyIDs = []string{"late"} }, []func(Writer) error{revokeGrant}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f = newLogFixture(t)
+			candidate = f.grant(t, nil)
+			for i, write := range tc.writes {
+				err := f.db.Update(t.Context(), func(w Writer) error {
+					if err := write(w); err != nil {
+						return err
+					}
+					return errUndo
+				})
+				if err != errUndo {
+					t.Fatalf("write %d was refused before the change: %v", i, err)
+				}
+			}
+			var leaf []byte
+			if err := f.db.View(t.Context(), func(r Reader) error {
+				raw, err := r.Leaf(tc.leaf)
+				if err != nil {
+					return err
+				}
+				entry, err := tlog.DecodeEntry(raw)
+				if err != nil {
+					return err
+				}
+				tc.change(&entry)
+				leaf, err = entry.Canonical()
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			hash := merkle.RecordHash(leaf)
+			f.tamper(t, "UPDATE leaves SET body = ? WHERE idx = ?", leaf, tc.leaf)
+			f.tamper(t, "UPDATE hashes SET hash = ? WHERE idx = ?", hash[:], merkle.StoredHashIndex(0, tc.leaf))
+			for i, write := range tc.writes {
+				if err := f.db.Update(t.Context(), write); !errors.Is(err, ErrInconsistent) {
+					t.Errorf("write %d gave %v, want ErrInconsistent", i, err)
+				}
+			}
+		})
+	}
+}
+
+var errUndo = errors.New("undo")
 
 // The status of a grant is asked for anonymously, so its cost must not depend on
 // the private body, and a damaged body must not hide a revocation.

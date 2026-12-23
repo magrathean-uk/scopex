@@ -145,15 +145,13 @@ func (w *WitnessClient) collect(ctx context.Context, signed []byte, held [][]byt
 		}()
 	}
 	var result Cosigning
+	// Every request ends with ctx. A witness that was too slow is then a failure
+	// like any other and does not cost the cosignatures of the rest.
 	for range waiting {
-		select {
-		case res := <-responses:
-			lines[res.index] = res.line
-			if res.err != nil {
-				result.Failures = append(result.Failures, WitnessFailure{res.index + 1, res.err})
-			}
-		case <-ctx.Done():
-			return Cosigning{}, ctx.Err()
+		res := <-responses
+		lines[res.index] = res.line
+		if res.err != nil {
+			result.Failures = append(result.Failures, WitnessFailure{res.index + 1, res.err})
 		}
 	}
 	slices.SortFunc(result.Failures, func(a, b WitnessFailure) int { return a.Witness - b.Witness })

@@ -339,6 +339,7 @@ func TestHostileCalendarCannotBlockHonestOne(t *testing.T) {
 	invented := func(i int) []byte { return testAttestation(bitcoinTag, binary.AppendUvarint(nil, uint64(900000+i))) }
 	pendingAt := func(url string) func(int) []byte { return func(int) []byte { return pendingTree(url) } }
 	deep := bytes.Repeat([]byte{otsSHA256}, maxProofDepth-3)
+	const deepHeight = honestHeight - 1
 	for _, test := range []struct {
 		name           string
 		submit, lookup []byte
@@ -348,6 +349,9 @@ func TestHostileCalendarCannotBlockHonestOne(t *testing.T) {
 		{"invented Bitcoin blocks", append([]byte{otsFork}, append(pendingTree(hostileCalendar), forked(maxHeaderLookups, invented)...)...), nil},
 		{"a reply that fills the proof", forked(15, func(int) []byte { return append(bytes.Clone(deep), pendingTree(hostileCalendar)...) }), nil},
 		{"an upgrade with invented blocks", pendingTree(hostileCalendar), forked(maxHeaderLookups, invented)},
+		// The block is real, but the whole path to it is deeper than a proof may be.
+		{"a confirmed path that is too deep", append(bytes.Clone(deep), pendingTree(hostileCalendar)...),
+			append(bytes.Repeat([]byte{otsSHA256}, 8), testAttestation(bitcoinTag, binary.AppendUvarint(nil, deepHeight))...)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			digest := sha256.Sum256([]byte("checkpoint"))
@@ -359,7 +363,11 @@ func TestHostileCalendarCannotBlockHonestOne(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			headers := testHeaders{honestHeight: commitmentHeader(calendars.commitment())}
+			deepest := digest
+			for range len(deep) + 8 {
+				deepest = sha256.Sum256(deepest[:])
+			}
+			headers := testHeaders{honestHeight: commitmentHeader(calendars.commitment()), deepHeight: commitmentHeader(deepest)}
 			proof, err := client.Submit(t.Context(), digest, headers)
 			if err != nil {
 				t.Fatal(err)

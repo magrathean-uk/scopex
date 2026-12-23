@@ -322,8 +322,17 @@ func (c *TimestampClient) Upgrade(ctx context.Context, proof []byte, digest [32]
 			failures = append(failures, fmt.Errorf("%w: %w", ErrCalendar, err))
 			continue
 		}
+		// Merge into a copy of the node. If the joined path is too deep to be
+		// stored, the tree must be as before for the next calendar.
+		before := job.node.items
+		job.node.items = job.node.only(func(*otsNode, otsItem) bool { return true }).items
 		job.node.merge(part.only(match.is))
-		return confirmedProof(ctx, root, digest, match)
+		upgraded, attestation, err := confirmedProof(ctx, root, digest, match)
+		if err == nil {
+			return upgraded, attestation, nil
+		}
+		job.node.items = before
+		failures = append(failures, fmt.Errorf("%w: %w", ErrCalendar, err))
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, TimestampAttestation{}, errors.Join(append(failures, err)...)

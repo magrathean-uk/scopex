@@ -64,15 +64,20 @@ func read(path string, limit int64) ([]byte, error) {
 }
 
 // Replace writes a 0600 file, syncs it, then renames it from the same directory.
-// Readers see a whole prior or new record. The directory is synced on Unix.
-func Replace(path string, data []byte) error {
-	if err := replace(path, data); err != nil {
+// Readers see a whole prior or new record. The directory is synced on Unix, and a
+// file that root replaces there keeps its owner.
+func Replace(path string, data []byte) error { return ReplaceLike(path, data, path) }
+
+// ReplaceLike is Replace for a record that belongs to another file: if root
+// writes it, it gets the owner of that file.
+func ReplaceLike(path string, data []byte, like string) error {
+	if err := replace(path, data, like); err != nil {
 		return failed("replace", path, err)
 	}
 	return nil
 }
 
-func replace(path string, data []byte) error {
+func replace(path string, data []byte, like string) error {
 	dir := filepath.Dir(path)
 	file, err := os.CreateTemp(dir, ".scopex-state-*")
 	if err != nil {
@@ -80,6 +85,7 @@ func replace(path string, data []byte) error {
 	}
 	defer os.Remove(file.Name())
 	defer file.Close()
+	GiveTo(file, like)
 	if _, err := file.Write(data); err != nil {
 		return err
 	}

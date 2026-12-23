@@ -57,6 +57,12 @@ func (s *Signer) SignerKey() string { return s.private }
 // that it covers exactly the stored tree. Without it, a leaf or a hash written
 // past this package would be signed as if it were genuine. A log without a
 // checkpoint is store.ErrNotFound.
+//
+// It reads only the few hashes that make up the root, so that it can run before
+// every signature. The store covers more as records are read: each leaf must match
+// its own hash, and the leaves that a write relies on must be in the signed tree.
+// A changed leaf or hash that nothing reads, and a row that no longer shows a
+// revocation, are found by Audit alone.
 func (s *Signer) CheckHead(r store.Reader) (store.Checkpoint, error) {
 	cp, err := s.latest(r)
 	if err != nil {
