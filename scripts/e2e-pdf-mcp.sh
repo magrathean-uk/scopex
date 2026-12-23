@@ -12,12 +12,7 @@ cleanup() {
 trap cleanup EXIT
 export CGO_ENABLED=0
 
-go build -o "$work/" ./cmd/scopex ./cmd/scopex-mcp
-scopexd="${SCOPEX_E2E_SCOPEXD_BINARY:-}"
-if [[ -z "$scopexd" && -f cmd/scopexd/main.go ]]; then
-    go build -o "$work/scopexd" ./cmd/scopexd
-    scopexd="$work/scopexd"
-fi
+go build -o "$work/" ./cmd/scopex ./cmd/scopex-mcp ./cmd/scopexd
 
 scopex="$work/scopex"
 db="$work/state.sqlite"
@@ -61,8 +56,15 @@ denied=0
 excluded="$("$scopex" "${pdf_verify[@]}" --target 'https://skip.example.test/private/item')" || denied=$?
 [[ "$denied" == 1 && "$excluded" == *'"status":"target-not-in-scope"'* && "$excluded" == *'"target_excluded"'* ]]
 
-SCOPEX_E2E_MCP_BINARY="$work/scopex-mcp" SCOPEX_E2E_FILE_ROOT="$work" \
-    SCOPEX_E2E_SCOPEXD_BINARY="$scopexd" SCOPEX_E2E_GRANT_ID="$grant_id" \
-    go test -v -count=1 -run '^TestBuilt(Transports|Scopexd)$' ./internal/mcpserver
+# go test also succeeds when a test was renamed or skipped, so look for each result.
+status=0
+result="$(SCOPEX_E2E_MCP_BINARY="$work/scopex-mcp" SCOPEX_E2E_FILE_ROOT="$work" \
+    SCOPEX_E2E_SCOPEXD_BINARY="$work/scopexd" SCOPEX_E2E_GRANT_ID="$grant_id" \
+    go test -v -count=1 -run '^TestBuilt(Transports|Scopexd)$' ./internal/mcpserver 2>&1)" || status=$?
+printf '%s\n' "$result"
+[[ "$status" == 0 ]] || exit "$status"
+for test in TestBuiltTransports TestBuiltScopexd; do
+    grep -q "^--- PASS: $test " <<<"$result" || { printf '%s did not run.\n' "$test" >&2; exit 1; }
+done
 
 printf '%s\n' 'Scopex PDF and MCP workflow passed.'

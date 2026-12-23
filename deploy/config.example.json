@@ -13,7 +13,7 @@
     "google": {
       "kind": "google",
       "client_id": "set-by-operator.apps.googleusercontent.com",
-      "google_admin": false
+      "google_admin": true
     },
     "entra": {
       "kind": "entra",

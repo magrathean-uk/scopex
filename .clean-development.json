@@ -16,13 +16,13 @@
     },
     "lint": {
       "host": "linux",
-      "cmd": "test -z \"$(gofmt -l .)\" && go vet ./...",
-      "reason": "format and vet"
+      "cmd": "test -z \"$(gofmt -l .)\" && go vet ./... && bash scripts/third-party-licenses.sh --check",
+      "reason": "format, vet, and licence texts that match the linked modules"
     },
     "build": {
       "host": "linux",
-      "cmd": "CGO_ENABLED=0 go build -o bin/ ./cmd/... && GOOS=windows CGO_ENABLED=0 go build -o bin/win/ ./cmd/... && GOOS=darwin CGO_ENABLED=0 go build -o bin/mac/ ./cmd/...",
-      "reason": "cross-build proves portability"
+      "cmd": "for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do CGO_ENABLED=0 GOOS=${p%/*} GOARCH=${p#*/} go build -o bin/${p%/*}-${p#*/}/ ./cmd/... || exit 1; done",
+      "reason": "cross-build proves portability, on Intel and ARM"
     },
     "e2e": {
       "host": "linux",
