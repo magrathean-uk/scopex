@@ -43,13 +43,14 @@ const (
 	lockSuffix      = ".lock"
 
 	// maxAttempts and stalledPasses separate a short fault from evidence that a
-	// server withholds: requests for one document, and checks in a row that
-	// ended at the same position.
+	// server withholds: requests for one document before the server is asked for
+	// its checkpoint again, and checks in a row that ended at the same position.
 	maxAttempts   = 5
 	stalledPasses = 3
 
 	issuedBytes = 16      // Kept of each grant digest, enough to recognise it.
 	maxIssued   = 200_000 // Keeps the state within maxState. The oldest go first.
+	maxKeys     = 4096    // Also for maxState, at up to about 420 bytes each.
 	passBatch   = 5 * time.Minute
 )
 
@@ -68,6 +69,10 @@ var (
 	ErrCheck = errors.New("could not check the public log")
 	// ErrLocked means that another process uses the state file.
 	ErrLocked = errors.New("the monitor state file is in use by another process")
+
+	// errAnswering marks evidence that failed again after the server had
+	// answered for its checkpoint.
+	errAnswering = errors.New("the server answers for its checkpoint")
 )
 
 type Config struct {
@@ -114,8 +119,9 @@ type Event struct {
 	// The times in the entry are statements about the event, not its publication.
 	CoveredBy Coverage  `json:"covered_by"`
 	Problems  []Problem `json:"problems,omitempty"`
-	// SignatureUnchecked marks a passkey revocation that was not checked,
-	// because no relying party is configured.
+	// SignatureUnchecked marks a revocation that was not checked, because it is
+	// signed with a passkey and no relying party is configured, or because the
+	// monitor no longer keeps every key of the organisation.
 	SignatureUnchecked bool `json:"signature_unchecked,omitzero"`
 }
 
@@ -156,6 +162,8 @@ type registration struct {
 	OrgID   string   `json:"org_id"`
 	Index   int64    `json:"index"`
 	Domains []string `json:"domains,omitempty"` // The configured domains it relates to.
+	// KeysDropped means that Keys lacks some keys of this organisation.
+	KeysDropped bool `json:"keys_dropped,omitzero"`
 }
 
 type signerKey struct {
@@ -192,13 +200,17 @@ type Monitor struct {
 	reported time.Time
 
 	started  time.Time
+	since    time.Time // The first check after the last complete one. Zero if there is none.
 	lastPass *pass
 	lastBeat time.Time
+
+	raised      map[string]bool // Alarms whose cause is not settled.
+	undelivered []Alarm         // Oldest first, one of a name.
+	attempted   time.Time       // The last delivery attempt.
 
 	pending       []unwitnessed // Oldest first.
 	witnessed     bool
 	witnessedSize int64
-	witnessAlarm  bool
 
 	now  func() time.Time
 	wait func(context.Context, time.Duration) error
@@ -292,6 +304,7 @@ func Open(config Config, emit Sink) (*Monitor, error) {
 	m := &Monitor{
 		api: api, config: config, emit: emit, lock: lock, started: time.Now(), now: time.Now, wait: sleep,
 		state: state{Version: stateVersion, Selector: selector, OrgID: config.OrgID}, head: tlog.Head{Origin: config.Origin},
+		raised: make(map[string]bool),
 	}
 	if err := m.load(); err != nil {
 		lock.Close()
@@ -379,7 +392,8 @@ func proofHashes(raw []canon.Digest) []tlog.Hash {
 
 // get reads one public document. It waits when the server limits the request
 // rate. Evidence for an accepted checkpoint is asked for again after any other
-// temporary failure too.
+// temporary failure too, and once more if the server then answers for its
+// checkpoint: the outage may have ended in between.
 func (m *Monitor) get(ctx context.Context, path string, limit int64, query url.Values, evidence bool) ([]byte, error) {
 	u := m.api.JoinPath(path)
 	u.RawQuery = query.Encode()
@@ -391,7 +405,15 @@ func (m *Monitor) get(ctx context.Context, path string, limit int64, query url.V
 		if !errors.Is(err, ErrUnavailable) {
 			return raw, err
 		}
+		if attempt > maxAttempts {
+			return nil, fmt.Errorf("%w for /%s, although %w", err, path, errAnswering)
+		}
 		limited := hasStatus(err, http.StatusTooManyRequests)
+		if attempt == maxAttempts && evidence {
+			if _, down := fetch(ctx, m.api.JoinPath(latestPath), maxHeadResponse); down == nil {
+				continue
+			}
+		}
 		if attempt == maxAttempts || (!limited && !evidence) {
 			return nil, fmt.Errorf("%w for /%s", err, path)
 		}
@@ -406,17 +428,19 @@ func (m *Monitor) get(ctx context.Context, path string, limit int64, query url.V
 		if err := m.wait(ctx, delay); err != nil {
 			return nil, err
 		}
+		m.watch(ctx)
 	}
 }
 
-// refused handles evidence that stayed unavailable. The accepted checkpoint
-// commits to it, so a server that answers otherwise is hiding it. A server that
-// is down altogether is only unavailable, unless each new check ends here.
+// refused handles evidence that was not served. The accepted checkpoint commits
+// to it, so a server that answers otherwise is hiding it. A server that is down
+// altogether, or a proxy that answers for it, is only a failed check, unless
+// each new check ends here.
 func (m *Monitor) refused(ctx context.Context, what string, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if !errors.Is(err, ErrUnavailable) {
+	if !errors.Is(err, ErrUnavailable) && !errors.Is(err, ErrCheck) {
 		return err
 	}
 	m.state.Stalled++
@@ -424,10 +448,8 @@ func (m *Monitor) refused(ctx context.Context, what string, err error) error {
 		m.restore()
 		return err
 	}
-	if m.state.Stalled < stalledPasses {
-		if _, down := fetch(ctx, m.api.JoinPath(latestPath), maxHeadResponse); down != nil {
-			return fmt.Errorf("%w; still missing %s; %s", err, what, m.lastCheck())
-		}
+	if m.state.Stalled < stalledPasses && !errors.Is(err, errAnswering) {
+		return fmt.Errorf("%w; still missing %s; %s", err, what, m.lastCheck())
 	}
 	return fmt.Errorf("%w: the server answers for its checkpoint, but keeps refusing %s, which the checkpoint commits to (%v); %s",
 		ErrWithheld, what, err, m.lastCheck())
@@ -511,15 +533,16 @@ func (m *Monitor) acceptLatest(ctx context.Context) error {
 			return m.contradiction("checkpoint rolled back", response.Checkpoint, head, nil)
 		}
 		proof, err := m.consistency(ctx, m.head.Size, head.Size)
-		if errors.Is(err, ErrCheck) {
-			// Withholding the proof must not look better than a wrong one. It
-			// proves no fork, so no conflict file blocks the next run.
-			return fmt.Errorf("%w: nothing links the signed checkpoint %s to the saved %s: %v; the checkpoint is %q",
-				ErrInconsistent, describe(head), describe(m.head), err, response.Checkpoint)
-		}
 		if err != nil {
-			return m.refused(ctx, fmt.Sprintf("the consistency proof from size %d to %d for the checkpoint %q",
+			refusal := m.refused(ctx, fmt.Sprintf("the consistency proof from size %d to %d for the checkpoint %q",
 				m.head.Size, head.Size, response.Checkpoint), err)
+			if errors.Is(refusal, ErrWithheld) && errors.Is(err, ErrCheck) {
+				// Withholding the proof must not look better than a wrong one. It
+				// proves no fork, so no conflict file blocks the next run.
+				return fmt.Errorf("%w: nothing links the signed checkpoint %s to the saved %s: %v; the checkpoint is %q",
+					ErrInconsistent, describe(head), describe(m.head), err, response.Checkpoint)
+			}
+			return refusal
 		}
 		if tlog.VerifyConsistency(m.head, head, proof) != nil {
 			return m.contradiction("checkpoint fork or invalid consistency proof", response.Checkpoint, head, &proof)
@@ -568,6 +591,9 @@ func (m *Monitor) Poll(ctx context.Context) error {
 	if err := m.unresolved(); err != nil {
 		return err
 	}
+	if m.since.IsZero() {
+		m.since = m.now()
+	}
 	if err := m.acceptLatest(ctx); err != nil {
 		return err
 	}
@@ -575,6 +601,9 @@ func (m *Monitor) Poll(ctx context.Context) error {
 		return err
 	}
 	m.state.Stalled = 0
+	m.since = time.Time{}
+	m.settle(ErrUnavailable)
+	m.settle(ErrCheck)
 	m.lastPass = &pass{m.head.Size, m.now().UTC().Truncate(time.Second)}
 	// Quiet checks need not write the state each time.
 	if saved := m.state.LastPass; saved == nil || saved.Size != m.lastPass.Size || m.lastPass.At.Sub(saved.At) >= passBatch {
@@ -616,7 +645,8 @@ func (m *Monitor) process(ctx context.Context, index int64, entry tlog.Entry) er
 	}
 	if alert {
 		if err := m.emit(ctx, event); err != nil {
-			m.state = before // The leaf is processed again on the next attempt.
+			m.state = before      // The leaf is processed again on the next attempt.
+			m.since = time.Time{} // The receiver holds up this check, not the log.
 			return err
 		}
 		m.explain(event)
@@ -683,6 +713,9 @@ func (m *Monitor) inspect(entry tlog.Entry) (problems []Problem, unchecked bool)
 			}
 		}
 		if !known {
+			if slices.ContainsFunc(m.state.Orgs, func(org registration) bool { return org.OrgID == entry.OrgID && org.KeysDropped }) {
+				return nil, true
+			}
 			return []Problem{RevocationKeyUnknown}, false
 		}
 		return []Problem{RevocationSignatureInvalid}, false
@@ -694,6 +727,9 @@ func (m *Monitor) record(entry tlog.Entry) {
 	switch entry.Type {
 	case tlog.KeyAdd:
 		m.state.Keys = append(m.state.Keys, signerKey{entry.OrgID, entry.KeyID, entry.Alg, entry.PublicKey})
+		for len(m.state.Keys) > maxKeys {
+			m.dropKey()
+		}
 	case tlog.GrantIssue:
 		id := issuedID(entry.GrantDigest[:issuedBytes])
 		if m.issued[id] {
@@ -704,6 +740,29 @@ func (m *Monitor) record(entry tlog.Entry) {
 		if len(m.state.Issued) > maxIssued*issuedBytes {
 			delete(m.issued, issuedID(m.state.Issued[:issuedBytes]))
 			m.state.Issued = m.state.Issued[issuedBytes:]
+		}
+	}
+}
+
+// dropKey removes the oldest key of the organisation with the most keys, so that
+// one organisation cannot displace the keys of another. The configured
+// organisation loses keys only if it is the only one that has any.
+func (m *Monitor) dropKey() {
+	counts := make(map[string]int)
+	most := m.config.OrgID
+	for _, key := range m.state.Keys {
+		counts[key.OrgID]++
+		if key.OrgID != m.config.OrgID && (most == m.config.OrgID || counts[key.OrgID] > counts[most]) {
+			most = key.OrgID
+		}
+	}
+	oldest := slices.IndexFunc(m.state.Keys, func(key signerKey) bool { return key.OrgID == most })
+	// The saved state shares these slices, so change copies.
+	m.state.Keys = slices.Delete(slices.Clone(m.state.Keys), oldest, oldest+1)
+	m.state.Orgs = slices.Clone(m.state.Orgs)
+	for i := range m.state.Orgs {
+		if org := &m.state.Orgs[i]; org.OrgID == most {
+			org.KeysDropped = true
 		}
 	}
 }
@@ -726,8 +785,13 @@ func (m *Monitor) explain(event Event) {
 			m.notify("suspicious grant at leaf %d for organisation %s: an earlier leaf already issued it", event.Index, entry.OrgID)
 		}
 	}
-	if event.SignatureUnchecked {
+	switch {
+	case !event.SignatureUnchecked:
+	case entry.RevocationSignature.Alg == sig.WebAuthn && m.config.WebAuthn.RPID == "":
 		m.notify("the passkey signature of the grant revocation at leaf %d was not checked: no relying party ID and origin are configured", event.Index)
+	default:
+		m.notify("the signature of the grant revocation at leaf %d was not checked: organisation %s has more keys than the monitor keeps",
+			event.Index, entry.OrgID)
 	}
 }
 
@@ -780,7 +844,7 @@ func (m *Monitor) register(index int64, entry tlog.Entry) (alert, conflict bool)
 	if m.state.OrgID == "" {
 		m.state.OrgID = entry.OrgID
 	}
-	m.state.Orgs = append(m.state.Orgs, registration{entry.OrgID, index, matches})
+	m.state.Orgs = append(m.state.Orgs, registration{OrgID: entry.OrgID, Index: index, Domains: matches})
 	return alert, conflict
 }
 

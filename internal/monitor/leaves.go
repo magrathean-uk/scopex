@@ -217,6 +217,10 @@ func (m *Monitor) nextLeaves(ctx context.Context) ([]tlog.Entry, error) {
 func (m *Monitor) readLeaves(ctx context.Context) error {
 	m.reported = m.now()
 	for m.state.Cursor < m.head.Size {
+		if err := m.watchQuorum(ctx); err != nil {
+			return err
+		}
+		m.watch(ctx)
 		if err := ctx.Err(); err != nil {
 			return err
 		}

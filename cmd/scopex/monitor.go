@@ -189,8 +189,8 @@ func init() {
 				"A line can be longer than your terminal. A wrapped line is still one event: each new event " +
 				"starts on a new line with its own index. Identifiers are never shortened.\n" +
 				"Quiet periods print nothing: no output means there are no new events, not that polling " +
-				"has stopped. Standard error reports temporary problems, such as an unreachable server, " +
-				"after which polling continues. It also reports each suspicious event, the first " +
+				"has stopped. Standard error reports temporary problems, such as an unreachable server " +
+				"or a proxy that answers for it, after which polling continues. It also reports each suspicious event, the first " +
 				"checkpoint accepted without an earlier one to compare, the position while a long log is read, and after the first complete pass " +
 				"the verified size, the checkpoint time and the organisations found.\n" +
 				"An event is suspicious if it is a conflicting registration, a grant revocation whose signature " +
@@ -200,15 +200,16 @@ func init() {
 				"after a complete check.\n" +
 				"If the log fails verification, standard error says INCONSISTENT LOG and the exit status is 1. " +
 				"It says EVIDENCE WITHHELD, also with status 1, if the server keeps refusing a leaf or proof that its own checkpoint " +
-				"commits to: five requests for it failed while the checkpoint was still served, or three checks in a row ended there. " +
+				"commits to: every request for it failed over half a minute or more while the checkpoint was still served, or three checks in a row ended there. " +
 				"It says WITNESS QUORUM MISSING if a checkpoint was not cosigned within -witness-grace; that ends only a run with -once, with status 1. " +
 				"With -once the status is also 1 after a suspicious event, and 3 " +
 				"when the log has no registration for the selector. Other errors exit with 2.\n" +
 				"With -webhook or -webhook-file, each message is one POST of a JSON object there and nothing is printed on standard output. " +
 				"Its kind is one of these:\n" +
 				"  entry: an event, with origin, index, entry and covered_by (size and time). problems lists what makes it suspicious.\n" +
-				"  alarm: a failure, with origin, alarm, message, time and verified_size. It is sent before a failure ends the command. alarm is " +
-				"inconsistent_log, evidence_withheld, witness_quorum_missing, log_unavailable (no complete check for 30 minutes), check_failed or monitor_stopped.\n" +
+				"  alarm: a failure, with origin, alarm, message, time and verified_size. It is sent before a failure ends the command, and tried again later if the webhook is down. alarm is " +
+				"inconsistent_log, evidence_withheld, witness_quorum_missing, log_unavailable (no complete check for 30 minutes), " +
+				"check_failed (the same, but the server gives unusable answers) or monitor_stopped.\n" +
 				"  heartbeat: a complete check, with origin, time, verified_size, checkpoint_time and witnessed_size, only with -heartbeat.\n" +
 				"With --json each event is one line of JSON, in the form of an entry.",
 		},

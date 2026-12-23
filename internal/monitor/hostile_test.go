@@ -234,29 +234,207 @@ func TestMonitorReportsWithheldEvidence(t *testing.T) {
 	}
 }
 
-// A server that also fails right after the refused leaf looks like an outage,
-// but not when each new check ends at the same leaf.
+// A server that also fails right after the refused leaf, or answers 404 for it
+// as a proxy does, looks like an outage, but not when each new check ends at the
+// same leaf.
 func TestMonitorCountsChecksThatEndAtTheSameLeaf(t *testing.T) {
 	private, public := logKeys(t)
-	log := &memLog{}
-	publish(t, log, private, baseTime, registerMany("org", 3))
-	refused := false
-	cfg := Config{LogPublicKey: public, OrgID: "org0", StatePath: filepath.Join(t.TempDir(), "state.json"),
-		Server: serve(t, log, public, func(w http.ResponseWriter, r *http.Request) bool {
-			if r.URL.Path == "/v1/log/entries/2" {
-				refused = true
-				return refuse(w)
+	for status, early := range map[int]error{http.StatusServiceUnavailable: ErrUnavailable, http.StatusNotFound: ErrCheck} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			log := &memLog{}
+			publish(t, log, private, baseTime, registerMany("org", 3))
+			refused := false
+			cfg := Config{LogPublicKey: public, OrgID: "org0", StatePath: filepath.Join(t.TempDir(), "state.json"),
+				Server: serve(t, log, public, func(w http.ResponseWriter, r *http.Request) bool {
+					if r.URL.Path == "/v1/log/entries/2" {
+						refused = true
+					}
+					if refused {
+						w.WriteHeader(status)
+					}
+					return refused
+				})}
+			for i := 1; i <= stalledPasses; i++ {
+				refused = false
+				m := openMonitor(t, cfg, func(context.Context, Event) error { return nil })
+				err := m.Once(t.Context())
+				if want := i == stalledPasses; errors.Is(err, ErrWithheld) != want || errors.Is(err, early) == want {
+					t.Fatalf("check %d: %v", i, err)
+				}
+				closeMonitor(t, m)
 			}
-			return refused && refuse(w)
-		})}
-	for i := 1; i <= stalledPasses; i++ {
-		refused = false
-		m := openMonitor(t, cfg, func(context.Context, Event) error { return nil })
-		err := m.Once(t.Context())
-		if want := i == stalledPasses; errors.Is(err, ErrWithheld) != want || errors.Is(err, ErrUnavailable) == want {
-			t.Fatalf("check %d: %v", i, err)
+		})
+	}
+}
+
+var errStop = errors.New("the test ends the run")
+
+// stopAfter lets the waits of a monitor pass until its clock has moved on by d.
+func stopAfter(m *Monitor, d time.Duration) {
+	begin, pass := m.now(), m.wait
+	m.wait = func(ctx context.Context, delay time.Duration) error {
+		if m.now().Sub(begin) >= d {
+			return errStop
 		}
-		closeMonitor(t, m)
+		return pass(ctx, delay)
+	}
+}
+
+func TestMonitorSurvivesShortOutages(t *testing.T) {
+	private, public := logKeys(t)
+	const proof = "/v1/log/proofs/consistency"
+	for _, test := range []struct {
+		name, path string
+		status     int
+		requests   int // How many of them fail.
+	}{
+		{"proxy answers for the checkpoint", "/" + latestPath, http.StatusNotFound, 1},
+		{"proxy answers for the proof", proof, http.StatusNotFound, 1},
+		{"back for the control request", proof, http.StatusServiceUnavailable, maxAttempts},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			log := &memLog{}
+			publish(t, log, private, baseTime, registerMany("org", 2))
+			failures := 0
+			var alarms []Alarm
+			m := openMonitor(t, Config{LogPublicKey: public, OrgID: "org0", StatePath: filepath.Join(t.TempDir(), "state.json"),
+				Alarm: func(_ context.Context, alarm Alarm) error { alarms = append(alarms, alarm); return nil },
+				Server: serve(t, log, public, func(w http.ResponseWriter, r *http.Request) bool {
+					if failures == 0 || r.URL.Path != test.path {
+						return false
+					}
+					failures--
+					w.WriteHeader(test.status)
+					return true
+				})}, func(context.Context, Event) error { return nil })
+			if err := m.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			publish(t, log, private, baseTime, registerMany("more", 1))
+			failures = test.requests
+			stopAfter(m, 5*time.Minute)
+			if err := m.Follow(t.Context(), time.Minute, nil); !errors.Is(err, errStop) || len(alarms) != 0 {
+				t.Fatalf("a short outage gives alarms %v and ends the monitor: %v", alarms, err)
+			}
+			if failures != 0 || m.lastPass.Size != 3 {
+				t.Fatalf("did not recover: size %d", m.lastPass.Size)
+			}
+		})
+	}
+}
+
+// A server can answer often enough that no request fails for good and still
+// never let a check end.
+func TestMonitorRaisesAlarmsDuringLongCheck(t *testing.T) {
+	private, public := logKeys(t)
+	log := &memLog{}
+	publish(t, log, private, baseTime, registerMany("org", 60))
+	ranges := leafRanges(log, 1, nil)
+	requests := 0
+	alarms := make(map[string]time.Time)
+	m := openMonitor(t, Config{LogPublicKey: public, OrgID: "org0", StatePath: filepath.Join(t.TempDir(), "state.json"),
+		Witnesses: cosign.Policy{Keys: []string{testWitness(t).VerifierKey()}},
+		Alarm: func(_ context.Context, alarm Alarm) error {
+			if _, repeated := alarms[alarm.Alarm]; repeated {
+				t.Errorf("alarm %s was sent again", alarm.Alarm)
+			}
+			alarms[alarm.Alarm] = alarm.Time
+			return nil
+		},
+		Server: serve(t, log, public, func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != "/v1/log/entries" {
+				return false
+			}
+			if requests++; requests%maxAttempts != 0 {
+				w.Header().Set("Retry-After", "120")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return true
+			}
+			return ranges(w, r)
+		})}, func(context.Context, Event) error { return nil })
+	begin := m.now()
+	stopAfter(m, 3*time.Hour)
+	if err := m.Follow(t.Context(), time.Minute, nil); err == nil || m.lastPass != nil {
+		t.Fatalf("a check was completed: %v", err)
+	}
+	for name, limit := range map[string]time.Duration{
+		"log_unavailable":        silentFor + maxRetryAfter,
+		"witness_quorum_missing": DefaultWitnessGrace + maxAttempts*maxRetryAfter,
+	} {
+		if at, ok := alarms[name]; !ok || at.Sub(begin) > limit {
+			t.Errorf("alarm %s is missing or late: %v", name, alarms)
+		}
+	}
+}
+
+// The webhook is down when the alarm is raised, and the cause persists.
+func TestMonitorDeliversAlarmAfterWebhookOutage(t *testing.T) {
+	private, public := logKeys(t)
+	for want, answer := range map[string]func(http.ResponseWriter) bool{
+		"witness_quorum_missing": nil,
+		"log_unavailable":        refuse,
+		"check_failed":           func(w http.ResponseWriter) bool { w.WriteHeader(http.StatusNotFound); return true },
+	} {
+		t.Run(want, func(t *testing.T) {
+			log := &memLog{}
+			publish(t, log, private, baseTime, registerMany("org", 2))
+			var m *Monitor
+			var first time.Time
+			var delivered []Alarm
+			down := false
+			m = openMonitor(t, Config{LogPublicKey: public, OrgID: "org0", StatePath: filepath.Join(t.TempDir(), "state.json"),
+				Witnesses: cosign.Policy{Keys: []string{testWitness(t).VerifierKey()}},
+				Alarm: func(_ context.Context, alarm Alarm) error {
+					if first.IsZero() {
+						first = m.now()
+					}
+					if m.now().Sub(first) < 10*time.Minute {
+						return ErrDelivery
+					}
+					delivered = append(delivered, alarm)
+					return nil
+				},
+				Server: serve(t, log, public, func(w http.ResponseWriter, _ *http.Request) bool { return down && answer(w) }),
+			}, func(context.Context, Event) error { return nil })
+			if err := m.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			down = answer != nil
+			stopAfter(m, 2*time.Hour)
+			if err := m.Follow(t.Context(), time.Minute, nil); !errors.Is(err, errStop) {
+				t.Fatal(err)
+			}
+			if len(delivered) != 1 || delivered[0].Alarm != want || !delivered[0].Time.Equal(first) {
+				t.Fatalf("delivered %v, first raised at %s", delivered, first)
+			}
+		})
+	}
+}
+
+// The last alarm of a run outlasts a short outage of the webhook too.
+func TestMonitorDeliversAlarmBeforeItEnds(t *testing.T) {
+	private, public := logKeys(t)
+	log := &memLog{}
+	publish(t, log, private, baseTime, registerMany("org", 2))
+	var m *Monitor
+	begin, delivered := time.Time{}, 0
+	m = openMonitor(t, Config{LogPublicKey: public, OrgID: "org0", Server: serve(t, log, public, nil),
+		StatePath: filepath.Join(t.TempDir(), "state.json"),
+		Alarm: func(context.Context, Alarm) error {
+			if m.now().Sub(begin) < time.Minute {
+				return ErrDelivery
+			}
+			delivered++
+			return nil
+		}}, func(context.Context, Event) error { return nil })
+	if err := m.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	*log = memLog{}
+	publish(t, log, private, baseTime, registerMany("rewritten", 2))
+	begin = m.now()
+	if err := m.Follow(t.Context(), time.Minute, nil); !errors.Is(err, ErrInconsistent) || delivered != 1 {
+		t.Fatalf("%d alarms delivered: %v", delivered, err)
 	}
 }
 
@@ -451,6 +629,71 @@ func TestMonitorFlagsGrantEntriesWithoutSigners(t *testing.T) {
 	m, got = run(t, cfg)
 	if !slices.Equal(got, flagged) || m.state.Cursor != old.Cursor || m.state.Rechecked != 0 || len(m.state.Keys) != 2 {
 		t.Fatalf("after conversion: events %q, state %+v", got, m.state)
+	}
+}
+
+// An organisation under a related domain enrols keys without end. Only its own
+// keys are dropped, and the state can still be saved.
+func TestMonitorLimitsKeysOfRelatedOrganisation(t *testing.T) {
+	private, public := logKeys(t)
+	seed := sha256.Sum256([]byte("genuine signer"))
+	key := ed25519.NewKeyFromSeed(seed[:])
+	keyAdd := func(org, id string) tlog.Entry {
+		return tlog.Entry{Type: tlog.KeyAdd, OrgID: org, KeyID: id, PublicKey: key.Public().(ed25519.PublicKey),
+			Alg: sig.Ed25519, Assurance: tlog.IDPAdmin, AddedAt: baseTime}
+	}
+	for name, cfg := range map[string]Config{
+		"by ID":     {OrgID: "alpha"},
+		"by domain": {Domains: []string{"example.test"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			log := &memLog{}
+			tenant := strings.Repeat("t", 128)
+			publish(t, log, private, baseTime, registerDomains(tenant, "tenant.example.test"))
+			publish(t, log, private, baseTime, registerDomains("alpha", "example.test"))
+			publish(t, log, private, baseTime, appendEntries(keyAdd("alpha", "signer")))
+			var last Event
+			var lines []string
+			cfg.LogPublicKey, cfg.StatePath = public, filepath.Join(t.TempDir(), "state.json")
+			cfg.Server = serve(t, log, public, leafRanges(log, maxRange, nil))
+			cfg.Notify = func(line string) { lines = append(lines, line) }
+			emit := func(_ context.Context, event Event) error { last = event; return nil }
+			m := openMonitor(t, cfg, emit)
+			if err := m.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			for i := range maxKeys + 10 { // Not through the log, which would save the state for each.
+				m.record(keyAdd(tenant, fmt.Sprintf("%0128d", i)))
+			}
+			digest := canon.Sum([]byte("grant"))
+			unknown := signedRevocation(t, digest, "stranger", key)
+			unknown.OrgID = tenant
+			for _, test := range []struct {
+				entry     tlog.Entry
+				problems  []Problem
+				unchecked bool
+			}{
+				{signedRevocation(t, digest, "signer", key), nil, false},
+				{signedRevocation(t, digest, "stranger", key), []Problem{RevocationKeyUnknown}, false},
+				{unknown, nil, true},
+			} {
+				publish(t, log, private, baseTime, appendEntries(test.entry))
+				if err := m.Poll(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if last.Index != int64(len(log.leaves)-1) || !slices.Equal(last.Problems, test.problems) || last.SignatureUnchecked != test.unchecked {
+					t.Fatalf("wrong event: %+v", last)
+				}
+			}
+			if !strings.Contains(lines[len(lines)-1], "more keys than the monitor keeps") {
+				t.Fatalf("the reason is missing: %q", lines)
+			}
+			closeMonitor(t, m)
+			m = openMonitor(t, cfg, emit)
+			if len(m.state.Keys) != maxKeys || !slices.ContainsFunc(m.state.Orgs, func(org registration) bool { return org.KeysDropped }) {
+				t.Fatalf("%d keys saved, organisations %+v", len(m.state.Keys), m.state.Orgs)
+			}
+		})
 	}
 }
 

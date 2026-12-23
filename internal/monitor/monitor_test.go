@@ -767,7 +767,7 @@ func TestMonitorReadsLargestRegistration(t *testing.T) {
 
 // An operator who rewrote history can refuse the proof instead of sending a
 // wrong one. The signed checkpoint that nothing links to the saved one is still
-// reported as inconsistent, and the next run is not blocked.
+// reported as inconsistent once that repeats, and the next run is not blocked.
 func TestMonitorReportsWithheldConsistencyProof(t *testing.T) {
 	for name, answer := range map[string]http.HandlerFunc{
 		"refused":   http.NotFound,
@@ -803,6 +803,11 @@ func TestMonitorReportsWithheldConsistencyProof(t *testing.T) {
 				t.Fatal(err)
 			}
 			active.Store(forged)
+			for range stalledPasses - 1 {
+				if err := m.Poll(t.Context()); !errors.Is(err, ErrCheck) || errors.Is(err, ErrInconsistent) {
+					t.Fatalf("wrong error before the refusal is established: %v", err)
+				}
+			}
 			err := m.Poll(t.Context())
 			if !errors.Is(err, ErrInconsistent) || !strings.Contains(err.Error(), "scopex") {
 				t.Fatalf("a withheld proof is not reported as inconsistent: %v", err)

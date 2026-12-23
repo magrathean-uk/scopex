@@ -2,7 +2,6 @@ package monitor
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -65,16 +64,17 @@ func (m *Monitor) watchWitnesses(signed string, head tlog.Head, cosignatures [][
 func (m *Monitor) cosigned(size int64) {
 	m.witnessed, m.witnessedSize = true, size
 	m.pending = slices.DeleteFunc(m.pending, func(p unwitnessed) bool { return p.head.Size <= size })
-	if m.witnessAlarm && m.overdue() == nil {
-		m.witnessAlarm = false
+	if m.raised[alarmName(ErrUnwitnessed)] && m.overdue() == nil {
+		m.settle(ErrUnwitnessed)
 		m.notify("witness quorum verified again at size %d", size)
 	}
 }
 
 // checkWitnesses reads the evidence of the waiting checkpoints once more, the
-// newest first.
+// newest first. The next check goes on if the server makes it wait.
 func (m *Monitor) checkWitnesses(ctx context.Context) error {
-	for i := len(m.pending) - 1; i >= 0; i-- {
+	begin := m.now()
+	for i := len(m.pending) - 1; i >= 0 && m.now().Sub(begin) < maxRetryAfter; i-- {
 		head := m.pending[i].head
 		path := "v1/log/checkpoints/" + strconv.FormatInt(head.Size, 10) + "/anchoring"
 		raw, err := m.get(ctx, path, maxHeadResponse, nil, false)
@@ -110,6 +110,21 @@ func (m *Monitor) overdue() error {
 		ErrUnwitnessed, describe(oldest.head), m.config.WitnessGrace, oldest.signed)
 }
 
+// watchQuorum raises the alarm for an overdue checkpoint while the leaves are
+// read, because Follow sees it only after a complete check.
+func (m *Monitor) watchQuorum(ctx context.Context) error {
+	if m.overdue() == nil || m.raised[alarmName(ErrUnwitnessed)] {
+		return nil
+	}
+	if err := m.checkWitnesses(ctx); err != nil {
+		return err
+	}
+	if err := m.overdue(); err != nil && m.raise(err) {
+		m.notify("%v", err)
+	}
+	return nil
+}
+
 // awaitWitnesses checks the log again until every accepted checkpoint is
 // covered by a quorum or the grace period is over.
 func (m *Monitor) awaitWitnesses(ctx context.Context) error {
@@ -123,7 +138,7 @@ func (m *Monitor) awaitWitnesses(ctx context.Context) error {
 		if err := m.wait(ctx, witnessRetry); err != nil {
 			return err
 		}
-		if err := m.Poll(ctx); err != nil && !errors.Is(err, ErrUnavailable) {
+		if err := m.Poll(ctx); err != nil && !m.temporary(err) {
 			return err
 		}
 	}

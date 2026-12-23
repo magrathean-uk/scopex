@@ -4,11 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
 const (
+	// The pause between attempts to deliver an alarm doubles from alarmRetry on.
+	// A run that goes on tries again after its next check. One that ends has only
+	// lastAttempts, which last about four minutes.
 	alarmAttempts = 3
+	lastAttempts  = 8
 	alarmRetry    = 2 * time.Second
 	// silentFor is the time without a complete check that is worth an alarm.
 	silentFor = 30 * time.Minute
@@ -54,25 +59,61 @@ func alarmName(err error) string {
 	return "monitor_stopped"
 }
 
-// raise sends the alarm to the configured receiver. Status output and the exit
-// status report the error as well, so a failed delivery does not hide it.
-func (m *Monitor) raise(ctx context.Context, cause error) {
-	if m.config.Alarm == nil {
-		return
+// raise queues an alarm for deliver, once until its cause is settled. It reports
+// whether the alarm is new.
+func (m *Monitor) raise(cause error) bool {
+	name := alarmName(cause)
+	if m.raised[name] {
+		return false
 	}
-	alarm := Alarm{Kind: "alarm", Origin: m.config.Origin, Alarm: alarmName(cause), Message: cause.Error(), Time: m.now().UTC()}
+	m.raised[name] = true
+	waiting := slices.ContainsFunc(m.undelivered, func(alarm Alarm) bool { return alarm.Alarm == name })
+	if m.config.Alarm == nil || waiting {
+		return true
+	}
+	alarm := Alarm{Kind: "alarm", Origin: m.config.Origin, Alarm: name, Message: cause.Error(), Time: m.now().UTC()}
 	if m.lastPass != nil {
 		alarm.VerifiedSize = m.lastPass.Size
 	}
-	for attempt := 1; ; attempt++ {
+	m.undelivered = append(m.undelivered, alarm)
+	m.attempted = time.Time{}
+	return true
+}
+
+// settle allows a new alarm for a cause that is over.
+func (m *Monitor) settle(cause error) { delete(m.raised, alarmName(cause)) }
+
+// deliver sends the waiting alarms, the oldest first. What cannot be delivered
+// keeps waiting. Status output and the exit status report the cause as well.
+func (m *Monitor) deliver(ctx context.Context, attempts int) {
+	delay := alarmRetry
+	for len(m.undelivered) != 0 && ctx.Err() == nil {
+		alarm := m.undelivered[0]
+		m.attempted = m.now()
 		err := m.config.Alarm(ctx, alarm)
 		if err == nil {
+			m.undelivered = m.undelivered[1:]
+			continue
+		}
+		m.notify("the alarm %s could not be delivered yet: %v", alarm.Alarm, err)
+		if attempts--; attempts <= 0 || m.wait(ctx, delay) != nil {
 			return
 		}
-		if attempt == alarmAttempts || m.wait(ctx, alarmRetry) != nil {
-			m.notify("the alarm could not be delivered: %v", err)
-			return
+		delay *= 2
+	}
+}
+
+// watch runs within a check, because a server can make one check last for days.
+// It raises the alarm for a check that does not end and delivers what waits.
+func (m *Monitor) watch(ctx context.Context) {
+	if trying := m.now().Sub(m.since); !m.since.IsZero() && trying >= silentFor {
+		err := fmt.Errorf("%w: no check was completed in %s; %s; %s", ErrUnavailable, trying.Round(time.Second), m.position(), m.lastCheck())
+		if m.raise(err) {
+			m.notify("%v", err)
 		}
+	}
+	if m.now().Sub(m.attempted) >= progressEvery {
+		m.deliver(ctx, 1)
 	}
 }
 
@@ -110,13 +151,21 @@ func (m *Monitor) Once(ctx context.Context) error {
 	if err == nil {
 		err = m.awaitWitnesses(ctx)
 	}
-	if err == nil {
-		return m.beat(ctx)
+	if err != nil && ctx.Err() == nil && !errors.Is(err, ErrDelivery) && (!m.temporary(err) || m.silent()) {
+		m.raise(err)
 	}
-	if ctx.Err() == nil && !errors.Is(err, ErrDelivery) && (!errors.Is(err, ErrUnavailable) || m.silent()) {
-		m.raise(ctx, err)
+	m.deliver(ctx, lastAttempts)
+	if err != nil {
+		return err
 	}
-	return err
+	return m.beat(ctx)
+}
+
+// temporary reports whether a failed check can be an ordinary outage. A proxy in
+// front of a server that restarts can answer with any status or content. Before
+// the first accepted checkpoint, it more likely means a wrong address or key.
+func (m *Monitor) temporary(err error) bool {
+	return errors.Is(err, ErrUnavailable) || (errors.Is(err, ErrCheck) && m.state.Checkpoint != "")
 }
 
 // Follow polls until cancellation or a permanent verification or delivery error.
@@ -129,33 +178,32 @@ func (m *Monitor) Follow(ctx context.Context, interval time.Duration, report fun
 	if report == nil {
 		report = func(error) {}
 	}
-	unavailable := false
 	for {
 		err := m.Poll(ctx)
 		switch {
 		case ctx.Err() != nil:
 			return ctx.Err()
 		case err == nil:
-			unavailable = false
-			if err := m.overdue(); err != nil && !m.witnessAlarm {
-				m.witnessAlarm = true
-				report(err)
-				m.raise(ctx, err)
-			}
-			if err := m.beat(ctx); err != nil && ctx.Err() == nil {
+			if err := m.overdue(); err != nil && m.raise(err) {
 				report(err)
 			}
 		case errors.Is(err, ErrDelivery):
 			report(err)
-		case errors.Is(err, ErrUnavailable):
+		case m.temporary(err):
 			report(err)
-			if !unavailable && m.silent() {
-				unavailable = true
-				m.raise(ctx, err)
+			if m.silent() {
+				m.raise(err)
 			}
 		default:
-			m.raise(ctx, err)
+			m.raise(err)
+			m.deliver(ctx, lastAttempts)
 			return err
+		}
+		m.deliver(ctx, alarmAttempts)
+		if err == nil {
+			if err := m.beat(ctx); err != nil && ctx.Err() == nil {
+				report(err)
+			}
 		}
 		if err := m.wait(ctx, interval); err != nil {
 			return err
