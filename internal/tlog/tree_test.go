@@ -2,6 +2,7 @@ package tlog
 
 import (
 	"bytes"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -9,6 +10,8 @@ import (
 	"math/bits"
 	"testing"
 	"time"
+
+	"golang.org/x/mod/sumdb/note"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
 )
@@ -197,5 +200,29 @@ func TestSignedCheckpoint(t *testing.T) {
 		if _, err := VerifyCheckpoint(tc.data, tc.origin, tc.key); err == nil {
 			t.Error("accepted a checkpoint with wrong key, origin or signature")
 		}
+	}
+}
+
+// The note package signs with ML-DSA-44 keys too, but a log key is Ed25519 only.
+func TestMLDSALogKeyRefused(t *testing.T) {
+	const origin = "log.example/test"
+	seed := bytes.Repeat([]byte{7}, mldsa.PrivateKeySize)
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const algorithm = 6
+	id := sha256.Sum256(append([]byte(origin+"\n"), append([]byte{algorithm}, key.PublicKey().Bytes()...)...))
+	private := fmt.Sprintf("PRIVATE+KEY+%s+%x+%s", origin, id[:4],
+		base64.StdEncoding.EncodeToString(append([]byte{algorithm}, seed...)))
+	if _, err := note.NewSigner(private); err != nil {
+		t.Fatalf("the test key is not a usable note key: %v", err)
+	}
+	if public, err := VerifierKey(private); err == nil {
+		t.Errorf("derived the log key %q from an ML-DSA key", public)
+	}
+	at := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	if _, _, err := NewCheckpoint(&testLog{}, origin, private, at); err == nil {
+		t.Error("signed a checkpoint with an ML-DSA key")
 	}
 }
