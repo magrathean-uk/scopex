@@ -12,6 +12,9 @@ const advice = {
   login_failed: "Sign-in did not complete. Go back to the sign-in page and try again.",
   tester_token_required: "This action needs a tester token that was not supplied.",
   forbidden: "Your account is not allowed to do this.",
+  admin_role_required: "This key needs an administrator account. Ask an administrator of your organisation to sign, or have the role restored and sign in again.",
+  company_domain_required: "Your organisation is still on its initial provider domain. Verify a domain of your own with the provider, then sign in again.",
+  dns_unavailable: "The server could not look up your DNS record. Try again shortly.",
   not_found: "Nothing was found for that request. Check the grant ID and try again.",
   conflict: "The grant is not in a state that allows this (for example it was already signed or revoked, or it changed). Review the grant again.",
   invalid_request: "The server did not accept the request. Check the details and try again.",
@@ -38,7 +41,7 @@ class RequestError extends Error {
 
 // Makes invisible, direction-changing and control characters visible. The
 // result is for display only and must never be hashed or signed.
-const visible = (text) => text.replace(/[\p{Cf}\p{Zl}\p{Zp}\p{Cc}]/gu,
+const visible = (text) => text.replace(/[\p{Cf}\p{Zl}\p{Zp}\p{Cc}\p{Default_Ignorable_Code_Point}]/gu,
   (character) => "\\u{" + character.codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + "}");
 
 // Quotes free text as JSON does, so that its end is always clear.

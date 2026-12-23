@@ -43,7 +43,7 @@ go test ./internal/<pkg> -run <Name>
 # Build for Linux, Windows and macOS
 CGO_ENABLED=0 go build -o bin/ ./cmd/... && GOOS=windows CGO_ENABLED=0 go build -o bin/win/ ./cmd/... && GOOS=darwin CGO_ENABLED=0 go build -o bin/mac/ ./cmd/...
 
-# End to end: needs bash, curl and jq
+# End to end: needs Go, bash, curl and jq
 for s in scripts/e2e.sh scripts/e2e-server.sh scripts/e2e-pdf-mcp.sh scripts/e2e-anchor.sh; do bash $s || exit 1; done
 ```
 

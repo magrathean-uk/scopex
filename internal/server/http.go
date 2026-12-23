@@ -137,8 +137,10 @@ func callStack() []string {
 // logFailure records the class of an error. Its text can hold private data.
 func (s *Server) logFailure(ctx context.Context, message string, err error, attrs ...any) {
 	state := "live"
+	var netErr net.Error // A lookup that timed out need not wrap DeadlineExceeded.
 	switch {
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded),
+		errors.As(err, &netErr) && netErr.Timeout():
 		state = "deadline"
 	case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
 		state = "cancelled"

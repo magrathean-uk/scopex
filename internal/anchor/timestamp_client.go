@@ -166,7 +166,8 @@ receive:
 // Upgrade obtains candidate extensions from configured URLs only. An extension
 // is accepted only after it proves a path to a trusted Bitcoin header. It returns
 // ErrTimestampPending only if a calendar still has the commitment waiting and no
-// header lookup failed. Otherwise the error joins what went wrong.
+// header lookup failed, joined with ErrCalendar for each other calendar that
+// failed. Otherwise the error joins what went wrong.
 func (c *TimestampClient) Upgrade(ctx context.Context, proof []byte, digest [32]byte, headers HeaderSource) ([]byte, TimestampAttestation, error) {
 	if headers == nil {
 		return nil, TimestampAttestation{}, errors.New("Bitcoin header source is required")
@@ -249,7 +250,7 @@ func (c *TimestampClient) Upgrade(ctx context.Context, proof []byte, digest [32]
 		return nil, TimestampAttestation{}, errors.Join(append(failures, err)...)
 	}
 	if waiting && !headerFailed {
-		return nil, TimestampAttestation{}, ErrTimestampPending
+		return nil, TimestampAttestation{}, errors.Join(append(failures, ErrTimestampPending)...)
 	}
 	if len(jobs) == 0 {
 		failures = append(failures, errors.New("no permitted pending calendar could upgrade the proof"))

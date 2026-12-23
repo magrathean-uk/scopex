@@ -134,7 +134,7 @@ func (s *Server) startAnchoring(log store.Store) {
 	if a.anchor != nil {
 		config := *a.anchor
 		config.Report = func(err error) {
-			if !errors.Is(err, anchor.ErrTimestampPending) {
+			if !errors.Is(err, anchor.ErrTimestampPending) || errors.Is(err, anchor.ErrCalendar) {
 				s.logger.Warn("checkpoint anchoring failed", "class", anchoringFailure(err), "error", err.Error())
 			}
 		}

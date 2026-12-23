@@ -187,23 +187,27 @@ var helpTable = map[string]cmdHelp{
 		output: fmt.Sprintf(verifyOutput, verdictWords),
 	},
 	"monitor follow": {
-		summary: "Follow a public transparency log, verify each checkpoint and report every key and grant " +
-			"event of one organisation.",
+		summary: "Follow a public transparency log, verify each checkpoint and report the registrations of the " +
+			"watched domains, and every key and grant event of the organisations behind them.",
 		output: "Each event is one line on standard output, with five fields separated by single spaces:\n" +
 			"  index type organisation identity time\n" +
-			"index is the leaf number. type is key.add, key.revoke, grant.issue or grant.revoke. " +
+			"index is the leaf number. type is org.register, key.add, key.revoke, grant.issue or grant.revoke. " +
 			"identity is the signer key identifier for key events, or the full 64-character grant digest " +
 			"in hex for grant events. time is the enrolment, issue or revocation time, printed as " +
 			"recorded in the entry in RFC 3339 (normally UTC), for example 2026-12-18T09:30:00Z. Fractional seconds appear only when they are not zero.\n" +
+			"The line of a registration has its domains, separated by commas, as identity and - as time.\n" +
 			"A line can be longer than your terminal. A wrapped line is still one event: each new event " +
 			"starts on a new line with its own index. Identifiers are never shortened.\n" +
 			"Quiet periods print nothing: no output means there are no new events, not that polling " +
-			"has stopped. Temporary problems, such as an unreachable server, are reported on standard " +
-			"error and polling continues.\n" +
+			"has stopped. Standard error reports temporary problems, such as an unreachable server, " +
+			"after which polling continues. It also reports each conflicting registration, the first " +
+			"checkpoint accepted without an earlier one to compare, and after the first complete pass " +
+			"the verified size, the checkpoint time and the organisations found.\n" +
 			"Ctrl-C stops the command quietly with exit status 0. Progress is kept in the state file, " +
 			"so the next run continues from the saved position. With -once the command ends by itself " +
-			"after one checkpoint. If the log fails verification, standard error says so and the exit " +
-			"status is 1; other errors exit with 2.\n" +
+			"after one checkpoint. If the log fails verification, standard error says INCONSISTENT LOG " +
+			"and the exit status is 1. With -once it is also 1 after a conflicting registration, and 3 " +
+			"when the log has no registration for the selector. Other errors exit with 2.\n" +
 			"With -webhook, events are delivered there and nothing is printed on standard output. " +
 			"With --json each event is one line of JSON.",
 	},
@@ -218,7 +222,7 @@ var helpTable = map[string]cmdHelp{
 		summary: "Timestamp the latest checkpoint with OpenTimestamps calendars and confirm it against Bitcoin.",
 		output: "Without -follow the command prints one line on standard output and exits with 0:\n" +
 			"  Pending: 'timestamp proof pending'. The proof is saved but Bitcoin has not confirmed it " +
-			"yet. Run the command again later.\n" +
+			"yet. Run the command again later. A failed calendar is reported on standard error.\n" +
 			"  Final outcome: 'Bitcoin timestamp proof verified and stored'.\n" +
 			"With --json the line is {\"status\":\"pending\"} or {\"status\":\"confirmed\"}.\n" +
 			"With -follow standard output stays empty. Retries and problems are reported on standard " +
@@ -227,10 +231,13 @@ var helpTable = map[string]cmdHelp{
 	"anchor verify": {
 		summary: "Check witness cosignatures and a Bitcoin timestamp on a checkpoint. " +
 			"Give -bundle or -db, and a witness quorum, a Bitcoin header or an explorer.",
-		output: "Final outcome, one line on standard output:\n" +
+		output: "Final outcome, on the first line of standard output:\n" +
 			"  'witness quorum verified' when only witnesses were checked.\n" +
 			"  'Bitcoin timestamp verified at height H (TIME)' when a Bitcoin source was used, with TIME " +
 			"in RFC 3339.\n" +
+			"The lines after it name each check: the log signature, the witnesses, Bitcoin with the delay " +
+			"since the checkpoint, the checkpoint time and the grant. A check that did not run is " +
+			"'not checked'. The grant is never checked here; use 'scopex bundle verify'.\n" +
 			"A failed check prints nothing on standard output; standard error gives the reason and the " +
 			"exit status is 2.\n" +
 			"With --json the result is printed as JSON.",

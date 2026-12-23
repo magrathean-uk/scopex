@@ -362,6 +362,36 @@ func TestUpgradeSeparatesOutagesFromPendingProofs(t *testing.T) {
 	}
 }
 
+// partialOutage has one calendar that still waits and one that is down.
+type partialOutage struct{}
+
+func (partialOutage) Submit(_ context.Context, base string, _ [32]byte) ([]byte, error) {
+	return pendingTree(base), nil
+}
+
+func (partialOutage) Lookup(_ context.Context, base string, _ []byte) ([]byte, error) {
+	if base == "https://down.example.test" {
+		return nil, errors.New("calendar returned HTTP 503")
+	}
+	return nil, ErrTimestampPending
+}
+
+func TestUpgradeReportsOutageBesidePendingProof(t *testing.T) {
+	client, err := NewTimestampClient([]string{"https://down.example.test", "https://waiting.example.test"}, nil, partialOutage{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := canon.Sum([]byte("checkpoint"))
+	proof, err := client.Submit(t.Context(), digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = client.Upgrade(t.Context(), proof, digest, testHeaders{})
+	if !errors.Is(err, ErrTimestampPending) || !errors.Is(err, ErrCalendar) || !strings.Contains(err.Error(), "HTTP 503") {
+		t.Fatalf("a pending proof hid the calendar outage: %v", err)
+	}
+}
+
 type testClock func(context.Context, time.Duration) error
 
 func (f testClock) Wait(ctx context.Context, delay time.Duration) error { return f(ctx, delay) }

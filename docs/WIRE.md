@@ -112,7 +112,7 @@ The verifier runs its checks in the order of this table and stops at the first o
 | `log_trust_missing` | `unverifiable`: the policy has no log origin or no log key. |
 | `checkpoint_invalid` | `invalid`: the checkpoint is not signed by the pinned log key for the pinned origin. |
 | `log_proof_invalid` | `invalid`: an entry is not proved to be in the log. |
-| `log_binding_invalid` | `invalid`: the entries are in the log but do not belong to this grant, its organisation or its signers, or stand in the wrong order. Duplicate or unmatched signer keys give this code before the signatures are checked. |
+| `log_binding_invalid` | `invalid`: the entries are in the log but do not belong to this grant, its organisation or its signers, or stand in the wrong order. Duplicate or unmatched signer keys give this code before the signatures are checked. A signer key whose log entries do not fit gives it only after the identity evidence check. |
 | `identity_evidence_invalid` | `invalid` when the evidence differs from the logged commitment, `unverifiable` when the caller's `IdentityVerifier` refuses it. |
 | `identity_evidence_unverified` | Informational: the policy has no `IdentityVerifier`. |
 | `key_not_yet_enrolled` | `invalid`: a signer key was added after the grant was issued. |
@@ -194,7 +194,7 @@ scopexd serves this answer at `POST /v1/revocation-status` (see [API.md](API.md)
 
 ### CLI (`scopex bundle verify`)
 
-New flags: `--log-key` (with `--db`, sign a fresh status in-process), `--dns-check` (system resolver), `--require-independent-identity`, `--activity`. `--db` alone keeps the unsigned local lookup and yields `revocation_unverified`. Exit 0 only for `valid`; `valid-with-warnings` exits 1.
+New flags: `--log-key` (with `--db`, sign a fresh status in-process), `--dns-check` (system resolver; implies `--require-independent-identity`, which `scopex-mcp` keeps as a separate setting), `--require-independent-identity`, `--activity`. `--db` alone keeps the unsigned local lookup and yields `revocation_unverified`. Exit 0 only for `valid`; `valid-with-warnings` exits 1.
 
 ## Go entry points
 

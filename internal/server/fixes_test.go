@@ -154,6 +154,9 @@ func TestDraftBreadthAndAssertedTargets(t *testing.T) {
 		t.Fatalf("basis not recorded: %+v", g.Targets)
 	}
 	page := string(expect(t, f.call(http.MethodGet, "/ceremony.js", nil, nil, nil), http.StatusOK))
+	if !strings.Contains(page, `\p{Cc}\p{Default_Ignorable_Code_Point}]/gu`) {
+		t.Fatal("review page leaves invisible characters in a grant's text invisible")
+	}
 	if !strings.Contains(page, `target.basis === "asserted"`) || !strings.Contains(page, `"Asserted: "`) {
 		t.Fatal("review page does not flag asserted targets")
 	}

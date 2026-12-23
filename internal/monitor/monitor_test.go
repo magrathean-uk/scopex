@@ -560,6 +560,7 @@ func TestMonitorReportsRelatedRegistrations(t *testing.T) {
 		{"ID, look-alike suffix", "alpha", nil, "notexample.test", false, []int64{2}, false, 1},
 		{"ID, registered earlier", "alpha", nil, "app.example.test", true, []int64{0, 2, 3}, true, 2},
 		{"ID and domain", "alpha", []string{"example.test"}, "test", false, []int64{1, 2, 3}, true, 2},
+		{"ID and domain, registered earlier", "alpha", []string{"example.test"}, "app.example.test", true, []int64{0, 1, 2, 3}, true, 2},
 		{"ID with another domain", "alpha", []string{"second.test"}, "unrelated.test", false, []int64{0, 2}, true, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {

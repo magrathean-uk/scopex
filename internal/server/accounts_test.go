@@ -370,6 +370,8 @@ func TestDNSProofAtEnrolment(t *testing.T) {
 			status: http.StatusBadRequest, code: "invalid_request"},
 		{name: "resolver error", failure: &net.DNSError{Err: "server failure", Name: "_scopex.one.example.test.", IsTemporary: true},
 			status: http.StatusServiceUnavailable, code: "dns_unavailable"},
+		{name: "resolver timeout", failure: &net.DNSError{Err: "i/o timeout", IsTimeout: true, IsTemporary: true},
+			status: http.StatusServiceUnavailable, code: "dns_unavailable"},
 		{name: "domain of another organisation", domain: "two.example.test", record: func(fingerprint string) []string {
 			return []string{fingerprint}
 		}, status: http.StatusNotFound, code: "not_found"},
@@ -405,8 +407,14 @@ func TestDNSProofAtEnrolment(t *testing.T) {
 			}
 		})
 	}
-	if logs := f.logs.String(); !strings.Contains(logs, `"error_type":"*net.DNSError"`) || strings.Contains(logs, "one.example.test") {
-		t.Fatal("the failed lookup is not logged, or the log names the domain")
+	logs := f.logs.String()
+	if strings.Contains(logs, "one.example.test") {
+		t.Fatal("the log names the domain")
+	}
+	for _, state := range []string{"live", "deadline"} {
+		if !strings.Contains(logs, `"error_type":"*net.DNSError","context":"`+state+`"`) {
+			t.Fatalf("the failed lookup is not logged as %q", state)
+		}
 	}
 }
 

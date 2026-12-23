@@ -71,7 +71,7 @@ SCOPEX_FIXTURE_ACTION=calendar SCOPEX_FIXTURE_OUTPUT="$work/calendar.json" \
 calendar_pid=$!
 "$work/witness" keygen --name witness.e2e.test --algorithm ed25519 --seed-file "$work/witness.seed" >"$work/witness.pub"
 "$work/witness" --seed-file "$work/witness.seed" --algorithm ed25519 --name witness.e2e.test --listen 127.0.0.1:0 \
-    --state "$work/witness.sqlite" --log-public-key "$(cat "$work/log.pub")" 2>"$work/witness.log" &
+    --state "$work/witness.sqlite" --init-state --log-public-key "$(cat "$work/log.pub")" 2>"$work/witness.log" &
 witness_pid=$!
 witness_address=
 for ((attempt=0; attempt<100; attempt++)); do

@@ -41,6 +41,7 @@ type Witness struct {
 
 // OpenWitness pins Ed25519 log note keys and opens a durable state file. It
 // creates a missing file, but refuses an existing one without a pinned identity.
+// scopex-witness refuses a missing file before it calls this.
 // The same witness identity must retain this state across restarts.
 func OpenWitness(ctx context.Context, path string, signer *WitnessSigner, logKeys []string, clock func() time.Time) (*Witness, error) {
 	return openWitness(ctx, path, signer, logKeys, clock, false)

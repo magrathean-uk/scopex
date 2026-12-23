@@ -102,8 +102,7 @@ func run(ctx context.Context, args []string) error {
 	if *initState {
 		open = anchor.InitWitness
 	} else if _, err := os.Lstat(*state); errors.Is(err, os.ErrNotExist) {
-		notes = append(notes, "warning: the witness state file was missing and a new one was created; "+
-			"if this key has cosigned before, stop now and restore its state")
+		return errors.New("the witness state file is missing; restore it, or use --init-state with a new witness key")
 	}
 	witness, err := open(startCtx, *state, signer, keys, time.Now)
 	if err != nil {

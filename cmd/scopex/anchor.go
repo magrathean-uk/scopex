@@ -127,6 +127,9 @@ func (c *command) anchorTimestamp(ctx context.Context, args []string) (int, erro
 	}
 	err = anchor.AnchorOnce(ctx, s, config)
 	if errors.Is(err, anchor.ErrTimestampPending) {
+		if errors.Is(err, anchor.ErrCalendar) {
+			fmt.Fprintln(c.err, err)
+		}
 		return 0, c.output(map[string]string{"status": "pending"}, "timestamp proof pending")
 	}
 	if err != nil {

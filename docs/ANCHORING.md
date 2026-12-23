@@ -26,7 +26,7 @@ scopex-witness --name witness.example/scopex --seed-file witness.seed \
 
 Give `--init-state` on the first start only. It creates the state file and pins the witness key in it, and it refuses a file that already holds an identity. Leave the flag out of every later start, including the service definition. Without it, the witness refuses a state file that holds no pinned identity.
 
-If the state file is missing on a start without the flag, the witness still creates a new one and prints a warning on standard error. A witness with a new state has forgotten what it signed and could cosign a fork. If the key has cosigned before, stop the witness at once and restore the state, or change to a new identity key as described below.
+If the state file is missing on a start without the flag, the witness does not start. A witness with a new state has forgotten what it signed and could cosign a fork. If the key has cosigned before, restore the state, or change to a new identity key as described below.
 
 After the line with the listen address, the witness prints `witness verifier key` and the key it runs with. Compare it with the key you distributed. Another `--name` or `--algorithm` gives another key from the same seed.
 
@@ -46,7 +46,7 @@ The threshold counts distinct configured witness identities and key material. Wi
 
 ## Timestamp checkpoints
 
-`anchor timestamp` submits the SHA-256 digest of the exact signed checkpoint and stores the detached `.ots` proof as a checkpoint extra. Run it again to look up the pending commitments and store a verified upgrade. It reports `pending` only while a calendar still has the commitment waiting. If the calendars or the explorer fail, it prints the errors and exits with status 2. The stored proof stays as it is for the next attempt. The explorer must be an Esplora-compatible Bitcoin API the operator trusts for height-to-header mapping.
+`anchor timestamp` submits the SHA-256 digest of the exact signed checkpoint and stores the detached `.ots` proof as a checkpoint extra. Run it again to look up the pending commitments and store a verified upgrade. It reports `pending` only while a calendar still has the commitment waiting. If one calendar fails while another is still waiting, it also prints that failure on standard error. If every calendar or the explorer fails, it prints the errors and exits with status 2. The stored proof stays as it is for the next attempt. The explorer must be an Esplora-compatible Bitcoin API the operator trusts for height-to-header mapping.
 
 ```sh
 scopex anchor timestamp --db scopex.sqlite \
@@ -67,7 +67,7 @@ scopex monitor follow --server https://scopex.example \
 
 Select what to watch with `--domain`, which is repeatable, with `--org-id`, or with both. With `--org-id` alone, the monitor takes the domains from the first registration of that ID.
 
-The monitor reports every `org.register` leaf with a domain that equals a watched domain, is a parent of it or lies under it, whatever its organisation ID. Names are normalised and compared by whole labels, so `notexample.org` does not match `example.org`. From that leaf on, the monitor also follows the keys and grants of the organisation it found. The expected first registration of the ID given with `--org-id` is not reported. A later registration of the same ID is, and so is a first one that relates to none of the `--domain` names given with it.
+The monitor reports every `org.register` leaf with a domain that equals a watched domain, is a parent of it or lies under it, whatever its organisation ID. Names are normalised and compared by whole labels, so `notexample.org` does not match `example.org`. From that leaf on, the monitor also follows the keys and grants of the organisation it found. The expected first registration of the ID given with `--org-id` is not reported. A later registration of the same ID is, and so is a first one that relates to none of the `--domain` names given with it, or to one that another organisation has already registered.
 
 A registration is a conflict if it relates to a watched domain that another organisation has already registered, if it repeats the ID of an organisation that is already followed, or, with `--org-id`, if it is any reported registration. The monitor delivers it as an event, names the leaf and the organisation ID on standard error and goes on with both organisations. The first registration in the log is not necessarily the genuine one, so check each reported ID.
 

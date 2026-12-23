@@ -433,22 +433,24 @@ func (m *Monitor) register(index int64, entry tlog.Entry) (alert, conflict bool)
 			matches = append(matches, domain)
 		}
 	}
+	claimed := slices.ContainsFunc(m.state.Orgs, func(org registration) bool {
+		return org.OrgID != entry.OrgID &&
+			slices.ContainsFunc(org.Domains, func(domain string) bool { return slices.Contains(matches, domain) })
+	})
 	own := entry.OrgID == m.config.OrgID
 	if !own && !known && len(matches) == 0 {
 		return false, false
 	}
 	switch {
 	case own:
-		// Only the first registration of the configured ID is expected.
-		conflict = known || (len(m.config.Domains) != 0 && len(matches) == 0)
+		// Only the first registration of the configured ID is expected, and only
+		// if no other organisation has claimed the domain before it.
+		conflict = known || claimed || (len(m.config.Domains) != 0 && len(matches) == 0)
 		alert = conflict
 	case known || m.config.OrgID != "":
 		alert, conflict = true, true
 	default:
-		alert = true
-		conflict = slices.ContainsFunc(m.state.Orgs, func(org registration) bool {
-			return slices.ContainsFunc(org.Domains, func(domain string) bool { return slices.Contains(matches, domain) })
-		})
+		alert, conflict = true, claimed
 	}
 	if len(m.config.Domains) == 0 {
 		matches = nil
