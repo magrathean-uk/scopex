@@ -3,18 +3,27 @@
 package harness
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+
+	"github.com/magrathean-uk/scopex/fuzz/oracle"
+	"github.com/magrathean-uk/scopex/internal/pdfcarrier"
+	"github.com/magrathean-uk/scopex/internal/verify"
 )
+
+var targets = map[string]func([]byte){
+	"bundle_decode_verify": BundleDecodeVerify,
+	"scope_match":          ScopeMatch,
+	"pdfcarrier_extract":   PDFCarrierExtract,
+	"extract":              Extract,
+}
 
 // The seed corpora are regression inputs: every seed must pass every oracle.
 func TestSeeds(t *testing.T) {
-	for target, run := range map[string]func([]byte){
-		"bundle_decode_verify": BundleDecodeVerify,
-		"pdfcarrier_extract":   PDFCarrierExtract,
-		"extract":              Extract,
-	} {
+	for target, run := range targets {
 		files, err := filepath.Glob(filepath.Join("..", "seeds", target, "*"))
 		if err != nil || len(files) == 0 {
 			t.Fatalf("%s: no seeds (%v)", target, err)
@@ -29,13 +38,161 @@ func TestSeeds(t *testing.T) {
 	}
 }
 
+type answer struct {
+	status verify.Status
+	reason verify.Reason
+}
+
+// seedAnswers holds what the verifier has to say about every bundle seed. The reason shows which check refused
+// a tampered bundle: signatures, checkpoint and log proofs guard the same grant, so a check that no longer
+// works would otherwise stay hidden behind the next one.
+var seedAnswers = map[string]answer{
+	"golden":               {verify.ValidWithWarnings, verify.RevocationUnchecked},
+	"member-revoked-after": {verify.ValidWithWarnings, verify.KeyRevokedAfterIssuance},
+	"two-signers":          {verify.ValidWithWarnings, verify.RevocationUnchecked},
+	"passkey":              {verify.ValidWithWarnings, verify.RevocationUnchecked},
+	"urls-hours":           {verify.TargetNotInScope, verify.TargetUnmatched},
+	"cloud-app":            {verify.TargetNotInScope, verify.TargetUnmatched},
+
+	"empty-object":  {verify.Invalid, verify.SchemaInvalid},
+	"version-only":  {verify.Invalid, verify.SchemaInvalid},
+	"pretty-golden": {verify.Invalid, verify.SchemaInvalid},
+
+	"passkey-other-origin":     {verify.Invalid, verify.SignatureInvalid},
+	"passkey-other-rp":         {verify.Invalid, verify.SignatureInvalid},
+	"passkey-unverified-user":  {verify.Invalid, verify.SignatureInvalid},
+	"mut-passkey-client-data":  {verify.Invalid, verify.SignatureInvalid},
+	"mut-passkey-sign-count":   {verify.Invalid, verify.SignatureInvalid},
+	"mut-passkey-sig-flipped":  {verify.Invalid, verify.SignatureInvalid},
+	"mut-passkey-notes-edited": {verify.Invalid, verify.SignatureInvalid},
+
+	"mut-member-revoked-after-assurance-raised":       {verify.Invalid, verify.LogProofInvalid},
+	"mut-member-revoked-after-key-revocation-redated": {verify.Invalid, verify.LogProofInvalid},
+	"mut-member-revoked-after-key-revocation-removed": {verify.ValidWithWarnings, verify.SignerMemberAssurance},
+	"mut-two-signers-assurance-raised":                {verify.Invalid, verify.LogProofInvalid},
+
+	"mut-activity-added":       {verify.Invalid, verify.SignatureInvalid},
+	"mut-checkpoint-flipped":   {verify.Invalid, verify.CheckpointInvalid},
+	"mut-checkpoint-redated":   {verify.Invalid, verify.CheckpointInvalid},
+	"mut-domain-widened":       {verify.Invalid, verify.SchemaInvalid},
+	"mut-duplicate-v":          {verify.Invalid, verify.SchemaInvalid},
+	"mut-exclusion-removed":    {verify.Invalid, verify.SignatureInvalid},
+	"mut-issue-signers-edited": {verify.Invalid, verify.LogProofInvalid},
+	"mut-notes-edited":         {verify.Invalid, verify.SignatureInvalid},
+	"mut-org-id-changed":       {verify.Invalid, verify.SignatureInvalid},
+	"mut-org-level-raised":     {verify.Invalid, verify.LogProofInvalid},
+	"mut-proof-index":          {verify.Invalid, verify.LogProofInvalid},
+	"mut-sig-bare-digest":      {verify.Invalid, verify.SignatureInvalid},
+	"mut-sig-flipped":          {verify.Invalid, verify.SignatureInvalid},
+	"mut-sig-for-revocation":   {verify.Invalid, verify.SignatureInvalid},
+	"mut-signature-key-id":     {verify.Invalid, verify.SignatureInvalid},
+	"mut-tester-key-flipped":   {verify.Invalid, verify.SchemaInvalid},
+	"mut-trailing-newline":     {verify.ValidWithWarnings, verify.RevocationUnchecked},
+	"mut-truncated":            {verify.Invalid, verify.SchemaInvalid},
+	"mut-unknown-member":       {verify.Invalid, verify.SchemaInvalid},
+	"mut-version-2":            {verify.Invalid, verify.SchemaInvalid},
+	"mut-window-extended":      {verify.Invalid, verify.SignatureInvalid},
+	"mut-window-widened":       {verify.Invalid, verify.SchemaInvalid},
+
+	"mut-urls-checkpoint-flipped":   {verify.Invalid, verify.CheckpointInvalid},
+	"mut-urls-checkpoint-redated":   {verify.Invalid, verify.CheckpointInvalid},
+	"mut-urls-duplicate-v":          {verify.Invalid, verify.SchemaInvalid},
+	"mut-urls-exclusion-removed":    {verify.Invalid, verify.SignatureInvalid},
+	"mut-urls-issue-signers-edited": {verify.Invalid, verify.LogProofInvalid},
+	"mut-urls-notes-edited":         {verify.Invalid, verify.SignatureInvalid},
+	"mut-urls-org-id-changed":       {verify.Invalid, verify.SignatureInvalid},
+	"mut-urls-org-level-raised":     {verify.Invalid, verify.LogProofInvalid},
+	"mut-urls-proof-index":          {verify.Invalid, verify.LogProofInvalid},
+	"mut-urls-sig-flipped":          {verify.Invalid, verify.SignatureInvalid},
+	"mut-urls-signature-key-id":     {verify.Invalid, verify.SignatureInvalid},
+	"mut-urls-tester-key-flipped":   {verify.Invalid, verify.SchemaInvalid},
+	"mut-urls-trailing-newline":     {verify.TargetNotInScope, verify.TargetUnmatched},
+	"mut-urls-truncated":            {verify.Invalid, verify.SchemaInvalid},
+	"mut-urls-unknown-member":       {verify.Invalid, verify.SchemaInvalid},
+	"mut-urls-version-2":            {verify.Invalid, verify.SchemaInvalid},
+	"mut-urls-window-extended":      {verify.Invalid, verify.SignatureInvalid},
+	"mut-urls-window-widened":       {verify.Invalid, verify.SchemaInvalid},
+}
+
+// scopeAnswers says for every scope seed whether its query is authorised.
+var scopeAnswers = map[string]bool{
+	"domain-allowed":          true,
+	"domain-excluded":         false,
+	"domain-deeper":           false,
+	"domain-unicode":          false,
+	"path-allowed":            true,
+	"path-sibling":            true,
+	"path-outside":            false,
+	"path-excluded":           false,
+	"path-excluded-dots":      false,
+	"path-excluded-port":      false,
+	"path-excluded-host":      false,
+	"path-excluded-fullwidth": false,
+	"address-allowed":         true,
+	"address-excluded":        false,
+	"address-v6":              true,
+	"account-allowed":         true,
+	"app-excluded":            false,
+}
+
+func TestSeedAnswers(t *testing.T) {
+	checkAnswers(t, "bundle_decode_verify", seedAnswers, func(t *testing.T, data []byte, want answer) {
+		v := oracle.Verdict(data)
+		if v.Status != want.status || !slices.Contains(v.Reasons, want.reason) {
+			t.Errorf("got %s %v, want %s with %s", v.Status, v.Reasons, want.status, want.reason)
+		}
+	})
+	checkAnswers(t, "scope_match", scopeAnswers, func(t *testing.T, data []byte, want bool) {
+		if got, err := oracle.Scope(data); err != nil || got != want {
+			t.Errorf("authorised %v (%v), want %v", got, err, want)
+		}
+	})
+}
+
+// checkAnswers runs check for every seed of a target, and wants an answer for each seed and a seed for each answer.
+func checkAnswers[A any](t *testing.T, target string, answers map[string]A, check func(*testing.T, []byte, A)) {
+	files, err := os.ReadDir(filepath.Join("..", "seeds", target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != len(answers) {
+		t.Errorf("%s: %d seeds, but %d expected answers", target, len(files), len(answers))
+	}
+	for _, file := range files {
+		t.Run(target+"/"+file.Name(), func(t *testing.T) {
+			want, ok := answers[file.Name()]
+			if !ok {
+				t.Fatal("no expected answer for this seed: add it to the table in this file")
+			}
+			data, err := os.ReadFile(filepath.Join("..", "seeds", target, file.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(t, data, want)
+		})
+	}
+}
+
+// These two are written by hand in gen. If the extractor refused them, they would lead the fuzzer nowhere.
+func TestStructuralCarriersAreRead(t *testing.T) {
+	want, err := os.ReadFile(filepath.Join("..", "seeds", "bundle_decode_verify", "golden"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"edge-objstm-xrefstm", "edge-incremental-update"} {
+		pdf, err := os.ReadFile(filepath.Join("..", "seeds", "extract", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := pdfcarrier.Extract(t.Context(), pdf); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s: the bundle does not come back: %v", name, err)
+		}
+	}
+}
+
 // Regressions: every file under fuzz/regressions/<target>/ must pass (empty until a finding is fixed).
 func TestRegressions(t *testing.T) {
-	for target, run := range map[string]func([]byte){
-		"bundle_decode_verify": BundleDecodeVerify,
-		"pdfcarrier_extract":   PDFCarrierExtract,
-		"extract":              Extract,
-	} {
+	for target, run := range targets {
 		files, _ := filepath.Glob(filepath.Join("..", "regressions", target, "*"))
 		for _, file := range files {
 			data, err := os.ReadFile(file)
@@ -48,11 +205,7 @@ func TestRegressions(t *testing.T) {
 }
 
 func BenchmarkSeeds(b *testing.B) {
-	for target, run := range map[string]func([]byte){
-		"bundle_decode_verify": BundleDecodeVerify,
-		"pdfcarrier_extract":   PDFCarrierExtract,
-		"extract":              Extract,
-	} {
+	for target, run := range targets {
 		files, _ := filepath.Glob(filepath.Join("..", "seeds", target, "*"))
 		for _, file := range files {
 			data, err := os.ReadFile(file)
@@ -69,6 +222,7 @@ func BenchmarkSeeds(b *testing.B) {
 }
 
 func FuzzBundleDecodeVerify(f *testing.F) { fuzz(f, "bundle_decode_verify", BundleDecodeVerify) }
+func FuzzScopeMatch(f *testing.F)         { fuzz(f, "scope_match", ScopeMatch) }
 func FuzzPDFCarrierExtract(f *testing.F)  { fuzz(f, "pdfcarrier_extract", PDFCarrierExtract) }
 func FuzzExtract(f *testing.F)            { fuzz(f, "extract", Extract) }
 

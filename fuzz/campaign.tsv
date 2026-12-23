@@ -2,5 +2,6 @@
 # Second column is the harness weight (3 security-relevant oracle, 2 reachable but simpler),
 # not a core count: split the available cores by it.
 bundle_decode_verify	3	65536	10	2048
+scope_match	3	1024	10	2048
 pdfcarrier_extract	3	262144	10	2048
 extract	2	262144	10	2048

@@ -29,10 +29,19 @@ import (
 const extractContext = 2 * time.Second
 
 // BundleDecodeVerify is the forgery oracle: decode and verify arbitrary bytes against
-// the pinned log key; an input that authenticates must carry exactly a grant that was signed.
+// the pinned log key; an input that authenticates must carry exactly a grant that was signed, with
+// the signatures and log evidence it was issued with.
 func BundleDecodeVerify(data []byte) {
 	if err := oracle.Check(data); err != nil {
 		panic(fmt.Errorf("bundle_decode_verify: %w", err))
+	}
+}
+
+// ScopeMatch takes a target selector, an exclusion selector and a query, one on each line. A query
+// that the exclusion covers, or the target does not cover, must never be authorised.
+func ScopeMatch(data []byte) {
+	if _, err := oracle.Scope(data); err != nil {
+		panic(fmt.Errorf("scope_match: %w", err))
 	}
 }
 

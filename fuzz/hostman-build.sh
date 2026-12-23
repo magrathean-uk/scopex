@@ -24,6 +24,7 @@ GO118_FUZZ_BUILD="${GO118_FUZZ_BUILD:-v0.0.0-20250520111509-a70c2aa677fa}"
 # target -> entry function in fuzz/harness/entry_fuzzbuild.go
 targets=(
   "bundle_decode_verify FuzzBundleDecodeVerify"
+  "scope_match FuzzScopeMatch"
   "pdfcarrier_extract FuzzPDFCarrierExtract"
   "extract FuzzExtract"
 )

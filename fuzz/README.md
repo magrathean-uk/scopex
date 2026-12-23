@@ -12,7 +12,8 @@ the go-118-fuzz-build shim out of the product `go.mod`, and the root checks (`go
 
 | Target | Weight | Input | Oracle beyond "no crash" |
 |---|---|---|---|
-| `bundle_decode_verify` | 3 | raw bundle JSON | **Forgery oracle.** The oracle pins the throwaway log key and holds a universe of 5 really signed and logged bundles (`oracle/universe/`, from `gen`). Any input that gets through `bundle.Decode` and `verify.Verify` far enough to authenticate (signatures, log proofs and bindings all accepted: the verdict carries untrusted text) must carry a grant byte-identical to one of the signed ones, with that grant's signer set and verdict text. For each of 8 concrete targets the verdict may not be authorising (`valid`, `valid-with-warnings`) where the pristine bundle's is not. Anything else is a finding: signature bypass, critical. |
+| `bundle_decode_verify` | 3 | raw bundle JSON | **Forgery oracle.** The oracle pins the throwaway log key and a passkey policy, and holds a universe of 6 really signed and logged bundles (`oracle/universe/`, from `gen`), one of them signed with a passkey. Any input that gets through `bundle.Decode` and `verify.Verify` far enough to authenticate (signatures, log proofs and bindings all accepted: the verdict carries untrusted text) must carry a grant byte-identical to one of the signed ones, with exactly that grant's signatures, organisation entry, key enrolments, issue entry, inclusion proofs and signed checkpoint. The verdict must state the logged assurance levels and the signed text, and for each of 11 concrete targets the status written down in `oracle/oracle.go`. Anything else is a finding: a `FORGERY:` message is a bypass, critical. |
+| `scope_match` | 3 | target selector, exclusion selector and query, one on each line | A query that a second, plain reading of the scope rules (`oracle/scope.go`) finds covered by the exclusion, or not covered by the target, is never authorised. |
 | `pdfcarrier_extract` | 3 | raw PDF | `Extract` returns inside 5 s in `go test` (its own context is 2 s; the libFuzzer build leaves hangs to libFuzzer's `-timeout`, see `harness/slowcap_fuzzbuild.go`), with a nil attachment on error and 1 byte to 2 MiB on success; whatever it extracts goes through the same forgery oracle; a bundle that decodes must survive `Build` then `Extract` byte for byte. |
 | `extract` | 2 | raw PDF | Mirrors the existing `FuzzExtract` in `internal/pdfcarrier`: back inside the time budget. Kept as its own target because its cheaper path (no bundle checks) gives more executions per second. |
 
@@ -22,25 +23,39 @@ libFuzzer `-timeout=10 -rss_limit_mb=2048`. No network, no file writes, no state
 signed universe are read-only). `pdfcarrier.Extract` recovers panics from the PDF library by design (an invalid carrier,
 not a crash), so a panic inside pdfcpu is not visible to libFuzzer; stack overflow, OOM and hangs are.
 
-Why the oracle is built this way: bundle-level mutation of signed fields makes the signature fail, so a forgery needs a
-decoder or verifier bug. The universe also includes bundles with revoked keys, two signers, URL/CIDR/cloud/app selectors,
-business hours and exclusions, so the interesting verifier branches (selector matching, revocation, assurance) are
-reachable from the seeds. Omitting unsigned log evidence such as a key revocation proof legitimately changes warnings;
-the oracle compares only the authorising-or-not status, never the warning set.
+Why the oracle is built this way: signatures and the log guard the same grant, so a changed grant is still refused when one
+of the two no longer works. Comparing the grant alone would therefore notice only a verifier that has lost both. That is why
+the oracle also compares the evidence: without the signature check a broken signature would authenticate, and without the
+proof check an edited log entry would, and either one is reported. A clean campaign shows that no such input was found, not
+that there is none. Three things may differ from the signed bundle, because nothing signs them: the order of signatures and
+keys, the material for witnesses, timestamps and identity, and a key revocation that is left out. The last one changes the
+warnings, never the status.
+
+`go test` adds what a campaign cannot see. `harness/harness_test.go` holds the expected status and reason of every bundle seed,
+so that a tampered bundle has to be refused by the check meant for it and not by a later one. `oracle/oracle_test.go` hands
+the oracle what a verifier with one missing check would let through. The expected status of each universe bundle for each
+target is written by hand; the oracle panics at start-up if the verifier disagrees.
+
+The universe also includes bundles with a revoked key, two signers, a passkey, URL/CIDR/cloud/app selectors, business hours
+and exclusions, so the interesting verifier branches (selector matching, revocation, assurance) are reachable from the seeds.
 
 ## Layout
 
 - `harness/`: target functions (`harness.go`), libFuzzer entry points (`entry_fuzzbuild.go`, build tag `fuzzbuild`), a `go
   test` replay of every seed and every regression file (`harness_test.go`, tag `!fuzzbuild`).
-- `oracle/`: the forgery oracle (`oracle.go`, with tests proving it flags a forged grant and a wrong signer set) and the
-  signed universe. `fixture/`: constants shared with the generator.
-- `gen/`: `(cd fuzz && go run ./gen ..)` from the repository root rewrites `oracle/universe/` and `seeds/` deterministically. It checks that
-  its golden bundle equals `testdata/golden/bundle.json`. Regenerate whenever a wire format or the golden file changes;
+- `oracle/`: the forgery oracle (`oracle.go`), the scope oracle (`scope.go`), tests proving that both flag what they should,
+  and the signed universe. `fixture/`: constants shared with the generator.
+- `gen/`: `(cd fuzz && go run ./gen ..)` from the repository root rewrites `oracle/universe/` and `seeds/`, with the same bytes
+  each time (`carrier.go` takes the PDF library's random object order and file identifier out). It checks that its golden
+  bundle equals `testdata/golden/bundle.json`. A new bundle or bundle seed needs an expected answer in `oracle/oracle.go` or
+  `harness/harness_test.go`. Regenerate whenever a wire format or the golden file changes;
   the oracle panics at start-up when a universe bundle no longer authenticates.
-- `seeds/<target>/`: bundles (universe, near-valid single-field tampering of two of them, schema probes) and PDFs (carriers
+- `seeds/<target>/`: bundles (universe, near-valid single-field tampering, signatures that the genuine key made for something
+  else or at another site, schema probes), scope inputs and PDFs (carriers
   written by the repo's own `pdfcarrier.Build` for each universe bundle, carriers of tampered bundles, truncated, trailing
-  junk, junk prefix, an object-stream/xref-stream rewrite, a hand-built incremental update, minimal trailers). No real PDFs.
-- `dicts/<target>.dict`: JSON member names, enum values and edge strings for the bundle; PDF keywords for the carriers.
+  junk, junk prefix, a hand-built object-stream/xref-stream rewrite, a hand-built incremental update, minimal trailers). No real PDFs.
+- `dicts/<target>.dict`: JSON member names, enum values and edge strings for the bundle; selector and path fragments for the
+  scope; PDF keywords for the carriers.
 - `campaign.tsv`: `target`, harness weight, `max_len`, `timeout_s`, `rss_mb`. The weight is a relative share of the
   cores, not a core count: 3 for a target with a security-relevant oracle, 2 for a reachable but simpler one.
 - `hostman-build.sh`, `smoke.sh`, `Containerfile`.
@@ -89,7 +104,7 @@ cp crash-file fuzz/regressions/<target>/<name>     # after the fix; `cd fuzz && 
 ```
 An input goes into `fuzz/regressions/` only together with its fix.
 
-Triage: oracle violations by meaning (a `FORGERY:` message is critical and stays private), slow inputs
+Triage: oracle violations by meaning (a `FORGERY:` or `SCOPE:` message is critical and stays private), slow inputs
 against the cap first, panics outside the oracle as ordinary crashes. Minimise with `-minimize_crash=1`.
 
 ## `libFuzzer: deadly signal` without a reproducing input
