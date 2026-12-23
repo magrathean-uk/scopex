@@ -21,11 +21,11 @@ func TestEd25519(t *testing.T) {
 	}
 	digest := canon.Sum([]byte("grant"))
 	other := canon.Sum([]byte("other"))
-	envelope, err := Sign("signer", private, digest)
+	envelope, err := Sign("signer", private, PurposeGrant, digest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Verify(envelope, public, digest, WebAuthnPolicy{}); err != nil {
+	if err := Verify(envelope, public, PurposeGrant, digest, WebAuthnPolicy{}); err != nil {
 		t.Fatal(err)
 	}
 	wrong, _, err := ed25519.GenerateKey(rand.Reader)
@@ -39,14 +39,14 @@ func TestEd25519(t *testing.T) {
 		{wrong, digest}, {public, other}, {public[:31], digest},
 		{[]byte{1}, digest}, {append([]byte{1}, make([]byte, 31)...), digest},
 	} {
-		if Verify(envelope, tc.key, tc.digest, WebAuthnPolicy{}) == nil {
+		if Verify(envelope, tc.key, PurposeGrant, tc.digest, WebAuthnPolicy{}) == nil {
 			t.Error("accepted incorrect digest or public key")
 		}
 	}
 	malleable := envelope
 	malleable.Signature = bytes.Clone(envelope.Signature)
 	malleable.Signature[63] |= 0x80
-	if Verify(malleable, public, digest, WebAuthnPolicy{}) == nil {
+	if Verify(malleable, public, PurposeGrant, digest, WebAuthnPolicy{}) == nil {
 		t.Fatal("accepted non-canonical Ed25519 scalar")
 	}
 }
@@ -101,14 +101,14 @@ func newSoftwareAuthenticator(t *testing.T, es256 bool) softwareAuthenticator {
 	}}
 }
 
-func (a softwareAuthenticator) assertion(rp, origin string, digest canon.Digest, flags byte, extra string) Envelope {
+func (a softwareAuthenticator) assertion(rp, origin string, challenge canon.Digest, flags byte, extra string) Envelope {
 	data := make([]byte, 37)
 	rpHash := canon.Sum([]byte(rp))
 	copy(data, rpHash[:])
 	data[32] = flags
 	data[36] = 1
 	client := []byte(`{"type":"webauthn.get", "origin":"` + origin +
-		`", "challenge":"` + base64.RawURLEncoding.EncodeToString(digest[:]) + `"` + extra + `}`)
+		`", "challenge":"` + base64.RawURLEncoding.EncodeToString(challenge[:]) + `"` + extra + `}`)
 	clientHash := canon.Sum(client)
 	signature := a.sign(append(bytes.Clone(data), clientHash[:]...))
 	return Envelope{KeyID: "key-1", Alg: WebAuthn, Signature: signature, AuthenticatorData: data, ClientDataJSON: client}
@@ -122,34 +122,51 @@ func TestWebAuthn(t *testing.T) {
 			policy := WebAuthnPolicy{RPID: rp, Origins: []string{origin}}
 			a := newSoftwareAuthenticator(t, algo == "ES256")
 			digest := canon.Sum([]byte("grant"))
-			e := a.assertion(rp, origin, digest, 0x05, `, "crossOrigin":false,"extraBrowserField":1`)
-			if err := Verify(e, a.public, digest, policy); err != nil {
+			challenge := PurposeGrant.Challenge(digest)
+			e := a.assertion(rp, origin, challenge, 0x05, `, "crossOrigin":false,"extraBrowserField":1`)
+			if err := Verify(e, a.public, PurposeGrant, digest, policy); err != nil {
 				t.Fatal(err)
 			}
 			for _, bad := range []Envelope{
-				a.assertion("another.example", origin, digest, 1, ""),
-				a.assertion(rp, "https://elsewhere.example", digest, 1, ""),
-				a.assertion(rp, origin, canon.Sum([]byte("other")), 1, ""),
-				a.assertion(rp, origin, digest, 0, ""),
-				a.assertion(rp, origin, digest, 0x11, ""),
-				a.assertion(rp, origin, digest, 0x81, ""),
-				a.assertion(rp, origin, digest, 1, `,"crossOrigin":true`),
-				a.assertion(rp, origin, digest, 1, `,"origin":"https://elsewhere.example"`),
+				a.assertion("another.example", origin, challenge, 1, ""),
+				a.assertion(rp, "https://elsewhere.example", challenge, 1, ""),
+				a.assertion(rp, origin, PurposeGrant.Challenge(canon.Sum([]byte("other"))), 1, ""),
+				a.assertion(rp, origin, digest, 1, ""),
+				a.assertion(rp, origin, challenge, 0, ""),
+				a.assertion(rp, origin, challenge, 0x11, ""),
+				a.assertion(rp, origin, challenge, 0x81, ""),
+				a.assertion(rp, origin, challenge, 1, `,"crossOrigin":true`),
+				a.assertion(rp, origin, challenge, 1, `,"origin":"https://elsewhere.example"`),
 			} {
-				if Verify(bad, a.public, digest, policy) == nil {
+				if Verify(bad, a.public, PurposeGrant, digest, policy) == nil {
 					t.Error("accepted wrong WebAuthn assertion")
 				}
 			}
+			for _, purpose := range []Purpose{PurposeLegacy, PurposeRevocation} {
+				if Verify(e, a.public, purpose, digest, policy) == nil {
+					t.Errorf("accepted a grant assertion for purpose %q", purpose)
+				}
+				revocation := a.assertion(rp, origin, purpose.Challenge(digest), 5, "")
+				if err := VerifyRevocation(revocation, a.public, digest, policy); err != nil {
+					t.Errorf("refused a revocation for purpose %q: %v", purpose, err)
+				}
+			}
+			if VerifyRevocation(e, a.public, digest, policy) == nil {
+				t.Error("accepted a grant assertion as a revocation")
+			}
+			if !UserVerified(e) || UserVerified(a.assertion(rp, origin, challenge, 1, "")) {
+				t.Error("UserVerified does not follow the flag")
+			}
 			policy.RequireUserVerification = true
-			if Verify(a.assertion(rp, origin, digest, 1, ""), a.public, digest, policy) == nil {
+			if Verify(a.assertion(rp, origin, challenge, 1, ""), a.public, PurposeGrant, digest, policy) == nil {
 				t.Error("accepted missing user verification")
 			}
 			nonminimal := append([]byte{a.public[0], 0x18}, a.public[1:]...)
-			if Verify(e, nonminimal, digest, policy) == nil {
+			if Verify(e, nonminimal, PurposeGrant, digest, policy) == nil {
 				t.Error("accepted non-canonical COSE map key")
 			}
 			other := newSoftwareAuthenticator(t, algo == "ES256")
-			if Verify(e, other.public, digest, policy) == nil {
+			if Verify(e, other.public, PurposeGrant, digest, policy) == nil {
 				t.Error("accepted wrong public key")
 			}
 			if algo == "ES256" {
@@ -159,7 +176,7 @@ func TestWebAuthn(t *testing.T) {
 				}
 				pair.S.Sub(elliptic.P256().Params().N, pair.S)
 				e.Signature, _ = asn1.Marshal(pair)
-				if Verify(e, a.public, digest, policy) == nil {
+				if Verify(e, a.public, PurposeGrant, digest, policy) == nil {
 					t.Fatal("accepted high-S WebAuthn signature")
 				}
 			}

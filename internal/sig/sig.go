@@ -38,13 +38,17 @@ type WebAuthnPolicy struct {
 	RequireUserVerification bool
 }
 
-// Sign signs a digest with a user-held Ed25519 private key.
-func Sign(keyID string, private ed25519.PrivateKey, digest canon.Digest) (Envelope, error) {
+// Sign signs a digest for one purpose with a user-held Ed25519 private key. It
+// never signs a bare digest, because the signer could not tell what it is for.
+func Sign(keyID string, private ed25519.PrivateKey, purpose Purpose, digest canon.Digest) (Envelope, error) {
+	if purpose != PurposeGrant && purpose != PurposeRevocation {
+		return Envelope{}, errors.New("a new signature needs the purpose of a grant or a revocation")
+	}
 	if !grant.ValidID(keyID) || len(private) != ed25519.PrivateKeySize ||
 		!bytes.Equal(private, ed25519.NewKeyFromSeed(private.Seed())) {
 		return Envelope{}, errors.New("invalid Ed25519 signing key")
 	}
-	return Envelope{KeyID: keyID, Alg: Ed25519, Signature: ed25519.Sign(private, digest[:])}, nil
+	return Envelope{KeyID: keyID, Alg: Ed25519, Signature: ed25519.Sign(private, purpose.Message(digest))}, nil
 }
 
 // Validate checks the envelope's version 1 schema before cryptographic verification.
@@ -99,19 +103,30 @@ func ValidatePublicKey(alg Algorithm, key []byte) error {
 	return errors.New("invalid signing public key")
 }
 
-// Verify checks an envelope against a public key and digest. Callers bind the
-// envelope's key ID and algorithm to the trusted key record before calling it.
-func Verify(envelope Envelope, publicKey []byte, digest canon.Digest, policy WebAuthnPolicy) error {
+// Verify checks an envelope against a public key, purpose and digest. Callers
+// bind the envelope's key ID and algorithm to the trusted key record before
+// calling it, and take the purpose from what they check, never from the signer.
+func Verify(envelope Envelope, publicKey []byte, purpose Purpose, digest canon.Digest, policy WebAuthnPolicy) error {
 	if err := envelope.Validate(); err != nil {
 		return err
 	}
 	if envelope.Alg == WebAuthn {
-		return verifyWebAuthn(envelope, publicKey, digest, policy)
+		return verifyWebAuthn(envelope, publicKey, purpose.Challenge(digest), policy)
 	}
-	if !VerifyEd25519(publicKey, digest[:], envelope.Signature) {
+	if !VerifyEd25519(publicKey, purpose.Message(digest), envelope.Signature) {
 		return errors.New("invalid Ed25519 signature")
 	}
 	return nil
+}
+
+// VerifyRevocation checks a revocation, whose digest is tlog.RevocationDigest.
+// It also accepts the bare digest, which revocations logged earlier have signed.
+func VerifyRevocation(envelope Envelope, publicKey []byte, digest canon.Digest, policy WebAuthnPolicy) error {
+	err := Verify(envelope, publicKey, PurposeRevocation, digest, policy)
+	if err != nil && Verify(envelope, publicKey, PurposeLegacy, digest, policy) == nil {
+		return nil
+	}
+	return err
 }
 
 // The prime subgroup order minus one, encoded as a little-endian scalar.
@@ -145,8 +160,9 @@ func ValidEd25519PublicKey(key []byte) bool {
 }
 
 // VerifyEd25519 checks a signature and enforces strict public key validation.
+// An empty message is never accepted, because it says nothing.
 func VerifyEd25519(public, message, signature []byte) bool {
-	return len(signature) == ed25519.SignatureSize &&
+	return len(message) != 0 && len(signature) == ed25519.SignatureSize &&
 		ValidEd25519PublicKey(public) && ed25519.Verify(public, message, signature)
 }
 
