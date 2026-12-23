@@ -16,6 +16,14 @@ const MaxEvidenceBytes = 256 << 10
 var (
 	ErrNotFound = errors.New("record not found")
 	ErrConflict = errors.New("record conflicts with existing log state")
+
+	ErrNoDatabase = errors.New("the database file does not exist; check the path")
+	ErrNotScopex  = errors.New("the file is not a Scopex database; it was left unchanged")
+	ErrLeased     = errors.New("another process is writing to this database; stop it first")
+
+	// ErrInconsistent reports a row that points to a log leaf it does not belong
+	// to. Nothing may be answered or signed from such a row.
+	ErrInconsistent = errors.New("stored index does not match the log")
 )
 
 // Store runs each callback against one consistent snapshot or atomic write
@@ -61,6 +69,14 @@ type Reader interface {
 	Key(orgID, keyID string) (Key, error)
 	Grant(grantID string) (IssuedGrant, error)
 	GrantByDigest(orgID string, digest canon.Digest) (IssuedGrant, error)
+	// GrantStatus returns the issue leaf and the revocation leaf, if any. It does
+	// not load the private grant, whose size the caller does not control.
+	GrantStatus(orgID string, digest canon.Digest) (issue Record, revocation *Record, err error)
+	// Registrations returns every org.register leaf in log order.
+	Registrations() ([]Record, error)
+	// OrgLeaves returns up to limit positions of the organisation's leaves in
+	// the range from <= position < to, in ascending order.
+	OrgLeaves(orgID string, from, to int64, limit int) ([]int64, error)
 	LatestCheckpoint() (Checkpoint, error)
 	Checkpoint(size int64) (Checkpoint, error)
 }
