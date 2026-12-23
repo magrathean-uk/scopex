@@ -4,7 +4,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 work="$(mktemp -d "${TMPDIR:-/tmp}/scopex-e2e.XXXXXXXX")"
 cleanup() {
-    rm -f -- "$work"/{scopex,state.sqlite,state.sqlite-shm,state.sqlite-wal,signer.key,signer.pub,tester.key,tester.pub,log.key,log.pub,evidence,grant.json,draft-copy.json,signature.json,bundle.json,tampered.json,refreshed.json,old.note,new.note,consistency.json,inclusion.json,member-grant.json,member-signature.json,member-bundle.json}
+    rm -f -- "$work"/{scopex,state.sqlite,state.sqlite-shm,state.sqlite-wal,state.sqlite.scopexd-lease,state.sqlite.scopexd-lease-journal,state.sqlite.head,signer.key,signer.pub,tester.key,tester.pub,log.key,log.pub,evidence,grant.json,draft-copy.json,signature.json,bundle.json,tampered.json,refreshed.json,old.note,new.note,consistency.json,inclusion.json,entry.json,revocation.json,forged.json,member-grant.json,member-signature.json,member-bundle.json}
     rmdir -- "$work"
 }
 trap cleanup EXIT
@@ -44,7 +44,7 @@ for kind in signer tester log; do
 done
 
 printf '%s\n' 'synthetic organisation identity evidence' > "$work/evidence"
-"$scopex" org add --db "$db" --org demo --domains EXAMPLE.TEST. --evidence "$work/evidence" > /dev/null
+"$scopex" org add --create --db "$db" --org demo --domains EXAMPLE.TEST. --evidence "$work/evidence" > /dev/null
 "$scopex" key add --db "$db" --org demo --key-id key-1 --public "$work/signer.pub" --assurance idp-admin > /dev/null
 "$scopex" log checkpoint --db "$db" --log-key "$work/log.key" --out "$work/old.note" > /dev/null
 
@@ -66,26 +66,34 @@ copied="$("$scopex" --json grant new --in "$work/grant.json" --out "$work/draft-
 
 "$scopex" grant sign --grant "$work/grant.json" --key "$work/signer.key" --key-id key-1 --out "$work/signature.json" > /dev/null
 issue=(grant issue --db "$db" --grant "$work/grant.json" --signature "$work/signature.json" --log-key "$work/log.key")
+# A signature by another key must not reach the log, which cannot forget it.
+"$scopex" grant sign --grant "$work/grant.json" --key "$work/tester.key" --key-id key-1 --out "$work/forged.json" > /dev/null
+expect_usage_error grant issue --db "$db" --grant "$work/grant.json" --signature "$work/forged.json" --log-key "$work/log.key" \
+    --out "$work/bundle.json"
+[[ ! -e "$work/bundle.json" ]]
 "$scopex" "${issue[@]}" --out "$work/bundle.json" > /dev/null
 [[ "$(<"$work/bundle.json")" != *'"identity_evidence"'* ]]
 
 verify=(bundle verify --bundle "$work/bundle.json" --log-public-key "$work/log.pub")
-expect_json 0 valid '"tester_bound":true' "${verify[@]}" --target 'https://OK.example.test.:443/api' --tester-key "$work/tester.key"
+# Plain valid needs a revocation check, here from the log's own database and key.
+live=("${verify[@]}" --db "$db" --log-key "$work/log.key")
+expect_json 1 valid-with-warnings '"revocation_unchecked"' "${verify[@]}" --target 'ok.example.test'
+expect_json 0 valid '"tester_bound":true' "${live[@]}" --target 'https://OK.example.test.:443/api' --tester-key "$work/tester.key"
 expect_json 1 valid-with-warnings '"target_basis_asserted"' "${verify[@]}" --target '192.0.2.255'
-expect_json 0 valid '"identity_basis":"operator-attested"' "${verify[@]}" --target 'ok.example.test'
+expect_json 0 valid '"identity_basis":"operator-attested"' "${live[@]}" --target 'ok.example.test'
 expect_json 1 valid-with-warnings '"identity_operator_attested"' "${verify[@]}" --target 'ok.example.test' \
     --require-independent-identity
-expect_json 0 valid '"activities":["recon"]' "${verify[@]}" --target 'ok.example.test' --activity recon
+expect_json 0 valid '"activities":["recon"]' "${live[@]}" --target 'ok.example.test' --activity recon
 expect_json 1 activity-not-authorised '"activity_not_listed"' "${verify[@]}" --target 'ok.example.test' --activity dos
 expect_json 1 tester-unbound '"tester_proof_required"' "${verify[@]}" --target 'ok.example.test' --require-tester
 expect_json 1 target-not-in-scope '"target_unmatched"' "${verify[@]}" --target 'example.test'
 expect_json 1 target-not-in-scope '"target_unmatched"' "${verify[@]}" --target 'deep.ok.example.test'
 expect_json 1 target-not-in-scope '"target_excluded"' "${verify[@]}" --target 'https://skip.example.test/private/item'
-expect_json 0 valid '"matched":true' "${verify[@]}" --target 'https://skip.example.test/privateers'
+expect_json 0 valid '"matched":true' "${live[@]}" --target 'https://skip.example.test/privateers'
 expect_json 1 expired '"window_ended"' "${verify[@]}" --target 'ok.example.test' --at "$end"
 expect_json 1 invalid '"tester_proof_invalid"' "${verify[@]}" --target 'ok.example.test' --tester-key "$work/signer.key"
 
-expect_json 0 valid '"matched":true' "${verify[@]}" --target 'ok.example.test' --origin scopex-local
+expect_json 0 valid '"matched":true' "${live[@]}" --target 'ok.example.test' --origin scopex-local
 expect_usage_error "${verify[@]}" --target 'ok.example.test' --origin other.example.test
 expect_usage_error bundle verify --bundle "$work/bundle.json" --log-public-key "$work/signer.pub" --target 'ok.example.test'
 expect_usage_error "${verify[@]}"
@@ -99,17 +107,23 @@ expect_json 0 valid '"tester_bound":false' "${verify[@]}" --target 'ok.example.t
 expect_json 0 valid '"tester_bound":false' "${verify[@]}" --target 'ok.example.test' --db "$db" --log-key "$work/log.key" \
     --max-checkpoint-age 1ns
 expect_json 1 unverifiable '"checkpoint_stale"' "${verify[@]}" --target 'ok.example.test' --max-checkpoint-age 1ns
-"$scopex" grant revoke --db "$db" --grant-id "$grant_id" --key-id key-1 --key "$work/signer.key" > /dev/null
+"$scopex" grant sign-revocation --grant "$work/grant.json" --key "$work/signer.key" --key-id key-1 \
+    --out "$work/revocation.json" > /dev/null
+"$scopex" grant revoke --db "$db" --grant-id "$grant_id" --signature "$work/revocation.json" > /dev/null
 expect_json 1 revoked '"grant_revoked"' "${verify[@]}" --target 'ok.example.test' --db "$db"
-expect_json 1 revoked '"grant_revoked"' "${verify[@]}" --target 'ok.example.test' --db "$db" --log-key "$work/log.key"
-expect_json 0 valid '"revocation_unchecked"' "${verify[@]}" --target 'ok.example.test'
-
+# The signed answer needs a checkpoint that covers the revocation.
+expect_usage_error "${live[@]}" --target 'ok.example.test'
 "$scopex" log checkpoint --db "$db" --log-key "$work/log.key" --out "$work/new.note" > /dev/null
+expect_json 1 revoked '"grant_revoked"' "${live[@]}" --target 'ok.example.test'
+expect_json 1 valid-with-warnings '"revocation_unchecked"' "${verify[@]}" --target 'ok.example.test'
+
 "$scopex" log prove --db "$db" --from 2 --to 4 --out "$work/consistency.json" > /dev/null
-"$scopex" log prove --db "$db" --index 2 --to 4 --out "$work/inclusion.json" > /dev/null
+"$scopex" log prove --db "$db" --index 2 --to 4 --out "$work/inclusion.json" --entry-out "$work/entry.json" > /dev/null
+expect_json 0 valid '' log verify-inclusion --checkpoint "$work/new.note" --entry "$work/entry.json" \
+    --proof "$work/inclusion.json" --log-public-key "$work/log.pub"
 consistency=(log verify-consistency --proof "$work/consistency.json" --log-public-key "$work/log.pub")
 expect_json 0 valid '' "${consistency[@]}" --old "$work/old.note" --new "$work/new.note"
-expect_json 1 invalid '' "${consistency[@]}" --old "$work/new.note" --new "$work/old.note"
+expect_usage_error "${consistency[@]}" --old "$work/new.note" --new "$work/old.note"
 expect_usage_error "${consistency[@]}" --old "$work/old.note" --new "$work/new.note" --origin other.example.test
 
 "$scopex" key revoke --db "$db" --org demo --key-id key-1 > /dev/null

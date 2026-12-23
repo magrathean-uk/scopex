@@ -33,22 +33,34 @@ func (v *Verdict) warn(reason Reason) {
 
 // VerifyBytes decodes untrusted wire bytes and authenticates the resulting bundle.
 func VerifyBytes(ctx context.Context, wire []byte, target string, at time.Time, policy Policy, proof *TesterProof) Verdict {
-	b, err := bundle.Decode(wire)
+	b, digest, err := bundle.DecodeWithDigest(wire)
 	if err != nil {
-		return Verdict{V: VerdictVersion, Status: Invalid, Reasons: []Reason{SchemaInvalid}}
+		return malformed()
 	}
-	return Verify(ctx, b, target, at, policy, proof)
+	return verifyBundle(ctx, b, digest, target, at, policy, proof)
 }
 
 // Verify checks a typed bundle for one concrete target. For untrusted wire
 // input, use VerifyBytes or decode with bundle.Decode first.
 func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, policy Policy, proof *TesterProof) Verdict {
-	v := Verdict{V: VerdictVersion}
-	if err := b.Validate(); err != nil {
-		return v.with(Invalid, SchemaInvalid)
+	digest, err := b.GrantDigest()
+	if err != nil {
+		return malformed()
 	}
+	return verifyBundle(ctx, b, digest, target, at, policy, proof)
+}
+
+func malformed() Verdict {
+	return Verdict{V: VerdictVersion, Status: Invalid, Reasons: []Reason{SchemaInvalid}}
+}
+
+// verifyBundle takes a bundle that is already valid by its schema, and the
+// digest of its grant.
+func verifyBundle(ctx context.Context, b bundle.Bundle, digest canon.Digest, target string, at time.Time, policy Policy, proof *TesterProof) Verdict {
+	v := Verdict{V: VerdictVersion}
 	if !grant.ValidInstant(at.UTC()) || policy.MinimumSigners < 0 ||
-		policy.MinimumSigners > sig.MaxSignatures || policy.MaxCheckpointAge < 0 || policy.MaxRevocationAge < 0 {
+		policy.MinimumSigners > sig.MaxSignatures || policy.MaxCheckpointAge < 0 || policy.MaxRevocationAge < 0 ||
+		policy.MaxWitnessAge < 0 {
 		return v.with(Unverifiable, PolicyInvalid)
 	}
 	minimum := max(policy.MinimumSigners, 1)
@@ -57,10 +69,6 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 		maxAge = DefaultMaxCheckpointAge
 	}
 	g := b.Grant
-	digest, err := g.Digest()
-	if err != nil {
-		return v.with(Invalid, SchemaInvalid)
-	}
 
 	// Keys supplied in the bundle are only candidates until the proofs below authenticate them.
 	keys := make(map[string]bundle.KeyProof, len(b.Keys))
@@ -87,7 +95,7 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 			// Without these settings a genuine passkey signature cannot be told from a forged one.
 			return v.with(Unverifiable, PolicyInvalid)
 		}
-		if sig.Verify(envelope, entry.PublicKey, digest, policy.WebAuthn) != nil {
+		if sig.Verify(envelope, entry.PublicKey, sig.GrantPurpose(g.V), digest, policy.WebAuthn) != nil {
 			return v.with(Invalid, SignatureInvalid)
 		}
 		fingerprint, err := sig.KeyFingerprint(entry.Alg, entry.PublicKey)
@@ -110,6 +118,16 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 	age := max(at.Sub(head.Time), 0)
 	seconds := int64(age / time.Second)
 	v.CheckpointAgeSeconds = &seconds
+	// A version 1 grant names no log. A later one is good only in the log that
+	// its signers saw, because a revocation there would not reach another log.
+	if g.V != grant.LegacyVersion && g.LogOrigin != policy.LogOrigin {
+		return v.with(Invalid, LogOriginMismatch)
+	}
+	if policy.Witnesses == nil {
+		v.add(WitnessUnchecked)
+	} else if !witnessed(b, at, policy) {
+		return v.with(Unverifiable, WitnessQuorumUnmet)
+	}
 	if checkProof(head, b.Organisation) != nil || checkProof(head, b.Issue) != nil {
 		return v.with(Invalid, LogProofInvalid)
 	}
@@ -164,7 +182,7 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 	match, matchErr := g.MatchTarget(target)
 
 	// Live DNS evidence is the only key-level check independent of the operator.
-	var dnsAccepted map[canon.Digest]bool
+	var dns KeyIdentityResult
 	dnsAll := false
 	if policy.KeyIdentity != nil {
 		asked := org
@@ -173,10 +191,18 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 		for _, id := range signerIDs {
 			listed = append(listed, keyFingerprints[id])
 		}
-		dnsAccepted = policy.KeyIdentity.VerifyKeys(ctx, asked, listed)
+		dns = policy.KeyIdentity.VerifyKeys(ctx, asked, listed)
 		for _, fingerprint := range listed {
-			dnsAll = dnsAll && dnsAccepted[fingerprint]
+			if !dns.Accepted[fingerprint] {
+				dnsAll = false
+				if dns.Failed {
+					v.add(IdentityLookupFailed)
+				}
+			}
 		}
+	}
+	if org.Level == tlog.DomainControl && !dnsAll {
+		v.add(DomainControlUnverified)
 	}
 
 	// The grant is authentic from here on, so every later answer carries these fields.
@@ -197,21 +223,38 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 	}
 	v.Constraints = &constraints
 
+	// refuse ends the verification before anybody was asked about a revocation of
+	// the grant, and says so.
+	refuse := func(status Status, reason Reason) Verdict {
+		if !slices.Contains(v.Reasons, RevocationUnverified) {
+			v.add(RevocationUnchecked)
+		}
+		return v.with(status, reason)
+	}
+
 	strong := 0
-	member := false
+	undecided := 0 // domain-control keys that a failed DNS lookup left open
 	for _, id := range signerIDs {
 		key := keys[id]
 		assurance := SignerAssurance{KeyID: id, Level: key.Enrolment.Entry.Assurance}
-		if policy.KeyIdentity != nil && !dnsAccepted[keyFingerprints[id]] && assurance.Level == tlog.SignerDomainControl {
-			// A logged domain-control level that DNS no longer backs is only an operator claim.
+		inDNS := dns.Accepted[keyFingerprints[id]]
+		if !inDNS && assurance.Level == tlog.SignerDomainControl {
+			// A logged domain-control level that DNS does not back, or that nobody
+			// looked up, is only an operator claim.
 			assurance.Level = tlog.IDPMember
 			v.add(DomainControlUnverified)
+			if dns.Failed {
+				undecided++
+			}
+		}
+		if !inDNS && dns.Published {
+			v.warn(KeyNotInDNS)
 		}
 		if revoke := key.Revocation; revoke != nil {
 			assurance.RevokedAt = revoke.Entry.RevokedAt
 			if revoke.Proof.Index <= b.Issue.Proof.Index {
 				v.Signers = append(v.Signers, assurance)
-				return v.with(Invalid, KeyRevokedAtIssuance)
+				return refuse(Invalid, KeyRevokedAtIssuance)
 			}
 		}
 		if legacyRevocations && policy.KeyRevocations != nil {
@@ -227,13 +270,11 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 		v.Signers = append(v.Signers, assurance)
 		if !assurance.RevokedAt.IsZero() {
 			if !assurance.RevokedAt.After(g.IssuedAt) {
-				return v.with(Invalid, KeyRevokedAtIssuance)
+				return refuse(Invalid, KeyRevokedAtIssuance)
 			}
 			v.warn(KeyRevokedAfterIssuance)
 		}
-		if assurance.Level == tlog.IDPMember {
-			member = true
-		} else {
+		if assurance.Level != tlog.IDPMember {
 			strong++
 		}
 	}
@@ -247,16 +288,20 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 	}
 
 	if len(signerIDs) < minimum {
-		return v.with(Invalid, SignerCountInsufficient)
+		return refuse(Invalid, SignerCountInsufficient)
 	}
-	if policy.RequireStrongSigners && strong < minimum {
-		return v.with(Invalid, SignerAssuranceInsufficient)
-	}
-	if member {
+	if strong < minimum {
+		if policy.RequireStrongSigners {
+			if strong+undecided >= minimum {
+				return refuse(Unverifiable, SignerAssuranceInsufficient)
+			}
+			return refuse(Invalid, SignerAssuranceInsufficient)
+		}
+		// Signatures of members beside enough stronger ones do no harm.
 		v.warn(SignerMemberAssurance)
 	}
 
-	if knownActivity(policy.Activity) {
+	if policy.Activity.Known() {
 		v.Activity = policy.Activity
 	}
 	for i, selector := range g.Targets {
@@ -267,52 +312,9 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 		v.Targets = append(v.Targets, TargetBasis{Index: i, Basis: basis})
 	}
 
-	if at.Before(g.NotBefore) || at.Before(g.IssuedAt) {
-		return v.with(NotYetValid, WindowNotStarted)
-	}
-	if !at.Before(g.NotAfter) {
-		return v.with(Expired, WindowEnded)
-	}
-	if !g.Constraints.AllowsTime(at) {
-		return v.with(NotYetValid, OutsideBusinessHours)
-	}
-	if matchErr != nil {
-		return v.with(TargetNotInScope, TargetInvalid)
-	}
-	if match.MixedScript {
-		v.warn(MixedScriptHostname)
-	}
-	if match.Excluded {
-		return v.with(TargetNotInScope, TargetExcluded)
-	}
-	if len(match.Targets) == 0 {
-		return v.with(TargetNotInScope, TargetUnmatched)
-	}
-	for _, i := range match.Targets {
-		v.Targets[i].Matched = true
-		if v.Targets[i].Basis == grant.Asserted {
-			v.warn(TargetBasisAsserted)
-		}
-	}
-	if len(match.PartialExclusions) != 0 {
-		v.ExcludedSelectors = match.PartialExclusions
-		return v.with(TargetPartiallyExcluded, TargetPartialExclusion)
-	}
-
-	if policy.Activity != "" {
-		switch {
-		case !knownActivity(policy.Activity):
-			return v.with(ActivityNotAuthorised, ActivityInvalid)
-		case !slices.Contains(g.Activities, policy.Activity):
-			return v.with(ActivityNotAuthorised, ActivityNotListed)
-		case policy.Activity == grant.DoS && slices.Contains(g.Constraints.Flags, grant.NoDoS):
-			return v.with(ActivityNotAuthorised, ActivityForbidden)
-		}
-	}
-
-	if head.Time.After(at.Add(maxFutureSkew)) {
-		return v.with(Unverifiable, CheckpointFromFuture)
-	}
+	// Ask about a revocation before anything that depends on the time or the
+	// target, so that a revoked grant is never answered with "wait" or "try
+	// another target".
 	verifiedStatus := false
 	switch {
 	case policy.RevocationStatus != nil:
@@ -338,6 +340,9 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 		}
 		// A proved revocation is final, even if the verifier's clock is behind the log's.
 		if checked.grant != nil {
+			if !checked.signed {
+				v.add(RevocationSignatureUnverified)
+			}
 			return v.with(Revoked, GrantRevoked)
 		}
 	case legacyRevocations && policy.Revocations != nil:
@@ -350,7 +355,62 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 			return v.with(Revoked, GrantRevoked)
 		}
 	default:
-		v.add(RevocationUnchecked)
+		v.warn(RevocationUnchecked)
+	}
+
+	if at.Before(g.NotBefore) || at.Before(g.IssuedAt) {
+		return v.with(NotYetValid, WindowNotStarted)
+	}
+	if !at.Before(g.NotAfter) {
+		return v.with(Expired, WindowEnded)
+	}
+	allowed, known := g.Constraints.AllowsTime(at)
+	if !known {
+		return v.with(Unverifiable, TimezoneUnknown)
+	}
+	if !allowed {
+		return v.with(NotYetValid, OutsideBusinessHours)
+	}
+	if matchErr != nil {
+		return v.with(TargetNotInScope, TargetInvalid)
+	}
+	if match.MixedScript {
+		v.warn(MixedScriptHostname)
+	}
+	if match.Excluded {
+		return v.with(TargetNotInScope, TargetExcluded)
+	}
+	if len(match.Targets) == 0 {
+		return v.with(TargetNotInScope, TargetUnmatched)
+	}
+	for _, i := range match.Targets {
+		v.Targets[i].Matched = true
+		if v.Targets[i].Basis == grant.Asserted {
+			v.warn(TargetBasisAsserted)
+		}
+	}
+	if len(match.PartialExclusions) != 0 {
+		v.ExcludedSelectors = match.PartialExclusions
+		return v.with(TargetPartiallyExcluded, TargetPartialExclusion)
+	}
+	if len(match.ExclusionsBelow) != 0 {
+		v.ExcludedSelectors = match.ExclusionsBelow
+		v.add(ExclusionBelowTarget)
+	}
+
+	switch {
+	case policy.Activity == "":
+		v.add(ActivityUnchecked)
+	case !policy.Activity.Known():
+		return v.with(ActivityNotAuthorised, ActivityInvalid)
+	case !slices.Contains(g.Activities, policy.Activity):
+		return v.with(ActivityNotAuthorised, ActivityNotListed)
+	case policy.Activity == grant.DoS && slices.Contains(g.Constraints.Flags, grant.NoDoS):
+		return v.with(ActivityNotAuthorised, ActivityForbidden)
+	}
+
+	if head.Time.After(at.Add(maxFutureSkew)) {
+		return v.with(Unverifiable, CheckpointFromFuture)
 	}
 	if !verifiedStatus && age > maxAge {
 		return v.with(Unverifiable, CheckpointStale)
@@ -358,7 +418,7 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 
 	switch {
 	case proof != nil:
-		if !VerifyTesterProof(g.Tester.PublicKey, *proof) {
+		if !VerifyTesterProof(g.Tester.PublicKey, *proof, digest, target) {
 			return v.with(Invalid, TesterProofInvalid)
 		}
 		v.TesterBound = true
@@ -373,13 +433,16 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 	return v
 }
 
-func knownActivity(a grant.Activity) bool {
-	switch a {
-	case grant.Recon, grant.VulnScan, grant.Exploit, grant.SocialEngineering,
-		grant.Physical, grant.DoS, grant.CredentialAttacks, grant.PostExploitation:
-		return true
+// witnessed reports whether the policy's witnesses cosigned the bundle's
+// checkpoint, recently enough. A quorum of nobody gives no time and proves
+// nothing.
+func witnessed(b bundle.Bundle, at time.Time, policy Policy) bool {
+	cosignedBy, err := policy.Witnesses.VerifyWitnesses([]byte(b.Checkpoint), b.Cosignatures)
+	if err != nil || cosignedBy.IsZero() {
+		return false
 	}
-	return false
+	return policy.MaxWitnessAge == 0 ||
+		(at.Sub(cosignedBy) <= policy.MaxWitnessAge && !cosignedBy.After(at.Add(maxFutureSkew)))
 }
 
 // identityDomains returns the logged domains whose DNS records may vouch for

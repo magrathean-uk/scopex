@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -19,11 +20,17 @@ import (
 
 	"github.com/magrathean-uk/scopex/internal/anchor"
 	"github.com/magrathean-uk/scopex/internal/anchor/statefile"
+	"github.com/magrathean-uk/scopex/internal/cosign"
+	"github.com/magrathean-uk/scopex/internal/version"
 )
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if len(os.Args) == 2 && (os.Args[1] == "-version" || os.Args[1] == "--version") {
+		fmt.Println(version.String())
+		return
+	}
 	if err := run(ctx, os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
@@ -90,7 +97,7 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	signer, err := anchor.NewWitnessSigner(*name, *algorithm, seed)
+	signer, err := cosign.NewSigner(*name, *algorithm, seed)
 	clear(seed)
 	if err != nil {
 		return err
@@ -109,6 +116,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	defer witness.Close()
+	witness.Logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
 	return serve(ctx, *listen, witness.Handler(), notes)
 }
 
@@ -116,7 +124,7 @@ func generate(name, algorithm, path string) error {
 	var seed [32]byte
 	defer clear(seed[:])
 	rand.Read(seed[:])
-	signer, err := anchor.NewWitnessSigner(name, algorithm, seed[:])
+	signer, err := cosign.NewSigner(name, algorithm, seed[:])
 	if err != nil {
 		return err
 	}

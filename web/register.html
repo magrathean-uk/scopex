@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Register your organisation with Scopex</title>
+  <script src="/ceremony.js" defer></script>
+  <script src="/register.js" defer></script>
+</head>
+<body>
+  <main id="registration">
+    <h1>Register your organisation</h1>
+    <p id="register-org-status" role="status">Loading the registration...</p>
+    <div id="register-org-box" hidden>
+      <p>Your organisation is not registered here yet. Nothing has been published so far.</p>
+      <p>Sign-in provider: <strong id="register-org-provider"></strong></p>
+      <h2>Domains to register</h2>
+      <ul id="register-org-domains"></ul>
+      <p><strong>The entry is public and permanent.</strong> It goes into the public log, where anyone can read these domains. It cannot be changed or deleted, and no domain can be added later.</p>
+      <p>From then on only accounts of your organisation at this provider can sign in for these domains. If your colleagues use another provider, do not register: go back and sign in with that one.</p>
+      <div id="register-org-proof" hidden>
+        <h2>DNS record needed</h2>
+        <p>The provider did not name you as an administrator. Ask an administrator of your organisation to sign in and register, or publish each of these TXT records first:</p>
+        <ul id="register-org-records"></ul>
+      </div>
+      <p><button id="register-org" disabled>Register these domains</button></p>
+    </div>
+    <p><a href="/login">Do not register, go back to sign-in</a></p>
+  </main>
+</body>
+</html>

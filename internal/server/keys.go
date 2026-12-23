@@ -212,6 +212,12 @@ func (s *Server) registrationOptions(w http.ResponseWriter, r *http.Request, a a
 	if hasBody(r) && !readJSON(w, r, &struct{}{}) {
 		return
 	}
+	// Checked again at the enrolment. Without this check the authenticator would
+	// first store a passkey that the server then refuses.
+	if err := s.recentSignIn(r); err != nil {
+		failed(w, r, err)
+		return
+	}
 	c := ceremony{purpose: registerPasskey}
 	rand.Read(c.challenge[:])
 	if err := s.giveCeremony(r, a, &c); err != nil {
@@ -240,12 +246,12 @@ func (s *Server) registerKey(w http.ResponseWriter, r *http.Request, a actor) {
 		failed(w, r, err)
 		return
 	}
-	public, err := webauthnreg.Register(input.Response, c.challenge, s.webPolicy)
+	credential, err := webauthnreg.Register(input.Response, c.challenge, s.webPolicy)
 	if err != nil {
 		failed(w, r, errInvalid)
 		return
 	}
-	s.addKey(w, r, a, sig.WebAuthn, public, input.Response.ID, input.DNSDomain)
+	s.addKey(w, r, a, sig.WebAuthn, credential.PublicKey, input.Response.ID, input.DNSDomain)
 }
 
 func (s *Server) addKey(w http.ResponseWriter, r *http.Request, a actor, alg sig.Algorithm, public, credential []byte, domain string) {
@@ -267,8 +273,16 @@ func (s *Server) addKey(w http.ResponseWriter, r *http.Request, a actor, alg sig
 		level = tlog.SignerDomainControl
 	}
 	keyID := "key-" + encodeURL(fingerprint[:])
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
+	if err := s.recentSignIn(r); err != nil {
+		failed(w, r, err)
+		return
+	}
 	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		// Stage ownership first so a committed log entry can always be traced
 		// to the enrolling principal, including across an interrupted request.
@@ -352,8 +366,12 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request, a actor) {
 		return
 	}
 	ctx := r.Context()
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if !a.admin {
 		if _, err := s.ownedKey(ctx, a, id); err != nil {
 			failed(w, r, err)
@@ -364,7 +382,7 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request, a actor) {
 		failed(w, r, err)
 		return
 	}
-	err := s.log.Update(ctx, func(writer store.Writer) error {
+	err = s.log.Update(ctx, func(writer store.Writer) error {
 		key, err := writer.Key(a.org, id)
 		if err != nil {
 			return err
@@ -391,3 +409,24 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request, a actor) {
 	s.auditCommitted(ctx, a, "key.revoke", id)
 	w.WriteHeader(http.StatusNoContent)
 }
+
+func (s *Server) keyRoutes() {
+	s.mux.HandleFunc("GET /v1/org/keys", s.orgRoute(false, s.listKeys))
+	s.mux.HandleFunc("POST /v1/org/keys/ed25519", s.orgRoute(true, s.addRawKey))
+	s.mux.HandleFunc("POST /v1/org/keys/webauthn/options", s.orgRoute(true, s.registrationOptions))
+	s.mux.HandleFunc("POST /v1/org/keys/webauthn", s.orgRoute(true, s.registerKey))
+	s.mux.HandleFunc("POST /v1/org/keys/{key}/revoke", withoutBody(s.orgRoute(true, s.revokeKey)))
+}
+
+// keySchema links each enrolled key to its owner.
+const keySchema = `
+CREATE TABLE IF NOT EXISTS server_keys (
+	org TEXT NOT NULL,
+	id TEXT NOT NULL,
+	principal TEXT NOT NULL,
+	credential BLOB,
+	algorithm TEXT NOT NULL,
+	PRIMARY KEY(org, id),
+	UNIQUE(org, credential)
+) STRICT;
+CREATE INDEX IF NOT EXISTS server_keys_by_principal ON server_keys(org, principal);`

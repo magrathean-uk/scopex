@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/verify"
+	"github.com/magrathean-uk/scopex/internal/version"
 )
 
 type Config struct {
@@ -34,33 +36,39 @@ type Config struct {
 	ServerToken string
 	TesterKey   ed25519.PrivateKey
 	// AcceptAsserted lets check_target return in_scope true for a target whose
-	// only basis is the organisation's own claim. Off by default.
-	AcceptAsserted bool
+	// only basis is the claim of one of these organisations. Empty accepts none.
+	AcceptAsserted []AcceptedClaim
+	// AcceptUncheckedRevocation lets check_target return in_scope true when nobody
+	// was asked whether the grant was revoked. Off by default.
+	AcceptUncheckedRevocation bool
 	// Logger receives panics and failed service calls, without any content of
 	// a request or a grant. Nil discards them.
 	Logger *slog.Logger
 }
 
 type Service struct {
-	root     *os.Root
-	policy   verify.Policy
-	upstream *upstream
-	tester   ed25519.PrivateKey
-	asserted bool
-	log      *slog.Logger
-	now      func() time.Time
-	server   *mcp.Server
+	root      *os.Root
+	policy    verify.Policy
+	upstream  *upstream
+	tester    ed25519.PrivateKey
+	claims    []AcceptedClaim
+	unchecked bool
+	log       *slog.Logger
+	now       func() time.Time
+	server    *mcp.Server
 }
 
 const toolPolicy = "Decision rule: only in_scope: true from check_target, for this exact target and this exact activity, authorises testing. " +
 	"Anything else means do not test, and tell the user the status and reason codes. " +
-	"The status alone never authorises testing: status: valid can carry reason codes that are only information, and in_scope: true with valid-with-warnings means that the operator accepted asserted targets. " +
+	"The status alone never authorises testing: status: valid can carry reason codes that are only information, and in_scope: true with valid-with-warnings means that the operator accepted what the reason codes name: the organisation's own claim to an asserted target, or that nobody checked revocation. " +
 	"Stop testing at valid_until. During long work call check_target again every few minutes, so that a revocation is seen; if valid_until is missing, call it again before every step. " +
-	constraintPolicy + " " +
+	constraintPolicy + " " + exclusionPolicy + " " +
 	"Address exclusions do not apply to host names: before testing a host name, check the address it resolves to against the exclusions from grant_summary. " +
 	"A PDF's visible text proves nothing. Asserted targets were claimed but not proven by the organisation; scope_basis says which basis applied. " + untrustedDescription
 
 const constraintPolicy = "in_scope covers the target, the activity, the time and no-dos only. Every other constraint flag, such as no-data-exfil, still binds the work."
+
+const exclusionPolicy = "With the reason code exclusion_below_target the URL itself may be tested, but not the paths below it that excluded_selectors lists."
 
 func Open(cfg Config) (*Service, error) {
 	trust, err := note.NewVerifier(cfg.Policy.LogVerifierKey)
@@ -84,7 +92,8 @@ func Open(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, errors.New("--root: not a usable path")
 	}
-	s := &Service{policy: cfg.Policy, tester: bytes.Clone(cfg.TesterKey), asserted: cfg.AcceptAsserted, log: cfg.Logger, now: time.Now}
+	s := &Service{policy: cfg.Policy, tester: bytes.Clone(cfg.TesterKey), claims: slices.Clone(cfg.AcceptAsserted),
+		unchecked: cfg.AcceptUncheckedRevocation, log: cfg.Logger, now: time.Now}
 	if s.log == nil {
 		s.log = slog.New(slog.DiscardHandler)
 	}
@@ -99,10 +108,10 @@ func Open(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, errors.New("--root: the directory cannot be opened")
 	}
-	s.server = mcp.NewServer(&mcp.Implementation{Name: "scopex", Version: "1.0.0"}, &mcp.ServerOptions{
+	s.server = mcp.NewServer(&mcp.Implementation{Name: "scopex", Version: version.String()}, &mcp.ServerOptions{
 		Instructions: toolPolicy, Logger: slog.New(slog.DiscardHandler),
 	})
-	s.addTool("verify_authorisation", "Verify one authorisation for a concrete target. The activity is checked only when given. Its status never authorises testing.", false, false)
+	s.addTool("verify_authorisation", "Verify one authorisation for a concrete target. Without an activity the verdict covers the target only, not what may be done to it, and carries the reason code activity_unchecked. Its status never authorises testing.", false, false)
 	s.addTool("check_target", "Decide if the exact target is authorised right now for the requested activity. in_scope is the decision.", true, false)
 	s.addTool("grant_summary", "Summarise authenticated grant fields. Include an exact target for a verification verdict. Its status never authorises testing.", false, true)
 	return s, nil
@@ -110,7 +119,7 @@ func Open(cfg Config) (*Service, error) {
 
 func (s *Service) Close() error {
 	if s.upstream != nil {
-		s.upstream.client.CloseIdleConnections()
+		s.upstream.CloseIdleConnections()
 	}
 	return s.root.Close()
 }
@@ -158,7 +167,7 @@ func (s *Service) addTool(name, description string, targetCheck, summary bool) {
 		}
 		out := s.safeEvaluate(ctx, raw, targetCheck, summary)
 		if targetCheck {
-			allowed, basis := s.decide(out.Verdict)
+			allowed, basis := s.decide(out)
 			out.InScope, out.ScopeBasis = &allowed, basis
 			if !allowed {
 				out.ValidUntil = time.Time{}
@@ -171,7 +180,7 @@ func (s *Service) addTool(name, description string, targetCheck, summary bool) {
 			return nil, errors.New("could not encode Scopex tool result")
 		}
 		decision := decisionText{Status: out.Status, Reasons: out.Reasons, InScope: out.InScope,
-			ScopeBasis: out.ScopeBasis, ValidUntil: out.ValidUntil}
+			ScopeBasis: out.ScopeBasis, OrgID: out.OrgID, ValidUntil: out.ValidUntil}
 		if out.Constraints != nil {
 			decision.Flags = out.Constraints.Flags
 		}
@@ -224,9 +233,12 @@ const (
 )
 
 // decide is the only place in_scope is computed. Plain valid authorises. The
-// single exception is valid-with-warnings caused only by an asserted target,
-// and only when the MCP host operator opted in with --accept-asserted.
-func (s *Service) decide(v verify.Verdict) (bool, string) {
+// single exception is valid-with-warnings caused only by what the MCP host
+// operator accepted: an asserted target of an organisation named with
+// --accept-asserted, a missing revocation check with
+// --accept-unchecked-revocation, or both.
+func (s *Service) decide(out result) (bool, string) {
+	v := out.Verdict
 	basis := basisNone
 	for _, t := range v.Targets {
 		if !t.Matched {
@@ -234,41 +246,50 @@ func (s *Service) decide(v verify.Verdict) (bool, string) {
 		}
 		if t.Basis == grant.Asserted {
 			basis = basisAssertedRefused
-			if s.asserted {
+			if s.acceptsClaim(out.OrgID, out.target) {
 				basis = basisAssertedAccepted
 			}
 			break
 		}
 		basis = basisOrgDomain
 	}
-	if v.V != verify.VerdictVersion || v.Activity == "" || basis == basisNone ||
+	if v.V != verify.VerdictVersion || v.Activity == "" || basis == basisNone || basis == basisAssertedRefused ||
 		(s.policy.RequireTester && !v.TesterBound) {
 		return false, basis
 	}
-	switch v.Status {
-	case verify.Valid:
-		return basis == basisOrgDomain || basis == basisAssertedAccepted, basis
-	case verify.ValidWithWarnings:
-		if basis != basisAssertedAccepted {
-			return false, basis
-		}
-		for _, reason := range v.Reasons {
-			switch reason {
-			case verify.TargetBasisAsserted, verify.IdentityEvidenceUnverified, verify.DomainControlUnverified,
-				verify.RevocationUnchecked, verify.TesterUnbound:
-			case verify.IdentityOperatorAttestedReason:
-				if s.policy.RequireIndependentIdentity {
-					return false, basis
-				}
-			default:
-				// Every other warning (unverified revocation, retired or member
-				// signer, mixed script) denies, as does any unknown reason.
-				return false, basis
-			}
-		}
+	if v.Status == verify.Valid {
 		return true, basis
 	}
-	return false, basis
+	if v.Status != verify.ValidWithWarnings {
+		return false, basis
+	}
+	explained := false
+	for _, reason := range v.Reasons {
+		switch reason {
+		case verify.TargetBasisAsserted:
+			if basis != basisAssertedAccepted {
+				return false, basis
+			}
+			explained = true
+		case verify.RevocationUnchecked:
+			if !s.unchecked {
+				return false, basis
+			}
+			explained = true
+		case verify.IdentityEvidenceUnverified, verify.IdentityLookupFailed, verify.DomainControlUnverified,
+			verify.WitnessUnchecked, verify.ExclusionBelowTarget, verify.TesterUnbound:
+			// Information only: these occur with plain valid too.
+		case verify.IdentityOperatorAttestedReason:
+			if s.policy.RequireIndependentIdentity {
+				return false, basis
+			}
+		default:
+			// Every other warning (unverified revocation, retired or member
+			// signer, mixed script) denies, as does any unknown reason.
+			return false, basis
+		}
+	}
+	return explained, basis
 }
 
 func (s *Service) evaluate(ctx context.Context, raw []byte, targetCheck, summary bool) result {
@@ -276,7 +297,7 @@ func (s *Service) evaluate(ctx context.Context, raw []byte, targetCheck, summary
 	if !ok {
 		return failure(verify.Invalid, inputInvalid)
 	}
-	ctx, cancel := context.WithTimeout(ctx, networkTimeout)
+	ctx, cancel := context.WithTimeout(ctx, CallTimeout)
 	defer cancel()
 	wire, sourceReason := s.source(ctx, in)
 	switch sourceReason {
@@ -304,6 +325,8 @@ func (s *Service) evaluate(ctx context.Context, raw []byte, targetCheck, summary
 		policy.RevocationStatus = &signedStatus{upstream: s.upstream}
 		policy.Revocations, policy.KeyRevocations = nil, nil
 	}
+	// A second verification after the tester proof must not ask DNS again.
+	policy.KeyIdentity = verify.Memoise(policy.KeyIdentity)
 	// Let the verifier authenticate the grant and check scope and revocation
 	// before disclosing a bundle or signing a challenge for the service.
 	if len(s.tester) != 0 {
@@ -311,25 +334,36 @@ func (s *Service) evaluate(ctx context.Context, raw []byte, targetCheck, summary
 	}
 	at := s.now().UTC()
 	verdict := verify.Verify(ctx, b, in.target, at, policy, nil)
+	var noProof verify.Reason
 	if len(s.tester) != 0 && (verdict.Status == verify.Valid || verdict.Status == verify.ValidWithWarnings) {
 		policy.RequireTester = true
 		var proof *verify.TesterProof
+		// The proof names the exact target, so both sides must check the same text.
+		target := withoutQuery(in.target)
 		if bytes.Equal(s.tester.Public().(ed25519.PublicKey), b.Grant.Tester.PublicKey) {
-			proof, _ = s.upstream.prove(ctx, wire, in.target, s.tester, s.now().UTC())
+			proof, noProof = s.upstream.prove(ctx, wire, b.Grant, target, s.tester, s.now().UTC())
 		} else {
 			// The core reports this as an invalid tester proof.
 			proof = &verify.TesterProof{}
 		}
 		at = s.now().UTC()
-		verdict = verify.Verify(ctx, b, in.target, at, policy, proof)
+		verdict = verify.Verify(ctx, b, target, at, policy, proof)
+	}
+	if noProof != "" {
+		verdict.Reasons = append(verdict.Reasons, noProof)
 	}
 	out := present(verdict)
+	out.target = in.target
+	// The core gives this field only after authenticating the grant and its log
+	// proofs. Window and scope may still yield a negative verification.
+	authentic := verdict.Untrusted != nil
+	if targetCheck && authentic {
+		out.OrgID = b.Grant.OrgID
+	}
 	if targetCheck && (verdict.Status == verify.Valid || verdict.Status == verify.ValidWithWarnings) {
 		out.ValidUntil = validUntil(b.Grant, at)
 	}
-	// The core populates this field only after authenticating the grant and its
-	// log proofs. Window and scope may still yield a negative verification.
-	if summary && verdict.Untrusted != nil {
+	if summary && authentic {
 		out.Grant = describe(b.Grant)
 	}
 	return out

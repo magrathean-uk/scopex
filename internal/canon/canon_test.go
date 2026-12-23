@@ -3,8 +3,37 @@ package canon
 import (
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 )
+
+func TestDecodeLimitsEveryArray(t *testing.T) {
+	list := func(n int) string { return "[" + strings.TrimSuffix(strings.Repeat("{},", n), ",") + "]" }
+	for _, tc := range []struct {
+		input string
+		ok    bool
+	}{
+		{list(3), true},
+		{list(4), false},
+		{`[1,2,3,null]`, false},
+		{`[[],[],[1,2,3,4]]`, false},
+		{`{"a":{"b":` + list(4) + `}}`, false},
+		{`{"a":` + list(3) + `,"b":` + list(3) + `}`, true},
+		{`{"a":1,"b":2,"c":3,"d":4}`, true},
+	} {
+		var got any
+		if err := DecodeWithLimit([]byte(tc.input), &got, 3); (err == nil) != tc.ok || (err != nil && got != nil) {
+			t.Errorf("%s: %v, %v", tc.input, got, err)
+		}
+	}
+	var got []struct{}
+	if err := Decode([]byte(list(MaxArray)), &got); err != nil || len(got) != MaxArray {
+		t.Errorf("longest array: %d elements, %v", len(got), err)
+	}
+	if Decode([]byte(list(MaxArray+1)), &got) == nil {
+		t.Error("accepted an array above the limit")
+	}
+}
 
 func TestRFC8785Example(t *testing.T) {
 	raw := `{"numbers":[333333333.33333329,1E+30,4.50,2e-3,0.000000000000000000000000001],"string":"\u20ac$\u000f\nA'B\"\\\\\"/","literals":[null,true,false]}`

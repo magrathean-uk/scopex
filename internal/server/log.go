@@ -24,6 +24,9 @@ func (s *Server) initialiseLog(ctx context.Context) error {
 			if count != 0 {
 				return store.ErrConflict
 			}
+			if !s.cfg.InitLog {
+				return errors.New("the database holds no log yet; start once with -init-log to create one")
+			}
 			_, err = s.publish(w)
 			return err
 		}
@@ -33,7 +36,7 @@ func (s *Server) initialiseLog(ctx context.Context) error {
 		return err
 	}
 	return s.log.View(ctx, func(r store.Reader) error {
-		checkpoint, err := s.checkedHead(r)
+		checkpoint, err := s.signer.CheckHead(r)
 		if err != nil {
 			return err
 		}
@@ -67,45 +70,9 @@ func (s *Server) initialiseLog(ctx context.Context) error {
 	})
 }
 
-func (s *Server) checkedHead(r store.Reader) (store.Checkpoint, error) {
-	cp, err := r.LatestCheckpoint()
-	if err != nil {
-		return cp, err
-	}
-	head, err := tlog.VerifyCheckpoint(cp.Signed, s.cfg.LogOrigin, s.verifier)
-	if err != nil {
-		return cp, err
-	}
-	n, err := r.LeafCount()
-	if err != nil {
-		return cp, err
-	}
-	root, err := tlog.Root(r, n)
-	if err != nil {
-		return cp, err
-	}
-	if head.Size != n || head.Root != root {
-		return cp, store.ErrConflict
-	}
-	return cp, nil
-}
-
 // publish runs inside the same write transaction as the new public leaf.
 func (s *Server) publish(w store.Writer) (store.Checkpoint, error) {
-	var cp store.Checkpoint
-	now := s.now()
-	old, err := w.LatestCheckpoint()
-	if err == nil && now.Before(old.Head.Time) {
-		now = old.Head.Time
-	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return cp, err
-	}
-	cp.Head, cp.Signed, err = tlog.NewCheckpoint(w, s.cfg.LogOrigin, s.signer, now)
-	if err != nil {
-		return cp, err
-	}
-	err = w.SaveCheckpoint(cp.Signed, tlog.Extras{})
-	return cp, err
+	return s.signer.Publish(w, s.now())
 }
 
 type checkpointResponse struct {
@@ -117,7 +84,7 @@ type checkpointResponse struct {
 
 func (s *Server) sendCheckpoint(w http.ResponseWriter, cp store.Checkpoint) {
 	w.Header().Set("Cache-Control", "public, max-age=15")
-	writeJSON(w, http.StatusOK, checkpointResponse{cp.Head.Size, string(cp.Signed), s.verifier, cp.Extras})
+	writeJSON(w, http.StatusOK, checkpointResponse{cp.Head.Size, string(cp.Signed), s.signer.VerifierKey(), cp.Extras})
 }
 
 func (s *Server) latestCheckpoint(w http.ResponseWriter, r *http.Request) {
@@ -372,4 +339,18 @@ func (s *Server) liveStatus(w http.ResponseWriter, r *http.Request, read func(sn
 	}
 	w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
 	writeJSON(w, http.StatusOK, map[string]*time.Time{"revoked_at": at})
+}
+
+func (s *Server) logRoutes() {
+	s.mux.HandleFunc("GET /v1/log/checkpoints/latest", s.latestCheckpoint)
+	s.mux.HandleFunc("GET /v1/log/checkpoints/{size}", s.checkpointBySize)
+	s.mux.HandleFunc("GET /v1/log/checkpoints/{size}/anchoring", s.checkpointAnchoring)
+	s.mux.HandleFunc("GET /v1/log/entries/{index}", s.logEntry)
+	s.mux.HandleFunc("GET /v1/log/proofs/inclusion", s.inclusionProof)
+	s.mux.HandleFunc("GET /v1/log/proofs/consistency", s.consistencyProof)
+	s.mux.HandleFunc("GET /v1/log/orgs/{org}/entries", s.orgFeed)
+	s.mux.HandleFunc("GET /v1/log/orgs/{org}/grants/{digest}/revocation", s.grantRevocation)
+	s.mux.HandleFunc("GET /v1/log/orgs/{org}/keys/{key}/revocation", s.keyRevocation)
+	s.mux.HandleFunc("POST /v1/revocation-status", s.revocationStatus)
+	s.mux.HandleFunc("GET /v1/orgs/{domain}", s.orgByDomain)
 }

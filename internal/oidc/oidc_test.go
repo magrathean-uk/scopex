@@ -8,11 +8,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -177,9 +179,9 @@ func TestIDTokenValidationAndJWKSRotation(t *testing.T) {
 	}
 }
 
-type adminCheck func(context.Context, string, string, string) bool
+type adminCheck func(context.Context, string, string, string) (bool, error)
 
-func (fn adminCheck) IsAdministrator(ctx context.Context, token, subject, email string) bool {
+func (fn adminCheck) IsAdministrator(ctx context.Context, token, subject, email string) (bool, error) {
 	return fn(ctx, token, subject, email)
 }
 
@@ -205,14 +207,20 @@ func toClaims(t *testing.T, values map[string]any) claims {
 func TestGoogleWorkspaceAssurance(t *testing.T) {
 	checked := false
 	p := Provider{config: Config{Kind: "google", Issuer: "https://accounts.google.com"}, google: adminCheck(
-		func(_ context.Context, access, sub, email string) bool {
+		func(_ context.Context, access, sub, email string) (bool, error) {
 			checked = true
-			return access == "access" && sub == "123" && email == "admin@work.example"
+			return access == "access" && sub == "123" && email == "admin@work.example", nil
 		})}
 	verified := map[string]any{"sub": "123", "iss": "accounts.google.com", "hd": "work.example", "email": "admin@work.example", "email_verified": true}
 	got, err := p.organisation(t.Context(), toClaims(t, verified), "access", "")
 	if err != nil || got.Domain != "work.example" || got.Issuer != "https://accounts.google.com" || !got.Admin || !checked {
 		t.Fatalf("workspace admin rejected (%v)", err)
+	}
+	p.google = adminCheck(func(context.Context, string, string, string) (bool, error) {
+		return false, context.DeadlineExceeded
+	})
+	if _, err := p.organisation(t.Context(), toClaims(t, verified), "access", ""); !failedAt(err, Unavailable, "directory", 0) {
+		t.Fatalf("a failed administrator lookup gave %v", err)
 	}
 	if got, err := p.organisation(t.Context(), toClaims(t, verified), "", ""); err != nil || got.Admin {
 		t.Fatal("admin assurance without an attestation")
@@ -277,6 +285,71 @@ func TestEntraDomainAndAssurance(t *testing.T) {
 		return []string{"other.example"}, true, nil
 	})
 	check(values, "access", false, false)
+
+	// Every domain that Graph lists is reported, except those that no
+	// organisation can register.
+	listed := []string{"Students.example", "business.example", "tenant.onmicrosoft.com",
+		"tenant.mail.onmicrosoft.com", "outlook.com", "students.example", "not a domain"}
+	p.entra = graphCheck(func(context.Context, string, string) ([]string, bool, error) { return listed, true, nil })
+	domains := func(user, access string, want ...string) {
+		t.Helper()
+		fields := maps.Clone(values)
+		fields["upn"], fields["email"] = user, user
+		id, err := p.organisation(t.Context(), toClaims(t, fields), access, "")
+		if err != nil || !slices.Equal(id.Domains, want) || !strings.HasSuffix(user, "@"+id.Domain) {
+			t.Fatalf("%s: domain %q, domains %q, error %v", user, id.Domain, id.Domains, err)
+		}
+	}
+	domains("a@business.example", "access", "business.example", "students.example")
+	domains("a@students.example", "access", "students.example", "business.example")
+	domains("a@tenant.onmicrosoft.com", "access", "students.example", "business.example")
+	domains("a@business.example", "", "business.example")
+	domains("a@tenant.onmicrosoft.com", "")
+	listed = nil
+	for i := range 2 * maxDomains {
+		listed = append(listed, fmt.Sprintf("d%d.example", i))
+	}
+	listed = append(listed, "business.example")
+	id, err := p.organisation(t.Context(), toClaims(t, values), "access", "")
+	if err != nil || len(id.Domains) != maxDomains || id.Domains[0] != "business.example" {
+		t.Fatalf("%d domains, error %v", len(id.Domains), err)
+	}
+}
+
+// A guest's token can carry a verified address in a domain of another tenant.
+// The address alone must not name the organisation.
+func TestEntraDomainBelongsToTheTenant(t *testing.T) {
+	for _, test := range []struct {
+		name, upn string
+		listed    []string // the domains that Graph lists for the tenant, nil if it was not asked
+		ok        bool
+	}{
+		{name: "no UPN, no list"},
+		{name: "no UPN, domain of another tenant", listed: []string{"tenant.example"}},
+		{name: "no UPN, domain listed", listed: []string{"business.example"}, ok: true},
+		{name: "UPN of a guest", upn: "a_business.example#EXT#@tenant.example"},
+		{name: "UPN of a guest without the hash", upn: "a_business.example_EXT_@tenant.example"},
+		{name: "UPN in the domain", upn: "a@business.example", ok: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			values := map[string]any{"iss": strings.ReplaceAll(entraIssuer, "{tenantid}", testTenant), "tid": testTenant, "oid": testObject,
+				"preferred_username": "a@business.example", "email": "a@business.example", "xms_edov": true}
+			if test.upn != "" {
+				values["upn"] = test.upn
+			}
+			p := Provider{config: Config{Kind: "entra", EntraGraph: true}, entra: graphCheck(
+				func(context.Context, string, string) ([]string, bool, error) {
+					return test.listed, test.listed != nil, nil
+				})}
+			id, err := p.organisation(t.Context(), toClaims(t, values), "access", "")
+			if test.ok && (err != nil || id.Domain != "business.example") {
+				t.Fatalf("domain %q, error %v", id.Domain, err)
+			}
+			if !test.ok && !failedAt(err, AccountNotEligible, "domain_verification", 0) && !failedAt(err, AccountNotEligible, "guest_account", 0) {
+				t.Fatalf("domain %q, error %v, want a refusal", id.Domain, err)
+			}
+		})
+	}
 }
 
 func TestAuthorizationURLForEachProvider(t *testing.T) {

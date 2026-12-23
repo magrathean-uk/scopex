@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"math"
 	"sync"
 	"time"
 )
@@ -32,19 +33,31 @@ func ValidToken(token string) bool {
 
 func Equal(a, b []byte) bool { return subtle.ConstantTimeCompare(a, b) == 1 }
 
+// Owner is a party that entries are charged to, with the number it may hold.
+type Owner struct {
+	Name  string
+	Quota int
+}
+
 type item[T any] struct {
 	key     Hash
-	owner   string
 	value   T
 	expires time.Time
 	global  *list.Element
-	own     *list.Element
+	charges []charge
+}
+
+// charge is an entry's place in the list of one of its owners.
+type charge struct {
+	owner   string
+	element *list.Element
 }
 
 // Expiring keeps short-lived state behind hashed credentials or compound keys.
-// Entries stored with PutFor are charged to an owner (a client address) that
-// holds at most its quota; when the table is full the oldest entry is evicted
-// instead of refusing new clients.
+// Entries stored with PutFor or PutForAll are charged to their owners (a client
+// address, or a member and the organisation), which hold at most their quota;
+// when the table is full the oldest entry is evicted instead of refusing new
+// clients.
 type Expiring[T any] struct {
 	mu        sync.Mutex
 	items     map[Hash]*item[T]
@@ -75,28 +88,28 @@ func (s *Expiring[T]) sweep(now time.Time) {
 func (s *Expiring[T]) remove(record *item[T]) {
 	delete(s.items, record.key)
 	s.order.Remove(record.global)
-	if record.own != nil {
-		owned := s.owners[record.owner]
-		owned.Remove(record.own)
+	for _, c := range record.charges {
+		owned := s.owners[c.owner]
+		owned.Remove(c.element)
 		if owned.Len() == 0 {
-			delete(s.owners, record.owner)
+			delete(s.owners, c.owner)
 		}
 	}
 }
 
-func (s *Expiring[T]) insert(key Hash, owner string, value T, expires time.Time) {
+func (s *Expiring[T]) insert(key Hash, owners []Owner, value T, expires time.Time) {
 	if old, exists := s.items[key]; exists {
 		s.remove(old)
 	}
-	record := &item[T]{key: key, owner: owner, value: value, expires: expires}
+	record := &item[T]{key: key, value: value, expires: expires}
 	record.global = s.order.PushBack(record)
-	if owner != "" {
-		owned := s.owners[owner]
+	for _, owner := range owners {
+		owned := s.owners[owner.Name]
 		if owned == nil {
 			owned = list.New()
-			s.owners[owner] = owned
+			s.owners[owner.Name] = owned
 		}
-		record.own = owned.PushBack(record)
+		record.charges = append(record.charges, charge{owner.Name, owned.PushBack(record)})
 	}
 	s.items[key] = record
 }
@@ -109,7 +122,7 @@ func (s *Expiring[T]) Put(key Hash, value T, now time.Time, ttl time.Duration) b
 	if _, exists := s.items[key]; !exists && len(s.items) >= s.capacity {
 		return false
 	}
-	s.insert(key, "", value, now.Add(ttl))
+	s.insert(key, nil, value, now.Add(ttl))
 	return true
 }
 
@@ -117,24 +130,30 @@ func (s *Expiring[T]) Put(key Hash, value T, now time.Time, ttl time.Duration) b
 // makes room past quota, and the table's oldest entry makes room when full, so
 // one client can only displace state, never block another client.
 func (s *Expiring[T]) PutFor(owner string, quota int, key Hash, value T, now time.Time, ttl time.Duration) {
+	s.PutForAll([]Owner{{owner, quota}}, key, value, now, ttl)
+}
+
+// PutForAll is PutFor for an entry that counts against several owners. List the
+// narrowest first: a member past its own quota then loses its own oldest entry
+// and leaves those of its organisation alone. Names must be distinct.
+func (s *Expiring[T]) PutForAll(owners []Owner, key Hash, value T, now time.Time, ttl time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sweep(now)
 	if old, exists := s.items[key]; exists {
 		s.remove(old)
 	}
-	if owned := s.owners[owner]; owned != nil {
-		for owned.Len() >= quota {
-			s.remove(owned.Front().Value.(*item[T]))
-			if owned.Len() == 0 {
-				break
+	for _, owner := range owners {
+		if owned := s.owners[owner.Name]; owned != nil {
+			for owned.Len() > 0 && owned.Len() >= owner.Quota {
+				s.remove(owned.Front().Value.(*item[T]))
 			}
 		}
 	}
 	for len(s.items) >= s.capacity {
 		s.remove(s.order.Front().Value.(*item[T]))
 	}
-	s.insert(key, owner, value, now.Add(ttl))
+	s.insert(key, owners, value, now.Add(ttl))
 }
 
 // Len reports the number of stored entries, including expired ones not yet swept.
@@ -174,14 +193,6 @@ func (s *Expiring[T]) get(key Hash, now time.Time, belongs func(T) bool) (T, boo
 	return record.value, true
 }
 
-func (s *Expiring[T]) Delete(key Hash) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if record, ok := s.items[key]; ok {
-		s.remove(record)
-	}
-}
-
 type bucket struct {
 	key       string
 	available float64
@@ -212,6 +223,12 @@ func NewWindowLimiter(n int, window time.Duration, capacity int) *Limiter {
 }
 
 func (l *Limiter) Allow(key string, now time.Time) bool {
+	ok, _ := l.AllowWait(key, now)
+	return ok
+}
+
+// AllowWait also tells a refused caller how long the next token takes.
+func (l *Limiter) AllowWait(key string, now time.Time) (ok bool, wait time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !now.Before(l.nextSweep) {
@@ -225,8 +242,8 @@ func (l *Limiter) Allow(key string, now time.Time) bool {
 		}
 		l.nextSweep = now.Add(min(l.window, time.Minute))
 	}
-	b, ok := l.buckets[key]
-	if !ok {
+	b, exists := l.buckets[key]
+	if !exists {
 		for len(l.buckets) >= l.capacity {
 			oldest := l.order.Front().Value.(*bucket)
 			delete(l.buckets, oldest.key)
@@ -243,8 +260,8 @@ func (l *Limiter) Allow(key string, now time.Time) bool {
 		b.updated = now
 	}
 	if b.available < 1 {
-		return false
+		return false, time.Duration(math.Round((1 - b.available) * float64(l.window) / l.perMinute))
 	}
 	b.available--
-	return true
+	return true, 0
 }

@@ -3,15 +3,22 @@ package main
 import (
 	"bytes"
 	"context"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/magrathean-uk/scopex/internal/grant"
+	"github.com/magrathean-uk/scopex/internal/sig"
+	"github.com/magrathean-uk/scopex/internal/tlog"
 )
 
 var allCommands = []string{
 	"keygen signer", "keygen tester", "keygen log", "org add", "key add", "key revoke",
-	"grant new", "grant sign", "grant issue", "grant revoke", "bundle verify",
-	"log checkpoint", "log prove", "log verify-consistency", "pdf build", "pdf extract",
+	"key fingerprint", "key prove", "grant new", "grant show", "grant sign", "grant issue",
+	"grant revoke", "grant sign-revocation", "tester sign-up", "tester prove", "bundle verify",
+	"log checkpoint", "log prove", "log verify-consistency", "log verify-inclusion", "pdf build", "pdf extract",
 	"pdf verify", "monitor follow", "anchor witness", "anchor timestamp", "anchor verify",
 }
 
@@ -20,6 +27,59 @@ func runCLI(args ...string) (code int, stdout, stderr string) {
 	c := command{out: &out, err: &errOut}
 	code = c.run(context.Background(), args)
 	return code, out.String(), errOut.String()
+}
+
+func TestCommandTableAndUsage(t *testing.T) {
+	want := slices.Sorted(slices.Values(allCommands))
+	if got := slices.Sorted(maps.Keys(new(command).commands())); !slices.Equal(got, want) {
+		t.Errorf("commands %q, want %q", got, want)
+	}
+	var listed []string
+	for _, line := range strings.Split(usage, "\n") {
+		if words := strings.Fields(line); strings.HasPrefix(line, "  ") && len(words) == 2 {
+			for _, verb := range strings.Split(words[1], "|") {
+				listed = append(listed, words[0]+" "+verb)
+			}
+		}
+	}
+	slices.Sort(listed)
+	if !slices.Equal(listed, want) {
+		t.Errorf("usage lists %q, want %q", listed, want)
+	}
+}
+
+func TestHelpNamesAcceptedValues(t *testing.T) {
+	values := map[string][]string{
+		"org add": {string(tlog.OIDCTenant), string(tlog.DNS)},
+		"key add": {string(tlog.IDPAdmin), string(tlog.IDPMember), string(tlog.SignerDomainControl), string(sig.Ed25519), string(sig.WebAuthn)},
+	}
+	for _, activity := range grant.Activities() {
+		values["grant new"] = append(values["grant new"], string(activity)+": "+strings.TrimSuffix(activity.Meaning(), "."))
+	}
+	for _, flag := range grant.ConstraintFlags() {
+		values["grant new"] = append(values["grant new"], string(flag))
+	}
+	values["grant new"] = append(values["grant new"], "domain:", "cidr:", "url:", "cloud-account:", "app:")
+	for name, words := range values {
+		_, out, _ := runCLI(append(strings.Fields(name), "-h")...)
+		flat := strings.Join(strings.Fields(out), " ")
+		for _, word := range words {
+			if !strings.Contains(flat, word) {
+				t.Errorf("%s help lacks %q", name, word)
+			}
+		}
+	}
+	if _, out, _ := runCLI("org", "add", "-h"); strings.Contains(out, string(tlog.ESeal)) {
+		t.Error("org add offers a method that nothing can check")
+	}
+	// Each selector in the help must be one that the parser accepts.
+	for _, word := range strings.Fields(descSelectors) {
+		if word = strings.TrimRight(word, ",."); strings.ContainsAny(word, "*/.:") && word != "Forms:" {
+			if _, err := grant.ParseSelector(word); err != nil {
+				t.Errorf("selector %q in the help: %v", word, err)
+			}
+		}
+	}
 }
 
 func TestHelpEveryCommand(t *testing.T) {
@@ -56,7 +116,7 @@ func TestHelpEveryCommand(t *testing.T) {
 
 func TestHelpKeyPhrases(t *testing.T) {
 	cases := map[string][]string{
-		"log prove":      {"Default: the current leaf count.", "printed in full on standard output", "nothing on standard output is shortened"},
+		"log prove":      {"Default: the size of the latest saved checkpoint", "printed in full on standard output", "nothing on standard output is shortened"},
 		"log checkpoint": {"only the summary 'checkpoint saved at size N'", "Without -out, the signed checkpoint itself"},
 		"anchor witness": {"Default: the latest checkpoint.", "Default: 1.", "'N witness cosignature(s) attached'"},
 		"anchor verify": {"Default: every -witness-key given", "Default: the latest.", "'witness quorum verified'",
@@ -67,10 +127,12 @@ func TestHelpKeyPhrases(t *testing.T) {
 		"bundle verify":    {"valid-with-warnings", "target-partially-excluded", "activity-not-authorised", "tester-unbound", "Default: 24 hours."},
 		"pdf verify":       {"valid-with-warnings", "Required."},
 		"monitor follow": {"index type organisation identity time", "RFC 3339", "normally UTC", "Quiet periods print nothing",
-			"Ctrl-C", "A wrapped line is still one event", "Default: 1 minute.", "Default: scopex-monitor.json."},
+			"Ctrl-C", "A wrapped line is still one event", "Default: 1 minute.", "Default: scopex-monitor-ID.json in the current"},
 		"org add":                {"Default: scopex.sqlite.", "Default: oidc-tenant."},
 		"pdf build":              {"'PDF built'", "BUNDLE, if given, must come first"},
 		"pdf extract":            {"'Bundle extracted'"},
+		"grant sign-revocation":  {"-options", "'scopex grant revoke -signature'"},
+		"log verify-inclusion":   {"valid or invalid"},
 		"log verify-consistency": {"valid or invalid"},
 	}
 	for name, phrases := range cases {

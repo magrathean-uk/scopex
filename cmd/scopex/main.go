@@ -10,11 +10,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/logsign"
 	"github.com/magrathean-uk/scopex/internal/store"
+	"github.com/magrathean-uk/scopex/internal/version"
 )
 
 const localOrigin = "scopex-local"
@@ -23,16 +26,18 @@ const localDatabase = "scopex.sqlite"
 const usage = `usage: scopex [--json] <command>
   keygen signer|tester|log
   org add
-  key add|revoke
-  grant new|sign|issue|revoke
+  key add|revoke|fingerprint|prove
+  grant new|show|sign|issue|revoke|sign-revocation
+  tester sign-up|prove
   bundle verify
-  log checkpoint|prove|verify-consistency
+  log checkpoint|prove|verify-consistency|verify-inclusion
   pdf build|extract|verify
   monitor follow
   anchor witness|timestamp|verify
 
 Run 'scopex <command> -h' for the flags and output of one command, for example
 'scopex log prove -h'. --json may appear anywhere on the command line.
+'scopex version' prints the version.
 `
 
 type command struct {
@@ -50,9 +55,30 @@ func main() {
 
 type handler func(context.Context, []string) (int, error)
 
-// extraCommands lets other files in this package add "noun verb" subcommands
-// from an init function without editing the table in run.
+// extraCommands lets other files in this package add subcommands from an init
+// function without editing the table in commands. Each name is "noun verb": run
+// looks up exactly two words.
 var extraCommands = map[string]func(*command) handler{}
+
+func (c *command) commands() map[string]handler {
+	table := map[string]handler{
+		"keygen signer": c.keygen("signer"), "keygen tester": c.keygen("tester"),
+		"keygen log": c.keygen("log"), "org add": c.orgAdd,
+		"key add": c.keyAdd, "key revoke": c.keyRevoke,
+		"key fingerprint": c.keyFingerprint, "key prove": c.keyProve,
+		"grant new": c.grantNew, "grant show": c.grantShow, "grant sign": c.grantSign,
+		"grant issue": c.grantIssue, "grant revoke": c.grantRevoke,
+		"grant sign-revocation": c.grantSignRevocation,
+		"tester sign-up":        c.testerSignUp, "tester prove": c.testerProve,
+		"bundle verify": c.bundleVerify, "log checkpoint": c.logCheckpoint,
+		"log prove": c.logProve, "log verify-consistency": c.logVerifyConsistency,
+		"log verify-inclusion": c.logVerifyInclusion,
+	}
+	for name, build := range extraCommands {
+		table[name] = build(c)
+	}
+	return table
+}
 
 func (c *command) run(ctx context.Context, args []string) int {
 	parsed := make([]string, 0, len(args))
@@ -64,19 +90,7 @@ func (c *command) run(ctx context.Context, args []string) int {
 		}
 	}
 	if len(parsed) >= 2 {
-		commands := map[string]handler{
-			"keygen signer": c.keygen("signer"), "keygen tester": c.keygen("tester"),
-			"keygen log": c.keygen("log"), "org add": c.orgAdd,
-			"key add": c.keyAdd, "key revoke": c.keyRevoke,
-			"grant new": c.grantNew, "grant sign": c.grantSign,
-			"grant issue": c.grantIssue, "grant revoke": c.grantRevoke,
-			"bundle verify": c.bundleVerify, "log checkpoint": c.logCheckpoint,
-			"log prove": c.logProve, "log verify-consistency": c.logVerifyConsistency,
-		}
-		for name, build := range extraCommands {
-			commands[name] = build(c)
-		}
-		if run := commands[parsed[0]+" "+parsed[1]]; run != nil {
+		if run := c.commands()[parsed[0]+" "+parsed[1]]; run != nil {
 			code, err := run(ctx, parsed[2:])
 			if errors.Is(err, flag.ErrHelp) {
 				return 0
@@ -90,6 +104,12 @@ func (c *command) run(ctx context.Context, args []string) int {
 	}
 	if len(parsed) == 1 && (parsed[0] == "-h" || parsed[0] == "--help" || parsed[0] == "help") {
 		fmt.Fprint(c.out, usage)
+		return 0
+	}
+	if len(parsed) == 1 && (parsed[0] == "version" || parsed[0] == "--version") {
+		if c.output(map[string]string{"version": version.String()}, version.String()) != nil {
+			return 2
+		}
 		return 0
 	}
 	fmt.Fprint(c.err, usage)
@@ -179,6 +199,52 @@ func available(path string) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
+// goos and linkFile are variables so that tests can stand in for Windows and
+// for a file system without hard links.
+var (
+	goos     = runtime.GOOS
+	linkFile = os.Link
+)
+
+// cause returns the system's reason without the path, which the user typed.
+func cause(err error) error {
+	var path *os.PathError
+	var link *os.LinkError
+	switch {
+	case errors.As(err, &path):
+		return path.Err
+	case errors.As(err, &link):
+		return link.Err
+	}
+	return err
+}
+
+// checkOutput refuses an output flag that cannot work, before the command does
+// anything that lasts. It creates and removes a file in the target folder,
+// because a missing folder and an unused name look the same otherwise. A
+// private key also needs a file system that keeps it private.
+func checkOutput(f *flag.FlagSet, name, path string, private bool) error {
+	if path == "" {
+		return flagError(f, name, "is required")
+	}
+	if !available(path) {
+		return flagError(f, name, "names a file that already exists or cannot be checked; choose an unused path")
+	}
+	probe, err := os.CreateTemp(filepath.Dir(path), ".scopex-*")
+	if err != nil {
+		return flagError(f, name, fmt.Sprintf("names a folder that takes no new file (%v); choose another", cause(err)))
+	}
+	defer os.Remove(probe.Name())
+	defer probe.Close()
+	if private && goos != "windows" {
+		info, err := probe.Stat()
+		if err != nil || info.Mode().Perm()&0o077 != 0 {
+			return flagError(f, name, "names a folder whose file system cannot keep a private key private; choose another")
+		}
+	}
+	return nil
+}
+
 // writeFile publishes a complete file atomically, preserving an existing file.
 func writeFile(path string, data []byte, mode os.FileMode) error {
 	if !available(path) {
@@ -186,33 +252,128 @@ func writeFile(path string, data []byte, mode os.FileMode) error {
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".scopex-*")
 	if err != nil {
-		return errors.New("could not create output file")
+		return fmt.Errorf("could not create output file: %w", cause(err))
 	}
 	defer os.Remove(f.Name())
-	defer f.Close()
-	if err := f.Chmod(mode); err != nil {
-		return errors.New("could not set output permissions")
+	if err := fill(f, data, mode); err != nil {
+		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		return errors.New("could not write output file")
+	err = linkFile(f.Name(), path)
+	if err == nil {
+		return nil
 	}
-	if err := f.Sync(); err != nil {
-		return errors.New("could not sync output file")
+	if errors.Is(err, os.ErrExist) {
+		return errors.New("output path already exists")
 	}
-	if err := f.Close(); err != nil {
-		return errors.New("could not close output file")
+	// FAT, exFAT and some network shares have no hard links. Creating the target
+	// itself still never replaces a file, but it is not atomic.
+	target, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return fmt.Errorf("could not publish output file: %w", cause(err))
 	}
-	if err := os.Link(f.Name(), path); err != nil {
-		return errors.New("could not publish output file")
+	if err := fill(target, data, mode); err != nil {
+		os.Remove(path)
+		return err
 	}
 	return nil
 }
 
-func openExisting(ctx context.Context, path string) (*store.SQLite, error) {
-	if _, err := os.Lstat(path); err != nil {
-		return nil, errors.New("database file does not exist")
+// fill writes data to a new file, syncs it and closes it in every case.
+func fill(f *os.File, data []byte, mode os.FileMode) error {
+	defer f.Close()
+	if err := f.Chmod(mode); err != nil {
+		return fmt.Errorf("could not set output permissions: %w", cause(err))
 	}
-	return store.OpenSQLite(ctx, path)
+	if _, err := f.Write(data); err != nil {
+		return fmt.Errorf("could not write output file: %w", cause(err))
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("could not sync output file: %w", cause(err))
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("could not close output file: %w", cause(err))
+	}
+	return nil
+}
+
+// openExisting opens a Scopex database that must be there already.
+func openExisting(ctx context.Context, path string) (*store.SQLite, error) {
+	db, err := store.OpenSQLite(ctx, path, store.Existing)
+	if errors.Is(err, store.ErrNoDatabase) {
+		return nil, noDatabase()
+	}
+	return db, err
+}
+
+func noDatabase() error {
+	return fmt.Errorf("%w; without -db it is "+localDatabase+" in the folder you run this in, and 'scopex org add -create' starts a new log", store.ErrNoDatabase)
+}
+
+// appendLog runs one write transaction on a log. It holds the writer lease for
+// as long as it takes, so that it never writes beside scopexd, and refuses a
+// database that is older than what was signed from it. The change returns the
+// checkpoint that covers it, or an empty one if it signed none.
+func (c *command) appendLog(ctx context.Context, path string, mode store.Mode, change func(store.Writer) (store.Checkpoint, error)) error {
+	signed := logsign.HighWaterFor(path)
+	switch missing := available(path); {
+	case mode == store.Existing && missing:
+		// Taking the lease would leave its file in the wrong folder.
+		return noDatabase()
+	case mode == store.Create && !missing:
+		return errors.New("the database already exists; leave out -create to add to its log")
+	case mode == store.Create && !available(signed.Path):
+		return errors.New("the record of an earlier log (a file ending in .head) lies where the new database would go; " +
+			"restore that log's database or choose another path")
+	}
+	release, err := store.Lease(ctx, path)
+	if errors.Is(err, store.ErrLeased) {
+		return fmt.Errorf("%w; scopexd holds its database for as long as it runs", err)
+	}
+	if err != nil {
+		return err
+	}
+	defer release()
+	db, err := store.OpenSQLite(ctx, path, mode)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if mode == store.Create {
+		full, err := filepath.Abs(path)
+		if err != nil {
+			full = path
+		}
+		fmt.Fprintf(c.err, "new database created: %s\n", full)
+	}
+	var cp store.Checkpoint
+	err = db.Update(ctx, func(w store.Writer) error {
+		origin := ""
+		latest, err := w.LatestCheckpoint()
+		if err == nil {
+			origin = latest.Head.Origin
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if err := signed.Check(w, origin); err != nil {
+			return err
+		}
+		cp, err = change(w)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(cp.Signed) == 0 {
+		fmt.Fprintln(c.err, "note: no checkpoint covers this entry yet; run 'scopex log checkpoint'")
+		return nil
+	}
+	// The log is committed by now, so a failure here must not look like a
+	// failed change. The next checkpoint command writes the record again.
+	if err := signed.Record(cp.Head); err != nil {
+		fmt.Fprintf(c.err, "warning: the checkpoint is saved, but the file that protects against an old copy of the database is not (%v); "+
+			"run 'scopex log checkpoint' again\n", cause(err))
+	}
+	return nil
 }
 
 func resultIndex(index int64) map[string]any {

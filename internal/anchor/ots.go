@@ -1,3 +1,4 @@
+// Package anchor adds independent witness and Bitcoin timestamp evidence to Scopex checkpoints.
 package anchor
 
 import (
@@ -298,6 +299,37 @@ func (node *otsNode) walk(visit func(*otsNode, otsItem) bool) bool {
 	return false
 }
 
+// only copies the part of the tree that leads to the attestations keep accepts.
+// It returns nil if there is none.
+func (node *otsNode) only(keep func(*otsNode, otsItem) bool) *otsNode {
+	out := &otsNode{message: node.message}
+	for _, item := range node.items {
+		if item.subtree != nil {
+			item.subtree = item.subtree.only(keep)
+			if item.subtree == nil {
+				continue
+			}
+		} else if !keep(node, item) {
+			continue
+		}
+		out.items = append(out.items, item)
+	}
+	if len(out.items) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (node *otsNode) count() int {
+	n := len(node.items)
+	for _, item := range node.items {
+		if item.subtree != nil {
+			n += item.subtree.count()
+		}
+	}
+	return n
+}
+
 func encodeDetached(node *otsNode, digest [32]byte) ([]byte, error) {
 	proof := node.encode(append([]byte(detachedHeader), digest[:]...))
 	// Merging individually valid trees can exceed the aggregate limits.
@@ -318,6 +350,8 @@ func (h BitcoinHeader) Time() time.Time {
 
 // HeaderSource supplies trusted chain headers by height. The caller chooses the
 // chain and confirmation policy. A local header map permits offline verification.
+// An error that is ErrTimestampPending means that the block is known but does not
+// have enough confirmations yet.
 type HeaderSource interface {
 	Header(ctx context.Context, height uint32) (BitcoinHeader, error)
 }
@@ -335,20 +369,66 @@ func VerifyTimestamp(ctx context.Context, proof []byte, digest [32]byte, headers
 	if err != nil {
 		return TimestampAttestation{}, err
 	}
-	return verifyBitcoin(ctx, root, headers)
+	match, err := findBitcoin(ctx, root, headers)
+	if err != nil {
+		return TimestampAttestation{}, err
+	}
+	return match.attestation(), nil
 }
 
-func verifyBitcoin(ctx context.Context, root *otsNode, headers HeaderSource) (TimestampAttestation, error) {
+// AttestedHeights lists the Bitcoin blocks that a detached proof names, without
+// checking them. A proof that is still pending names none.
+func AttestedHeights(proof []byte, digest [32]byte) ([]uint32, error) {
+	root, err := parseDetached(proof, digest)
+	if err != nil {
+		return nil, err
+	}
+	var heights []uint32
+	root.walk(func(_ *otsNode, item otsItem) bool {
+		if item.tag == bitcoinTag && !slices.Contains(heights, item.height) {
+			heights = append(heights, item.height)
+		}
+		return len(heights) == maxHeaderLookups
+	})
+	slices.Sort(heights)
+	return heights, nil
+}
+
+// bitcoinMatch is the attestation in a tree that a trusted header confirms.
+type bitcoinMatch struct {
+	node   *otsNode
+	height uint32
+	header BitcoinHeader
+}
+
+func (m bitcoinMatch) attestation() TimestampAttestation {
+	return TimestampAttestation{m.height, m.header.Time()}
+}
+
+func (m bitcoinMatch) is(node *otsNode, item otsItem) bool {
+	return item.tag == bitcoinTag && node == m.node && item.height == m.height
+}
+
+// Header makes the confirmed header a source of its own, so that a proof that
+// was put together from it can be checked without another lookup.
+func (m bitcoinMatch) Header(_ context.Context, height uint32) (BitcoinHeader, error) {
+	if height != m.height {
+		return BitcoinHeader{}, errors.New("no confirmed header at that height")
+	}
+	return m.header, nil
+}
+
+func findBitcoin(ctx context.Context, root *otsNode, headers HeaderSource) (bitcoinMatch, error) {
+	var match bitcoinMatch
 	if headers == nil {
-		return TimestampAttestation{}, errors.New("Bitcoin header source is required")
+		return match, errors.New("Bitcoin header source is required")
 	}
 	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, 3*requestTimeout)
 	defer cancel()
-	var lookupErr error
+	var lookupErr, unconfirmed error
 	cache := make(map[uint32]BitcoinHeader)
 	attempted := make(map[uint32]bool)
-	var result TimestampAttestation
 	var hasBitcoin, hasPending bool
 	found := root.walk(func(node *otsNode, item otsItem) bool {
 		switch item.tag {
@@ -362,14 +442,17 @@ func verifyBitcoin(ctx context.Context, root *otsNode, headers HeaderSource) (Ti
 			if !attempted[item.height] && len(attempted) < maxHeaderLookups {
 				attempted[item.height] = true
 				header, err := headers.Header(ctx, item.height)
-				if err == nil {
+				switch {
+				case err == nil:
 					cache[item.height] = header
-				} else if lookupErr == nil {
+				case errors.Is(err, ErrTimestampPending):
+					unconfirmed = err
+				case lookupErr == nil:
 					lookupErr = err
 				}
 			}
 			if header, ok := cache[item.height]; ok && header.MerkleRoot() == [32]byte(node.message) {
-				result = TimestampAttestation{item.height, header.Time()}
+				match = bitcoinMatch{node, item.height, header}
 				return true
 			}
 		}
@@ -377,18 +460,20 @@ func verifyBitcoin(ctx context.Context, root *otsNode, headers HeaderSource) (Ti
 	})
 	switch {
 	case found:
-		return result, nil
+		return match, nil
 	case caller.Err() != nil:
-		return result, caller.Err()
+		return match, caller.Err()
 	case lookupErr != nil:
-		return result, fmt.Errorf("%w: %w", ErrHeaderSource, lookupErr)
+		return match, fmt.Errorf("%w: %w", ErrHeaderSource, lookupErr)
 	case ctx.Err() != nil:
-		return result, ctx.Err()
+		return match, ctx.Err()
+	case unconfirmed != nil:
+		return match, unconfirmed
 	case hasBitcoin:
-		return result, errors.New("no Bitcoin attestation matches a trusted header")
+		return match, errors.New("no Bitcoin attestation matches a trusted header")
 	case hasPending:
-		return result, ErrTimestampPending
+		return match, ErrTimestampPending
 	default:
-		return result, errors.New("proof has no Bitcoin or pending attestation")
+		return match, errors.New("proof has no Bitcoin or pending attestation")
 	}
 }

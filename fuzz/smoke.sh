@@ -2,7 +2,9 @@
 # 60 second smoke of every target and build variant, from the seeds and dictionaries, on the CPUs in
 # SMOKE_CPUS (default 0,1: the plain build runs on the first, the ASan build on the second, concurrently).
 # Output: $FZ/smoke/results.tsv (one row per target and variant), crash files under
-# $FZ/smoke/<variant>/<target>/crashes. A crash does not stop the run.
+# $FZ/smoke/<variant>/<target>/crashes. A crash does not stop the run, but the script exits with 1 if a target
+# was missing, returned an error or left a crash file, and with 2 if a named target does not exist. Crash files
+# of an earlier run are moved to $FZ/smoke/<variant>/<target>.crashes-<time>.*.
 #   FZ=/work/fuzz-scopex SMOKE_SECONDS=60 SMOKE_CPUS=0,1 bash fuzz/smoke.sh [target...]
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,10 +22,21 @@ while IFS=$'\t' read -r t _ maxlen tmo rss; do
   if (( $# > 0 )); then [[ " $* " == *" $t "* ]] || continue; fi
   rows+=("$t"$'\t'"$maxlen"$'\t'"$tmo"$'\t'"$rss")
 done < "$here/campaign.tsv"
+for wanted in "$@"; do
+  known=
+  for row in ${rows[@]+"${rows[@]}"}; do [[ "${row%%$'\t'*}" != "$wanted" ]] || known=1; done
+  [[ -n "$known" ]] || { echo "no target named $wanted in $here/campaign.tsv" >&2; exit 2; }
+done
+(( ${#rows[@]} > 0 )) || { echo "no targets in $here/campaign.tsv" >&2; exit 2; }
 
 run() {   # <suffix> <variant label> <cpu> <target> <maxlen> <timeout> <rss>
   local suffix="$1" variant="$2" cpu="$3" t="$4" maxlen="$5" tmo="$6" rss="$7"
-  local d="$out/$variant/$t"; rm -rf "$d"; mkdir -p "$d/corpus" "$d/crashes"
+  local d="$out/$variant/$t" aside
+  if [[ -n "$(find "$d/crashes" -type f 2>/dev/null | head -n 1)" ]]; then
+    aside="$(mktemp -d "$d.crashes-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")" && mv "$d/crashes" "$aside/" || return
+    echo "moved earlier crash files of $t ($variant) to $aside" >&2
+  fi
+  rm -rf "$d"; mkdir -p "$d/corpus" "$d/crashes"
   local dict=(); [[ -s "$here/dicts/$t.dict" ]] && dict=(-dict="$here/dicts/$t.dict")
   TMPDIR="$d" taskset -c "$cpu" "$FZ/bin/$t$suffix" "$d/corpus" "$here/seeds/$t" \
     -max_total_time="$secs" -timeout="$tmo" -rss_limit_mb="$rss" -max_len="$maxlen" \
@@ -47,3 +60,10 @@ for row in "${rows[@]}"; do
   wait
 done
 column -t -s $'\t' "$results" || cat "$results"
+
+# Each target has to give one clean row for each variant.
+clean="$(awk -F '\t' 'NR > 1 && $7 == "0" && $8 == "rc=0"' "$results" | wc -l)"
+if (( clean != 2 * ${#rows[@]} )); then
+  echo "smoke failed: a target is missing, returned an error or left a crash file; see $results" >&2
+  exit 1
+fi

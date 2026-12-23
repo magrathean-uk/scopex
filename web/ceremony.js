@@ -15,6 +15,8 @@ const advice = {
   admin_role_required: "This key needs an administrator account. Ask an administrator of your organisation to sign, or have the role restored and sign in again.",
   company_domain_required: "Your organisation is still on its initial provider domain. Verify a domain of your own with the provider, then sign in again.",
   dns_unavailable: "The server could not look up your DNS record. Try again shortly.",
+  recent_sign_in_required: "Your sign-in is too old for this. Use \u201cSign in again\u201d, then retry within 15 minutes.",
+  account_blocked: "An administrator of your organisation has blocked your account. Ask them to lift the block.",
   not_found: "Nothing was found for that request. Check the grant ID and try again.",
   conflict: "The grant is not in a state that allows this (for example it was already signed or revoked, or it changed). Review the grant again.",
   invalid_request: "The server did not accept the request. Check the details and try again.",
@@ -459,6 +461,17 @@ async function passkeys() {
     }, howToCheck);
   }
 
+  // The challenge covers the purpose and the digest of the reviewed text, so a
+  // challenge for another grant or for a revocation never matches.
+  async function grantChallenge(canonical) {
+    const purpose = new TextEncoder().encode("scopex grant v2\u0000");
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical)));
+    const message = new Uint8Array(purpose.length + digest.length);
+    message.set(purpose);
+    message.set(digest, purpose.length);
+    return encode(await crypto.subtle.digest("SHA-256", message));
+  }
+
   onClick("sign", "Signing...", "sign-status", async (context) => {
     context.nothing = "Nothing was signed.";
     const {id, canonical} = reviewed;
@@ -468,8 +481,7 @@ async function passkeys() {
     const path = "/v1/org/drafts/" + id + "/sign";
     say("sign-status", "Preparing signature for grant " + id + "...");
     const options = await (await request(path + "/options", csrf, {key_id: key})).json();
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical));
-    if (encode(digest) !== options.challenge) {
+    if (await grantChallenge(canonical) !== options.challenge) {
       if (token.generation === generation) {
         resetReview("The grant changed since you reviewed it, so nothing was signed. Review it again.");
       } else {

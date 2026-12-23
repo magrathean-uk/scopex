@@ -53,6 +53,9 @@ bash fuzz/hostman-build.sh                       # FZ=/work/fuzz-scopex; binarie
 FZ=/work/fuzz-scopex bash fuzz/smoke.sh          # 60 s per target and variant on CPUs 0,1 (SMOKE_SECONDS, SMOKE_CPUS)
 ```
 
+`smoke.sh` runs every target even after a crash, and exits with 1 if a target was missing, returned an error or left a crash
+file. It never deletes crash files: the next run first moves them to `$FZ/smoke/<variant>/<target>.crashes-<time>.*`.
+
 `$FZ/bin/<target>` is the plain libFuzzer build (Go coverage instrumentation, no sanitizer: pure Go, so ASan adds cost and
 no finds), `$FZ/bin/<target>.asan` links the same archive with clang's AddressSanitizer for the ensemble and for triage.
 By hand, with the corpus and the crash files in folders outside the checkout:
@@ -75,7 +78,7 @@ Quick local check without clang: `cd fuzz && go test ./...` replays all seeds th
 `go test ./harness -fuzz FuzzBundleDecodeVerify` runs Go's own engine (inside `fuzz/`). That engine writes a failing
 input to `fuzz/harness/testdata/fuzz/`; move it out of the checkout before you commit anything.
 
-Image: `fuzz/Containerfile` (Ubuntu 24.04, Go 1.27.4 pinned by checksum for amd64 and arm64, clang 18, module cache and a
+Image: `fuzz/Containerfile` (Ubuntu 24.04, Go 1.27.5 pinned by checksum for amd64 and arm64, clang 18, module cache and a
 prebuilt go-118-fuzz-build, no network at build time).
 
 ## Reproduce a crash

@@ -7,7 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
-	"encoding/base64"
+	"encoding/json/jsontext"
 	"math/big"
 	"net"
 	"net/http"
@@ -15,7 +15,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -25,7 +24,6 @@ import (
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/oidc"
 	"github.com/magrathean-uk/scopex/internal/sig"
-	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
 const (
@@ -54,6 +52,7 @@ type fakeIdP struct {
 	codes     map[string]fakeCode
 	evidence  map[string]string
 	exchanges int
+	outage    int // status that the token endpoint answers instead of a token
 }
 
 func newFakeIdP(t *testing.T, origin string) *fakeIdP {
@@ -106,6 +105,10 @@ func chooseIdentity(user string) fakeIdentity {
 		identity.domain, identity.tenant = "two.example.test", "team-b"
 	case "impostor":
 		identity.tenant = "team-b"
+	case "branch":
+		identity.domain = "branch.example.test"
+	case "branch-foreign-domain":
+		identity.domain = "two.example.test"
 	case "alice-demoted":
 		identity.user, identity.admin = "alice", false
 	case "cloud-only":
@@ -129,7 +132,12 @@ func (idp *fakeIdP) token(w http.ResponseWriter, r *http.Request) {
 	idp.exchanges++
 	flow, ok := idp.codes[code]
 	delete(idp.codes, code)
+	outage := idp.outage
 	idp.mu.Unlock()
+	if outage != 0 {
+		writeJSON(w, outage, map[string]string{"error": "invalid_client"})
+		return
+	}
 	verifier := q.Get("code_verifier")
 	pkce := sha256.Sum256([]byte(verifier))
 	if !ok || q.Get("grant_type") != "authorization_code" || q.Get("client_id") != fakeClientID ||
@@ -173,6 +181,103 @@ func (idp *fakeIdP) jwks(w http.ResponseWriter, _ *http.Request) {
 	}}})
 }
 
+// callback carries a user through the provider and returns the server's answer.
+func (f *httpFixture) callback(user string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	path, binder := f.startLogin(user)
+	return f.call(http.MethodGet, path, nil, nil, binder)
+}
+
+func namedCookie(t *testing.T, w *httptest.ResponseRecorder, name string) *http.Cookie {
+	t.Helper()
+	for _, cookie := range w.Result().Cookies() {
+		if cookie.Name == name && cookie.MaxAge > 0 {
+			if !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteLaxMode || cookie.Path != "/" || cookie.Domain != "" {
+				t.Fatalf("invalid cookie %s", name)
+			}
+			return cookie
+		}
+	}
+	t.Fatalf("no cookie %s", name)
+	return nil
+}
+
+type registrationView struct {
+	OrgID     string      `json:"org_id"`
+	Provider  string      `json:"provider"`
+	Domains   []string    `json:"domains"`
+	Admin     bool        `json:"idp_admin"`
+	Records   []dnsRecord `json:"dns_records"`
+	CSRF      string      `json:"csrf_token"`
+	ExpiresAt time.Time   `json:"expires_at"`
+}
+
+// holdRegistration signs in as the first person of an organisation.
+func (f *httpFixture) holdRegistration(user string) (*http.Cookie, registrationView) {
+	f.t.Helper()
+	w := f.callback(user)
+	expect(f.t, w, http.StatusSeeOther)
+	if next := w.Header().Get("Location"); next != "/login/register" {
+		f.t.Fatalf("the first sign-in leads to %s", next)
+	}
+	cookie := namedCookie(f.t, w, registrationCookie)
+	return cookie, decodeValue[registrationView](f.t,
+		expect(f.t, f.call(http.MethodGet, "/v1/login/registration", nil, nil, cookie), http.StatusOK))
+}
+
+func (f *httpFixture) confirmRegistration(cookie *http.Cookie, csrf string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	return f.call(http.MethodPost, "/v1/login/registration", nil,
+		map[string]string{"X-CSRF-Token": csrf, "Origin": fakeOrigin}, cookie)
+}
+
+// signInAs signs a user in. If the organisation is new, an administrator
+// registers it first.
+func (f *httpFixture) signInAs(user string) cookieHeader {
+	f.t.Helper()
+	w := f.callback(user)
+	expect(f.t, w, http.StatusSeeOther)
+	if w.Header().Get("Location") == "/login/register" {
+		if !chooseIdentity(user).admin {
+			f.signInAs("alice")
+			return f.signInAs(user)
+		}
+		cookie := namedCookie(f.t, w, registrationCookie)
+		held := decodeValue[registrationView](f.t,
+			expect(f.t, f.call(http.MethodGet, "/v1/login/registration", nil, nil, cookie), http.StatusOK))
+		w = f.confirmRegistration(cookie, held.CSRF)
+		expect(f.t, w, http.StatusNoContent)
+	}
+	cookie := namedCookie(f.t, w, sessionCookie)
+	details := decodeValue[map[string]jsontext.Value](f.t,
+		expect(f.t, f.call(http.MethodGet, "/v1/session", nil, nil, cookie), http.StatusOK))
+	return cookieHeader{cookie, decodeValue[string](f.t, details["csrf_token"]), decodeValue[string](f.t, details["org_id"])}
+}
+
+type signupChallenge struct {
+	Nonce     []byte    `json:"nonce"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Origin    string    `json:"origin"`
+}
+
+func (c signupChallenge) answer(name string, private ed25519.PrivateKey) signupRequest {
+	public := private.Public().(ed25519.PublicKey)
+	return signupRequest{Name: name, PublicKey: public, Nonce: c.Nonce,
+		Signature: ed25519.Sign(private, sig.SignUpMessage(c.Origin, c.Nonce, public))}
+}
+
+func (f *httpFixture) signupChallenge() signupChallenge {
+	f.t.Helper()
+	return decodeValue[signupChallenge](f.t, expect(f.t, f.call(http.MethodGet, "/v1/testers/nonce", nil, nil, nil), http.StatusOK))
+}
+
+// signUpWith creates a tester account for the holder of a private key.
+func (f *httpFixture) signUpWith(name string, private ed25519.PrivateKey) testerHeader {
+	f.t.Helper()
+	return decodeValue[testerHeader](f.t, expect(f.t, f.call(http.MethodPost, "/v1/testers",
+		f.signupChallenge().answer(name, private), nil, nil), http.StatusCreated))
+}
+
 // TestCurlFixture exposes only synthetic localhost endpoints and offline signing
 // helpers to scripts/e2e-server.sh. The main server test suite skips it.
 func TestCurlFixture(t *testing.T) {
@@ -201,43 +306,9 @@ func TestCurlFixture(t *testing.T) {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		<-ctx.Done()
-	case "revoke":
-		private := fixtureKey(t)
-		var options signOptionsResponse
-		readFixture(t, &options)
-		envelope, err := sig.Sign(os.Getenv("SCOPEX_FIXTURE_KEY_ID"), private, options.Challenge)
-		if err != nil {
-			t.Fatal(err)
-		}
-		writeFixture(t, signingRequest{Signature: envelope, Ceremony: options.CeremonyID})
-	case "tester-proof":
-		private := fixtureKey(t)
-		var data struct {
-			Nonce     []byte    `json:"nonce"`
-			ExpiresAt time.Time `json:"expires_at"`
-		}
-		readFixture(t, &data)
-		if len(data.Nonce) != len(verify.TesterNonce{}) {
-			t.Fatal("fixture nonce size")
-		}
-		proof := ed25519.Sign(private, verify.TesterMessage(verify.TesterNonce(data.Nonce)))
-		writeFixture(t, testerResponse{Nonce: data.Nonce, Signature: proof})
 	default:
 		t.Skip("only used by scripts/e2e-server.sh")
 	}
-}
-
-func fixtureKey(t *testing.T) ed25519.PrivateKey {
-	t.Helper()
-	raw, err := os.ReadFile(os.Getenv("SCOPEX_FIXTURE_KEY"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
-	if err != nil || len(key) != ed25519.PrivateKeySize {
-		t.Fatal("invalid synthetic key")
-	}
-	return ed25519.PrivateKey(key)
 }
 
 func readFixture(t *testing.T, dst any) {

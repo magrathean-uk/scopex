@@ -2,25 +2,28 @@ package anchor
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/mldsa"
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
-	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/mod/sumdb/note"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/cosign"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
@@ -31,7 +34,7 @@ var testTime = time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 
 func testStore(t *testing.T) *store.SQLite {
 	t.Helper()
-	s, err := store.OpenSQLite(t.Context(), filepath.Join(t.TempDir(), "log.sqlite"))
+	s, err := store.OpenSQLite(t.Context(), filepath.Join(t.TempDir(), "log.sqlite"), store.Create)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,17 +78,17 @@ func addTestOrg(t *testing.T, s store.Store, private, origin, org string) store.
 	return cp
 }
 
-func signerForTest(t *testing.T, name, algorithm string) *WitnessSigner {
+func signerForTest(t *testing.T, name, algorithm string) *cosign.Signer {
 	t.Helper()
 	seed := sha256.Sum256([]byte("test witness " + name))
-	signer, err := NewWitnessSigner(name, algorithm, seed[:])
+	signer, err := cosign.NewSigner(name, algorithm, seed[:])
 	if err != nil {
 		t.Fatal(err)
 	}
 	return signer
 }
 
-func openTestWitness(t *testing.T, path string, signer *WitnessSigner, logKeys ...string) *Witness {
+func openTestWitness(t *testing.T, path string, signer *cosign.Signer, logKeys ...string) *Witness {
 	t.Helper()
 	w, err := OpenWitness(t.Context(), path, signer, logKeys, func() time.Time { return testTime })
 	if err != nil {
@@ -119,7 +122,7 @@ func TestWitnessClientAndPersistedState(t *testing.T) {
 	logPrivate, logPublic := testLogKeys(t, logOrigin)
 	oldCP := addTestOrg(t, log, logPrivate, logOrigin, "alpha")
 	newCP := addTestOrg(t, log, logPrivate, logOrigin, "beta")
-	witnesses := []*WitnessSigner{
+	witnesses := []*cosign.Signer{
 		signerForTest(t, "witness.example/one", "mldsa44"),
 		signerForTest(t, "witness.example/two", "ed25519"),
 	}
@@ -153,26 +156,26 @@ func TestWitnessClientAndPersistedState(t *testing.T) {
 	if err != nil || len(extras.Cosignatures) != 2 {
 		t.Fatalf("cosignature quorum failed: %v", err)
 	}
-	policy := WitnessPolicy{2, keys}
-	if err := policy.Verify(newCP.Signed, extras.Cosignatures); err != nil {
+	policy := cosign.Policy{Keys: keys, Require: 2}
+	if _, err := policy.VerifyWitnesses(newCP.Signed, extras.Cosignatures); err != nil {
 		t.Fatal(err)
 	}
 	repeated := [][]byte{extras.Cosignatures[0], extras.Cosignatures[0]}
-	if policy.Verify(newCP.Signed, repeated) == nil {
+	if _, err := policy.VerifyWitnesses(newCP.Signed, repeated); err == nil {
 		t.Fatal("duplicates counted towards the quorum")
 	}
-	if policy.Verify(oldCP.Signed, extras.Cosignatures) == nil {
+	if _, err := policy.VerifyWitnesses(oldCP.Signed, extras.Cosignatures); err == nil {
 		t.Fatal("accepted cosignatures for another checkpoint")
 	}
-	if (WitnessPolicy{2, []string{keys[0], keys[0]}}).Verify(newCP.Signed, extras.Cosignatures) == nil {
+	if _, err := (cosign.Policy{Keys: []string{keys[0], keys[0]}}).VerifyWitnesses(newCP.Signed, extras.Cosignatures); err == nil {
 		t.Fatal("accepted repeated trusted witness in policy")
 	}
-	aliasSeed := sha256.Sum256([]byte("test witness " + witnesses[1].key.name))
-	alias, err := NewWitnessSigner("witness.example/alias", "ed25519", aliasSeed[:])
+	aliasSeed := sha256.Sum256([]byte("test witness " + witnesses[1].Name))
+	alias, err := cosign.NewSigner("witness.example/alias", "ed25519", aliasSeed[:])
 	if err != nil {
 		t.Fatal(err)
 	}
-	if (WitnessPolicy{2, []string{keys[1], alias.VerifierKey()}}).Verify(newCP.Signed, extras.Cosignatures) == nil {
+	if _, err := (cosign.Policy{Keys: []string{keys[1], alias.VerifierKey()}}).VerifyWitnesses(newCP.Signed, extras.Cosignatures); err == nil {
 		t.Fatal("accepted one public key under two witness names")
 	}
 
@@ -201,7 +204,8 @@ func TestWitnessClientAndPersistedState(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return policy.Verify(saved.Signed, saved.Extras.Cosignatures)
+		_, err = policy.VerifyWitnesses(saved.Signed, saved.Extras.Cosignatures)
+		return err
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +220,7 @@ func TestWitnessClientAndPersistedState(t *testing.T) {
 		if _, err := tlog.VerifyCheckpoint(retrieved, logOrigin, logPublic); err != nil {
 			t.Fatal(err)
 		}
-		if err := (WitnessPolicy{1, []string{route.VerifierKey}}).Verify(retrieved, nil); err != nil {
+		if _, err := (cosign.Policy{Keys: []string{route.VerifierKey}}).VerifyWitnesses(retrieved, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -333,7 +337,7 @@ func TestWitnessProtocolValidation(t *testing.T) {
 	w := openTestWitness(t, filepath.Join(t.TempDir(), "witness.sqlite"),
 		signerForTest(t, "witness.example/one", "ed25519"), public)
 	h := w.Handler()
-	cp, err := parseCheckpoint(head.Signed)
+	cp, err := cosign.ParseCheckpoint(head.Signed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +352,7 @@ func TestWitnessProtocolValidation(t *testing.T) {
 		}
 		return wire
 	}
-	body := string(cp.body)
+	body := string(cp.Body)
 	emptyRootWrong := strings.Replace(body, "\n1\n", "\n0\n", 1)
 	checkStatus(t, witnessPost(h, resign(emptyRootWrong, private), 0), http.StatusUnprocessableEntity)
 	checkStatus(t, witnessPost(h, resign(strings.Replace(body, logOrigin, "other.example", 1), foreignPrivate), 0), http.StatusNotFound)
@@ -377,56 +381,339 @@ func TestWitnessProtocolValidation(t *testing.T) {
 	checkStatus(t, witnessPost(h, combined, 0), http.StatusOK)
 }
 
-func TestC2SPCosignatureEncoding(t *testing.T) {
-	const name = "witness.example/vector"
-	cp := checkpoint{Head: tlog.Head{Origin: logOrigin, Size: 42, Root: sha256.Sum256([]byte("root"))}}
-	cp.body = fmt.Appendf(nil, "%s\n42\n%s\nscopex-timestamp 2026-12-05T10:00:00Z\n",
-		logOrigin, base64.StdEncoding.EncodeToString(cp.Root[:]))
-	for _, algorithm := range []string{"ed25519", "mldsa44"} {
-		t.Run(algorithm, func(t *testing.T) {
-			signer := signerForTest(t, name, algorithm)
-			line, err := signer.sign(cp, testTime)
+// setWitnessClock changes the time of a witness between requests.
+func setWitnessClock(w *Witness, at time.Time) { w.clock = func() time.Time { return at } }
+
+func TestWitnessClientAsksOnlyMissingWitnesses(t *testing.T) {
+	log := testStore(t)
+	private, public := testLogKeys(t, logOrigin)
+	first := addTestOrg(t, log, private, logOrigin, "alpha")
+	var routes []WitnessEndpoint
+	var asked [2]atomic.Int32
+	var down atomic.Bool
+	down.Store(true)
+	for i, name := range []string{"witness.example/one", "witness.example/two"} {
+		signer := signerForTest(t, name, "ed25519")
+		h := openTestWitness(t, filepath.Join(t.TempDir(), "witness.sqlite"), signer, public).Handler()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			asked[i].Add(1)
+			if i == 1 && down.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			h.ServeHTTP(w, r)
+		}))
+		t.Cleanup(server.Close)
+		routes = append(routes, WitnessEndpoint{server.URL, signer.VerifierKey()})
+	}
+	client, err := NewWitnessClient(routes, 1, StoreConsistency(log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	attachMissing := func() Cosigning {
+		t.Helper()
+		cp, err := latestCheckpoint(t.Context(), log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := AttachMissingCosignatures(t.Context(), log, cp, client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	if result := attachMissing(); len(result.Cosignatures) != 1 || len(result.Failures) != 1 || result.Failures[0].Witness != 2 {
+		t.Fatalf("a failing witness was hidden by the quorum: %+v", result)
+	}
+	down.Store(false)
+	if result := attachMissing(); len(result.Cosignatures) != 2 || len(result.Failures) != 0 {
+		t.Fatalf("the missing witness was not asked again: %+v", result)
+	}
+	if one, two := asked[0].Load(), asked[1].Load(); one != 1 || two != 2 {
+		t.Fatalf("witnesses were asked %d and %d times", one, two)
+	}
+
+	// The witnesses go on to a larger tree. Asking again for the first one names it.
+	addTestOrg(t, log, private, logOrigin, "beta")
+	attachMissing()
+	result, err := client.collect(t.Context(), first.Signed, nil)
+	var larger *LargerTreeError
+	if err == nil || len(result.Failures) != 2 || !errors.As(err, &larger) || larger.Size != 2 {
+		t.Fatalf("a larger witnessed tree was not reported: %+v %v", result, err)
+	}
+}
+
+func TestWitnessKeepsProofOfFork(t *testing.T) {
+	log, fork := testStore(t), testStore(t)
+	private, public := testLogKeys(t, logOrigin)
+	accepted := addTestOrg(t, log, private, logOrigin, "alpha")
+	conflicting := addTestOrg(t, fork, private, logOrigin, "wrong")
+	another := addTestOrg(t, fork, private, logOrigin, "beta")
+	w := openTestWitness(t, filepath.Join(t.TempDir(), "witness.sqlite"), signerForTest(t, "witness.example/one", "mldsa44"), public)
+	var logged bytes.Buffer
+	w.Logger = slog.New(slog.NewTextHandler(&logged, nil))
+	h := w.Handler()
+	get := func() *httptest.ResponseRecorder {
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/%x/fork", sha256.Sum256([]byte(logOrigin))), nil))
+		return res
+	}
+	checkStatus(t, witnessPost(h, accepted.Signed, 0), http.StatusOK)
+
+	// A larger tree with a wrong proof proves nothing.
+	checkStatus(t, witnessPost(h, another.Signed, 1), http.StatusUnprocessableEntity)
+	if text := logged.String(); !strings.Contains(text, "consistency proof") || strings.Contains(text, "FORKED") || !strings.Contains(text, "submitted_size=2") {
+		t.Fatalf("a wrong proof was not logged as one: %s", text)
+	}
+	checkStatus(t, get(), http.StatusNotFound)
+
+	logged.Reset()
+	checkStatus(t, witnessPost(h, conflicting.Signed, 0), http.StatusConflict)
+	checkStatus(t, witnessPost(h, conflicting.Signed, 1), http.StatusUnprocessableEntity)
+	if text := logged.String(); strings.Count(text, "FORKED LOG") != 2 || !strings.Contains(text, logOrigin) {
+		t.Fatalf("a fork was not logged: %s", text)
+	}
+	res := get()
+	checkStatus(t, res, http.StatusOK)
+	var pair forkEvidence
+	if err := canon.Decode(res.Body.Bytes(), &pair); err != nil {
+		t.Fatal(err)
+	}
+	if pair.Accepted != string(accepted.Signed) || pair.Conflicting != string(conflicting.Signed) || pair.Proof == nil || len(pair.Proof) != 0 {
+		t.Fatalf("wrong evidence of a fork: %+v", pair)
+	}
+}
+
+// A log that was restored from an old copy usually comes back with a tree that is
+// larger than the witnessed one, and with a proof from its own history.
+func TestWitnessKeepsProofOfLargerFork(t *testing.T) {
+	log, fork := testStore(t), testStore(t)
+	private, public := testLogKeys(t, logOrigin)
+	const largest = 9
+	var accepted, forked [largest + 1]store.Checkpoint
+	for size := 1; size <= largest; size++ {
+		org := string(rune('a' + size))
+		accepted[size] = addTestOrg(t, log, private, logOrigin, org)
+		if size == 1 {
+			org = "other"
+		}
+		forked[size] = addTestOrg(t, fork, private, logOrigin, org)
+	}
+	signer := signerForTest(t, "witness.example/one", "ed25519")
+	for from := 1; from < largest; from++ {
+		for to := from + 1; to <= largest; to++ {
+			w := openTestWitness(t, filepath.Join(t.TempDir(), "witness.sqlite"), signer, public)
+			var logged bytes.Buffer
+			w.Logger = slog.New(slog.NewTextHandler(&logged, nil))
+			h := w.Handler()
+			evidence := func() *httptest.ResponseRecorder {
+				res := httptest.NewRecorder()
+				h.ServeHTTP(res, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/%x/fork", sha256.Sum256([]byte(logOrigin))), nil))
+				return res
+			}
+			checkStatus(t, witnessPost(h, accepted[from].Signed, 0), http.StatusOK)
+			proof, err := StoreConsistency(fork)(t.Context(), int64(from), int64(to))
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, encoded, _ := strings.Cut(strings.TrimPrefix(strings.TrimSuffix(line, "\n"), "— "), " ")
-			wire, err := base64.StdEncoding.DecodeString(encoded)
-			if err != nil || len(wire) <= 12 {
-				t.Fatal("invalid C2SP signature line")
+
+			// Anyone can send a checkpoint of the log with hashes that they made up.
+			wrong := slices.Clone(proof.Hashes)
+			wrong[0][0] ^= 1
+			checkStatus(t, witnessPost(h, accepted[to].Signed, int64(from), wrong...), http.StatusUnprocessableEntity)
+			checkStatus(t, evidence(), http.StatusNotFound)
+
+			logged.Reset()
+			checkStatus(t, witnessPost(h, forked[to].Signed, int64(from), proof.Hashes...), http.StatusUnprocessableEntity)
+			signature := strings.Fields(string(forked[to].Signed))
+			if !strings.Contains(logged.String(), signature[len(signature)-1]) {
+				t.Errorf("%d to %d: the signed checkpoint is not in the log line: %s", from, to, logged.String())
 			}
-			vkey := strings.SplitN(signer.VerifierKey(), "+", 3)
-			public, err := base64.StdEncoding.DecodeString(vkey[2])
+			if from&(from-1) == 0 { // The proof does not name the old root.
+				checkStatus(t, evidence(), http.StatusNotFound)
+				continue
+			}
+			res := evidence()
+			checkStatus(t, res, http.StatusOK)
+			var found forkEvidence
+			if err := canon.Decode(res.Body.Bytes(), &found); err != nil {
+				t.Fatal(err)
+			}
+			if found.Accepted != string(accepted[from].Signed) || found.Conflicting != string(forked[to].Signed) ||
+				!slices.Equal(found.Proof, proof.Hashes) || !strings.Contains(logged.String(), "FORKED LOG") {
+				t.Errorf("%d to %d: wrong evidence of a fork: %+v", from, to, found)
+			}
+		}
+	}
+}
+
+type forkEvidence struct {
+	Accepted    string      `json:"accepted"`
+	Conflicting string      `json:"conflicting"`
+	Proof       []tlog.Hash `json:"proof"`
+}
+
+// The cosignatures that arrived in time are kept when a witness is too slow.
+func TestSlowWitnessDoesNotCostTheOthers(t *testing.T) {
+	private, public := testLogKeys(t, logOrigin)
+	good := signerForTest(t, "witness.example/one", "ed25519")
+	w := openTestWitness(t, filepath.Join(t.TempDir(), "witness.sqlite"), good, public)
+	server := httptest.NewServer(w.Handler())
+	defer server.Close()
+	stop := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-stop }))
+	defer slow.Close()
+	defer close(stop)
+	routes := []WitnessEndpoint{{server.URL, good.VerifierKey()}, {slow.URL, signerForTest(t, "witness.example/slow", "ed25519").VerifierKey()}}
+	for _, test := range []struct {
+		name    string
+		require int
+		met     bool
+	}{{"quorum met", 1, true}, {"quorum not met", 2, false}} {
+		t.Run(test.name, func(t *testing.T) {
+			log := testStore(t)
+			cp := addTestOrg(t, log, private, logOrigin, "alpha")
+			client, err := NewWitnessClient(routes, test.require, StoreConsistency(log))
 			if err != nil {
 				t.Fatal(err)
 			}
-			id := sha256.Sum256(append([]byte(name+"\n"), public...))
-			if !bytes.Equal(wire[:4], id[:4]) || vkey[1] != fmt.Sprintf("%x", id[:4]) {
-				t.Fatal("invalid C2SP key identifier")
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			result, err := AttachCosignatures(ctx, log, cp, client)
+			if (err == nil) != test.met || (err != nil && !errors.Is(err, context.DeadlineExceeded)) {
+				t.Errorf("unexpected result: %v", err)
 			}
-			at := binary.BigEndian.Uint64(wire[4:12])
-			if at != uint64(testTime.Unix()) {
-				t.Fatal("timestamp is not an 8-byte epoch value")
+			if len(result.Cosignatures) != 1 || len(result.Failures) != 1 || result.Failures[0].Witness != 2 {
+				t.Errorf("wrong account of the round: %+v", result)
 			}
-			switch algorithm {
-			case "ed25519":
-				input := fmt.Appendf(nil, "cosignature/v1\ntime %d\n%s", at, cp.body)
-				if public[0] != 4 || !ed25519.Verify(public[1:], input, wire[12:]) {
-					t.Fatal("invalid C2SP timestamped Ed25519 message")
+			saved, err := latestCheckpoint(t.Context(), log)
+			if err != nil || len(saved.Extras.Cosignatures) != 1 {
+				t.Errorf("%d cosignatures are stored: %v", len(saved.Extras.Cosignatures), err)
+			}
+		})
+	}
+}
+
+func TestWitnessLogsStorageFailure(t *testing.T) {
+	log := testStore(t)
+	private, public := testLogKeys(t, logOrigin)
+	cp := addTestOrg(t, log, private, logOrigin, "alpha")
+	w := openTestWitness(t, filepath.Join(t.TempDir(), "witness.sqlite"), signerForTest(t, "witness.example/one", "ed25519"), public)
+	var logged bytes.Buffer
+	w.Logger = slog.New(slog.NewTextHandler(&logged, nil))
+	checkStatus(t, witnessPost(w.Handler(), cp.Signed, 0), http.StatusOK)
+	if _, err := w.db.ExecContext(t.Context(), "UPDATE witness_checkpoints SET cosignature='damaged'"); err != nil {
+		t.Fatal(err)
+	}
+	checkStatus(t, witnessPost(w.Handler(), cp.Signed, 1), http.StatusInternalServerError)
+	if text := logged.String(); !strings.Contains(text, "invalid stored witness checkpoint") || !strings.Contains(text, logOrigin) {
+		t.Fatalf("a storage failure was not logged with its cause: %s", text)
+	}
+}
+
+func TestWitnessReusesRecentCosignature(t *testing.T) {
+	log := testStore(t)
+	private, public := testLogKeys(t, logOrigin)
+	cp := addTestOrg(t, log, private, logOrigin, "alpha")
+	redated, err := checkpointAt(t, log, private, testTime.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		algorithm string
+		covers    bool // Whether the cosignature also covers a checkpoint of the same tree with another time.
+	}{{"mldsa44", true}, {"ed25519", false}} {
+		t.Run(test.algorithm, func(t *testing.T) {
+			w := openTestWitness(t, filepath.Join(t.TempDir(), "witness.sqlite"), signerForTest(t, "witness.example/one", test.algorithm), public)
+			post := func(signed []byte, from int64, age time.Duration) string {
+				t.Helper()
+				setWitnessClock(w, testTime.Add(age))
+				res := witnessPost(w.Handler(), signed, from)
+				checkStatus(t, res, http.StatusOK)
+				return res.Body.String()
+			}
+			first := post(cp.Signed, 0, 0)
+			// A second connection holds the write lock: a repeated submission must not need it.
+			tx, err := w.db.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			again := post(cp.Signed, 1, 59*time.Second)
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			if again != first {
+				t.Fatal("signed again within the reuse time")
+			}
+			if reused := post(redated, 1, 59*time.Second) == first; reused != test.covers {
+				t.Fatalf("re-dated checkpoint: reused %t", reused)
+			}
+			if post(cp.Signed, 1, 3*time.Minute) == first {
+				t.Fatal("gave out an old cosignature")
+			}
+		})
+	}
+}
+
+func checkpointAt(t *testing.T, s store.Store, private string, at time.Time) (signed []byte, err error) {
+	t.Helper()
+	err = s.View(t.Context(), func(r store.Reader) error {
+		_, signed, err = tlog.NewCheckpoint(r, logOrigin, private, at)
+		return err
+	})
+	return signed, err
+}
+
+func TestWitnessStateFormat(t *testing.T) {
+	_, public := testLogKeys(t, logOrigin)
+	signer := signerForTest(t, "witness.example/one", "ed25519")
+	marks := func(db *sql.DB) (application, version int) {
+		t.Helper()
+		if err := errors.Join(db.QueryRow("PRAGMA application_id").Scan(&application), db.QueryRow("PRAGMA user_version").Scan(&version)); err != nil {
+			t.Fatal(err)
+		}
+		return application, version
+	}
+	legacy := witnessTables + "INSERT INTO witness_identity VALUES (1, '" + signer.VerifierKey() + "');"
+	for _, test := range []struct {
+		name, setup, want string
+	}{
+		{"unmarked layout", legacy, ""},
+		{"newer version", legacy + fmt.Sprintf("PRAGMA application_id=%d; PRAGMA user_version=%d;", witnessApplicationID, witnessStateVersion+1), "format version 2"},
+		{"log database", "CREATE TABLE leaves (idx INTEGER PRIMARY KEY, body BLOB);", "belongs to another program"},
+		{"log database a witness once used", "CREATE TABLE leaves (idx INTEGER PRIMARY KEY, body BLOB);" + legacy, "belongs to another program"},
+		{"marked by another program", legacy + "PRAGMA application_id=7;", "belongs to another program"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.sqlite")
+			if err := os.WriteFile(path, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec(test.setup); err != nil {
+				t.Fatal(err)
+			}
+			application, version := marks(db)
+			if _, err := InitWitness(t.Context(), path, signer, []string{public}, time.Now); err == nil {
+				t.Fatal("initialised a file that is in use")
+			}
+			w, err := OpenWitness(t.Context(), path, signer, []string{public}, time.Now)
+			if test.want == "" {
+				if err != nil {
+					t.Fatal(err)
 				}
-			case "mldsa44":
-				var input bytes.Buffer
-				input.WriteString("subtree/v1\n\x00")
-				input.WriteByte(byte(len(name)))
-				input.WriteString(name)
-				_ = binary.Write(&input, binary.BigEndian, at)
-				input.WriteByte(byte(len(logOrigin)))
-				input.WriteString(logOrigin)
-				_ = binary.Write(&input, binary.BigEndian, [2]uint64{0, 42})
-				input.Write(cp.Root[:])
-				pub, err := mldsa.NewPublicKey(mldsa.MLDSA44(), public[1:])
-				if err != nil || public[0] != 6 || mldsa.Verify(pub, input.Bytes(), wire[12:], nil) != nil {
-					t.Fatal("invalid C2SP ML-DSA-44 subtree message")
-				}
+				w.Close()
+				application, version = witnessApplicationID, witnessStateVersion
+				openTestWitness(t, path, signer, public) // It opens again, now by its marks.
+			} else if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("wrong refusal: %v", err)
+			}
+			if a, v := marks(db); a != application || v != version {
+				t.Fatalf("the file is marked %d, version %d", a, v)
 			}
 		})
 	}

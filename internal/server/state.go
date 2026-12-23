@@ -5,9 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/url"
-	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -17,34 +15,9 @@ import (
 	"github.com/magrathean-uk/scopex/internal/store"
 )
 
+// The tables of drafts, approvals and the audit trail. The other files of this
+// package declare the tables they own.
 const schema = `
-CREATE TABLE IF NOT EXISTS server_testers (
-	id TEXT PRIMARY KEY,
-	name TEXT NOT NULL,
-	public_key BLOB NOT NULL CHECK(length(public_key) = 32)
-) STRICT;
-CREATE INDEX IF NOT EXISTS server_testers_by_key ON server_testers(public_key);
-CREATE TABLE IF NOT EXISTS server_tokens (
-	id TEXT PRIMARY KEY,
-	tester TEXT NOT NULL REFERENCES server_testers(id),
-	digest BLOB NOT NULL UNIQUE CHECK(length(digest) = 32),
-	created_at TEXT NOT NULL
-) STRICT;
-CREATE INDEX IF NOT EXISTS server_tokens_by_tester ON server_tokens(tester);
-CREATE TABLE IF NOT EXISTS server_keys (
-	org TEXT NOT NULL,
-	id TEXT NOT NULL,
-	principal TEXT NOT NULL,
-	credential BLOB,
-	algorithm TEXT NOT NULL,
-	PRIMARY KEY(org, id),
-	UNIQUE(org, credential)
-) STRICT;
-CREATE INDEX IF NOT EXISTS server_keys_by_principal ON server_keys(org, principal);
-CREATE TABLE IF NOT EXISTS server_policies (
-	org TEXT PRIMARY KEY,
-	signers INTEGER NOT NULL CHECK(signers IN (1, 2))
-) STRICT;
 CREATE TABLE IF NOT EXISTS server_drafts (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,
 	id TEXT NOT NULL UNIQUE,
@@ -65,13 +38,6 @@ CREATE TABLE IF NOT EXISTS server_approvals (
 	PRIMARY KEY(grant_id, principal),
 	UNIQUE(grant_id, key_id)
 ) STRICT;
-CREATE TABLE IF NOT EXISTS server_presenters (
-	id TEXT PRIMARY KEY,
-	grant_id TEXT NOT NULL REFERENCES server_drafts(id),
-	digest BLOB NOT NULL UNIQUE CHECK(length(digest) = 32),
-	expires INTEGER NOT NULL
-) STRICT;
-CREATE INDEX IF NOT EXISTS server_presenters_by_grant ON server_presenters(grant_id, expires);
 CREATE TABLE IF NOT EXISTS server_audit (
 	seq INTEGER PRIMARY KEY,
 	at TEXT NOT NULL,
@@ -95,48 +61,6 @@ func dbURI(path string, q url.Values) (string, error) {
 	return u.String(), nil
 }
 
-// A separate SQLite write lock makes a second scopexd instance fail closed.
-// It is released by SQLite on process death and does not lock the log database.
-func lockDatabase(ctx context.Context, path string) (func() error, error) {
-	bad := errors.New("could not acquire exclusive scopexd database lease")
-	// Resolve directory aliases before deriving the lock filename.
-	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
-	if err != nil {
-		return nil, bad
-	}
-	path = filepath.Join(dir, filepath.Base(path)+".scopexd-lease")
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err == nil {
-		if file.Close() != nil {
-			return nil, bad
-		}
-	} else if !errors.Is(err, os.ErrExist) {
-		return nil, bad
-	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0) {
-		return nil, bad
-	}
-	uri, err := dbURI(path, url.Values{"_txlock": {"immediate"}, "_pragma": {"busy_timeout(0)"}})
-	if err != nil {
-		return nil, bad
-	}
-	db, err := sql.Open("sqlite", uri)
-	if err != nil {
-		return nil, bad
-	}
-	if err := db.PingContext(ctx); err != nil {
-		db.Close()
-		return nil, bad
-	}
-	lease, err := db.BeginTx(context.Background(), nil)
-	if err != nil {
-		db.Close()
-		return nil, bad
-	}
-	return func() error { return errors.Join(lease.Rollback(), db.Close()) }, nil
-}
-
 func openState(ctx context.Context, path string) (*sql.DB, error) {
 	bad := errors.New("could not initialise private server state")
 	uri, err := dbURI(path, url.Values{"_pragma": {"busy_timeout(5000)", "foreign_keys(1)"}})
@@ -154,8 +78,11 @@ func openState(ctx context.Context, path string) (*sql.DB, error) {
 		db.Close()
 		return nil, bad
 	}
-	if _, err = tx.ExecContext(ctx, schema+testerAccessSchema+sessionSchema); err == nil {
+	if _, err = tx.ExecContext(ctx, accountSchema+keySchema+schema+presenterSchema+testerAccessSchema+sessionSchema); err == nil {
 		err = migrateDrafts(ctx, tx)
+	}
+	if err == nil {
+		err = migrateAccounts(ctx, tx)
 	}
 	if err != nil {
 		tx.Rollback()
@@ -228,10 +155,14 @@ func scanDraft(row scanner) (draft, error) {
 }
 
 // getDraft hides an unpublished draft after 14 days. A grant in the log stays
-// visible even when marking it as published failed.
+// visible even when marking it as published failed. A tester account that proved
+// its key also reads what names the same key under an account from before that
+// proof was asked for.
 func (s *Server) getDraft(ctx context.Context, id string, a actor) (draft, error) {
 	d, err := scanDraft(s.state.QueryRowContext(ctx, `SELECT seq,id,org,tester,canonical,signers FROM server_drafts
-		WHERE id=? AND ((?<>'' AND tester=?) OR (?<>'' AND org=?)) AND (published=1 OR created>=?
+		WHERE id=? AND ((?<>'' AND tester IN (SELECT x.id FROM server_testers AS own JOIN server_testers AS x
+			ON x.id=own.id OR (own.fingerprint IS NOT NULL AND x.public_key=own.public_key) WHERE own.id=?))
+			OR (?<>'' AND org=?)) AND (published=1 OR created>=?
 		OR EXISTS (SELECT 1 FROM grants WHERE grants.id=server_drafts.id))`,
 		id, a.tester, a.tester, a.org, a.org, s.now().Add(-draftLifetime).Unix()))
 	return d, err

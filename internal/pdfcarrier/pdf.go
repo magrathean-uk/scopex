@@ -22,6 +22,8 @@ const (
 	AttachmentName = "scopex-bundle.json"
 	MaxBundleBytes = 2 << 20
 	MaxPDFBytes    = 4 << 20
+	maxServerURL   = 100
+	maxVerifyURL   = 190
 	maxPages       = 2
 	maxObjects     = 128
 	maxDepth       = 24
@@ -48,13 +50,26 @@ func configuration() *model.Configuration {
 // optional verification URL is printed as text. A reader must still verify
 // the bundle against an independently trusted log key.
 func Build(ctx context.Context, wire []byte, verifyURL string) ([]byte, error) {
+	return BuildWithServer(ctx, wire, "", verifyURL)
+}
+
+// BuildWithServer is Build for a letter whose printed command also asks a
+// server whether the grant was revoked.
+func BuildWithServer(ctx context.Context, wire []byte, serverURL, verifyURL string) ([]byte, error) {
 	if len(wire) == 0 || len(wire) > MaxBundleBytes {
 		return nil, errors.New("bundle must be between 1 byte and 2 MiB")
 	}
+	if serverURL != "" {
+		u, ok := printableURL(serverURL, maxServerURL)
+		if !ok || (u.Path != "" && u.Path != "/") {
+			return nil, errors.New("server URL must be a short HTTPS address without credentials, path, query or fragment")
+		}
+		u.Path = ""
+		serverURL = u.String()
+	}
 	if verifyURL != "" {
-		u, err := url.Parse(verifyURL)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
-			strings.ContainsAny(verifyURL, "?#") || len(u.String()) > 190 {
+		u, ok := printableURL(verifyURL, maxVerifyURL)
+		if !ok {
 			return nil, errors.New("verification URL must be a short HTTPS URL without credentials, query or fragment")
 		}
 		verifyURL = u.String()
@@ -73,7 +88,7 @@ func Build(ctx context.Context, wire []byte, verifyURL string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := addPages(doc, catalog, letter(b, verifyURL)); err != nil {
+	if err := addPages(doc, catalog, letter(b, serverURL, verifyURL)); err != nil {
 		return nil, err
 	}
 
@@ -121,6 +136,17 @@ func Build(ctx context.Context, wire []byte, verifyURL string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// printableURL accepts an HTTPS URL that fits the letter and holds nothing
+// that a reader should not see there.
+func printableURL(raw string, limit int) (*url.URL, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		strings.ContainsAny(raw, "?#") || len(u.String()) > limit {
+		return nil, false
+	}
+	return u, true
+}
+
 func addPages(doc *model.Context, catalog types.Dict, pages [][]letterLine) error {
 	parent := catalog["Pages"].(types.IndirectRef)
 	tree, err := doc.DereferenceDict(parent)
@@ -141,6 +167,14 @@ func addPages(doc *model.Context, catalog types.Dict, pages [][]letterLine) erro
 	if err != nil {
 		return err
 	}
+	fonts := types.Dict{"Body": *font, "Heading": *heading}
+	if used := embeddedRunes(pages); len(used) != 0 {
+		embedded, err := addUnicodeFont(doc, used)
+		if err != nil {
+			return err
+		}
+		fonts["Unicode"] = *embedded
+	}
 	kids := make(types.Array, 0, len(pages))
 	for i, page := range pages {
 		// Leave letter streams uncompressed. They are small and independent of
@@ -155,7 +189,7 @@ func addPages(doc *model.Context, catalog types.Dict, pages [][]letterLine) erro
 		}
 		ref, err := doc.IndRefForNewObject(types.Dict{
 			"Type": types.Name("Page"), "Parent": parent, "Contents": *content,
-			"Resources": types.Dict{"Font": types.Dict{"Body": *font, "Heading": *heading}},
+			"Resources": types.Dict{"Font": fonts},
 		})
 		if err != nil {
 			return err

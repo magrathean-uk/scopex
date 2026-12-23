@@ -10,6 +10,7 @@ import (
 
 	"github.com/magrathean-uk/scopex/internal/authz"
 	"github.com/magrathean-uk/scopex/internal/bundle"
+	"github.com/magrathean-uk/scopex/internal/evidence"
 	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/verify"
@@ -39,7 +40,7 @@ func (s *Server) useTesterNonce(input *testerResponse) *verify.TesterProof {
 	if input == nil {
 		return nil
 	}
-	proof := &verify.TesterProof{Signature: input.Signature}
+	proof := &verify.TesterProof{Audience: s.cfg.PublicOrigin, Signature: input.Signature}
 	if len(input.Nonce) == len(verify.TesterNonce{}) {
 		nonce, ok := s.nonces.Take(authz.Hash(input.Nonce), s.now(), func(verify.TesterNonce) bool { return true })
 		if ok {
@@ -96,16 +97,16 @@ func (s *Server) verifyGrant(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return err
 			}
-			supplied, err = bundle.FromSnapshot(view, input.GrantID, cp)
+			supplied, err = evidence.FromSnapshot(view, input.GrantID, cp)
 			if err != nil {
 				return err
 			}
 		}
 		now := s.now()
 		policy := verify.Policy{
-			LogOrigin: s.cfg.LogOrigin, LogVerifierKey: s.verifier, WebAuthn: s.webPolicy,
+			LogOrigin: s.cfg.LogOrigin, LogVerifierKey: s.signer.VerifierKey(), WebAuthn: s.webPolicy,
 			RevocationStatus: verify.RevocationStatusFunc(func(_ context.Context, q verify.RevocationQuery) (verify.RevocationStatus, error) {
-				return verify.RevocationsFromSnapshot(view, q, s.cfg.LogOrigin, s.signer, now)
+				return evidence.Status(view, q, s.signer, now)
 			}),
 		}
 		if presenter {
@@ -138,6 +139,12 @@ func (s *Server) validatePresenter(ctx context.Context, grantID, token string) e
 func (s *Server) createPresenter(w http.ResponseWriter, r *http.Request, a actor) {
 	id := r.PathValue("grant")
 	ctx := r.Context()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	d, err := s.getDraft(ctx, id, a)
 	if err != nil {
 		failed(w, r, err)
@@ -182,11 +189,17 @@ func (s *Server) createPresenter(w http.ResponseWriter, r *http.Request, a actor
 func (s *Server) revokePresenter(w http.ResponseWriter, r *http.Request, a actor) {
 	id := r.PathValue("grant")
 	ctx := r.Context()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if _, err := s.getDraft(ctx, id, a); err != nil {
 		failed(w, r, err)
 		return
 	}
-	err := transact(ctx, s.state, func(tx *sql.Tx) error {
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, "DELETE FROM server_presenters WHERE grant_id=? AND id=?",
 			id, r.PathValue("token_id"))
 		if err := affected(result, err); err != nil {
@@ -215,10 +228,27 @@ func (s *Server) getIssued(ctx context.Context, id, org string) (store.IssuedGra
 }
 
 func privateBundle(reader store.Reader, id string, cp store.Checkpoint) ([]byte, error) {
-	b, err := bundle.FromSnapshot(reader, id, cp)
+	b, err := evidence.FromSnapshot(reader, id, cp)
 	if err != nil {
 		return nil, err
 	}
 	b.IdentityEvidence = nil
 	return b.Canonical()
 }
+
+func (s *Server) verifyRoutes() {
+	s.mux.HandleFunc("POST /v1/grants/{grant}/presenters", withoutBody(s.ownerRoute(true, s.createPresenter)))
+	s.mux.HandleFunc("DELETE /v1/grants/{grant}/presenters/{token_id}", withoutBody(s.ownerRoute(true, s.revokePresenter)))
+	s.mux.HandleFunc("GET /v1/verify/nonce", s.testerNonce)
+	s.mux.HandleFunc("POST /v1/verify", s.verifyGrant)
+}
+
+// presenterSchema holds the tokens that allow verification of one grant.
+const presenterSchema = `
+CREATE TABLE IF NOT EXISTS server_presenters (
+	id TEXT PRIMARY KEY,
+	grant_id TEXT NOT NULL REFERENCES server_drafts(id),
+	digest BLOB NOT NULL UNIQUE CHECK(length(digest) = 32),
+	expires INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS server_presenters_by_grant ON server_presenters(grant_id, expires);`

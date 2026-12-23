@@ -9,7 +9,9 @@ import (
 	"encoding/base64"
 	"math/big"
 	"net/http"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 
@@ -157,8 +159,8 @@ func TestPasskeyRegistrationSigningAndRevocation(t *testing.T) {
 			f.org(signer, http.MethodPost, path+"/options", keySelection{pub.KeyID}), http.StatusOK))
 	}
 	opt := optionsFor(signPath)
-	if opt.Challenge != canon.Sum(raw) {
-		t.Fatal("challenge is not the canonical grant digest")
+	if opt.Challenge != sig.PurposeGrant.Challenge(canon.Sum(raw)) {
+		t.Fatal("challenge does not cover the purpose and the canonical grant")
 	}
 	noUV := passkeyAssertion(t, opt, private, pub.KeyID, 0x01, false)
 	expect(t, f.org(signer, http.MethodPost, signPath, noUV), http.StatusBadRequest)
@@ -170,7 +172,7 @@ func TestPasskeyRegistrationSigningAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sig.Verify(b.Signatures[0], b.Keys[0].Enrolment.Entry.PublicKey, canon.Sum(raw), f.app.webPolicy); err != nil {
+	if err := sig.Verify(b.Signatures[0], b.Keys[0].Enrolment.Entry.PublicKey, sig.PurposeGrant, canon.Sum(raw), f.app.webPolicy); err != nil {
 		t.Fatal("published browser signature must be canonical and verify")
 	}
 	expect(t, f.org(signer, http.MethodPost, signPath, good), http.StatusConflict)
@@ -180,4 +182,21 @@ func TestPasskeyRegistrationSigningAndRevocation(t *testing.T) {
 	expect(t, f.org(signer, http.MethodPost, revokePath, passkeyAssertion(t, revoke, private, pub.KeyID, 0x05, true)), http.StatusBadRequest)
 	revoke = optionsFor(revokePath)
 	expect(t, f.org(signer, http.MethodPost, revokePath, passkeyAssertion(t, revoke, private, pub.KeyID, 0x05, false)), http.StatusNoContent)
+}
+
+// The page must learn that the sign-in is too old before the authenticator
+// stores a passkey, and say what to do.
+func TestOldSignInIsRefusedBeforeThePasskeyIsMade(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	start := time.Now().UTC().Truncate(time.Second)
+	f.setClock(start)
+	alice := f.signInAs("alice")
+	f.setClock(start.Add(recentSignInAge + time.Second))
+	expectCode(t, f.org(alice, http.MethodPost, "/v1/org/keys/webauthn/options", nil), http.StatusForbidden, "recent_sign_in_required")
+	page := string(expect(t, f.call(http.MethodGet, "/ceremony.js", nil, nil, nil), http.StatusOK))
+	for _, code := range []string{"recent_sign_in_required", "account_blocked"} {
+		if !strings.Contains(page, "\n  "+code+": ") {
+			t.Errorf("the page has no advice for %s", code)
+		}
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -16,10 +17,10 @@ import (
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/authz"
+	"github.com/magrathean-uk/scopex/internal/logsign"
 	"github.com/magrathean-uk/scopex/internal/oidc"
 	"github.com/magrathean-uk/scopex/internal/sig"
 	"github.com/magrathean-uk/scopex/internal/store"
-	"github.com/magrathean-uk/scopex/internal/tlog"
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
@@ -55,8 +56,7 @@ type Server struct {
 	unlock              func() error
 	logger              *slog.Logger
 	resolver            Resolver
-	signer              string
-	verifier            string
+	signer              *logsign.Signer
 	webPolicy           sig.WebAuthnPolicy
 	providers           map[string]*oidc.Provider
 	proxies             []netip.Prefix
@@ -71,6 +71,8 @@ type Server struct {
 	nonces              *authz.Expiring[verify.TesterNonce]
 
 	anchoring *anchoring
+	accounts  *accountState
+	clock     func() time.Time
 
 	writes    sync.Mutex
 	domainsMu sync.RWMutex
@@ -82,24 +84,23 @@ func New(ctx context.Context, cfg Config, opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	rawKey, err := readFile(cfg.LogKeyFile, 512, true)
+	rawKey, err := cfg.readSecret("log_key_file", cfg.LogKeyFile, 512)
 	if err != nil {
 		return nil, err
 	}
-	signer := strings.TrimSpace(string(rawKey))
-	verifier, err := tlog.VerifierKey(signer)
-	if err != nil || !strings.HasPrefix(verifier, cfg.LogOrigin+"+") {
-		return nil, errors.New("log signing key must match the configured origin")
+	signer, err := logsign.New(cfg.LogOrigin, strings.TrimSpace(string(rawKey)))
+	if err != nil {
+		return nil, fmt.Errorf("log_key_file: %w", err)
 	}
 	providers := make(map[string]*oidc.Provider, len(cfg.Providers))
 	for name, setting := range cfg.Providers {
 		p, err := oidc.New(setting, cfg.AllowTestOIDC, opts.GoogleAdmin, opts.EntraDomains)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("providers.%s: %w", name, err)
 		}
 		providers[name] = p
 	}
-	key, err := loginKey(cfg.LoginKeyFile)
+	key, err := loginKey(&cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -107,11 +108,17 @@ func New(ctx context.Context, cfg Config, opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	unlock, err := lockDatabase(ctx, cfg.Database)
+	unlock, err := store.Lease(ctx, cfg.Database)
 	if err != nil {
 		return nil, err
 	}
-	log, err := store.OpenSQLite(ctx, cfg.Database)
+	// Creating a log is a decision: under an existing key and origin an empty
+	// one would be a second history.
+	mode := store.Existing
+	if cfg.InitLog {
+		mode = store.Create
+	}
+	log, err := store.OpenSQLite(ctx, cfg.Database, mode)
 	if err != nil {
 		unlock()
 		return nil, err
@@ -137,7 +144,7 @@ func New(ctx context.Context, cfg Config, opts Options) (*Server, error) {
 	}
 	s := &Server{
 		cfg: cfg, log: nudgingStore{log, anchors.wake}, closeLog: log.Close, anchoring: anchors, state: state, unlock: unlock, logger: opts.Logger,
-		resolver: opts.Resolver, loginAEAD: loginAEAD, signer: signer, verifier: verifier, providers: providers, proxies: proxies,
+		resolver: opts.Resolver, loginAEAD: loginAEAD, signer: signer, providers: providers, proxies: proxies,
 		webPolicy: sig.WebAuthnPolicy{RPID: cfg.RPID, Origins: []string{cfg.PublicOrigin}, RequireUserVerification: true},
 		inflight:  make(chan struct{}, 128), ipRate: authz.NewLimiter(cfg.IPPerMinute, 65536),
 		accountRate:   authz.NewLimiter(cfg.AccountPerMinute, 65536),
@@ -145,11 +152,15 @@ func New(ctx context.Context, cfg Config, opts Options) (*Server, error) {
 		usedLogins:    authz.NewExpiring[struct{}](65536),
 		registrations: authz.NewExpiring[ceremony](8192), ceremonies: authz.NewExpiring[ceremony](8192),
 		nonces:  authz.NewExpiring[verify.TesterNonce](8192),
-		domains: make(map[string]store.Record),
+		domains: make(map[string]store.Record), accounts: newAccountState(), clock: time.Now,
 	}
 	if err := s.initialiseLog(ctx); err != nil {
 		s.Close()
-		return nil, errors.New("could not initialise or authenticate the transparency log")
+		return nil, fmt.Errorf("could not initialise or authenticate the transparency log: %w", err)
+	}
+	if err := s.dropIdentityTokens(ctx); err != nil {
+		s.Close()
+		return nil, errors.New("could not delete the ID tokens stored by an earlier version")
 	}
 	if err := s.reconcilePublication(ctx); err != nil {
 		s.Close()
@@ -165,59 +176,17 @@ func (s *Server) Close() error {
 	return errors.Join(s.state.Close(), s.closeLog(), s.unlock())
 }
 
-func (s *Server) now() time.Time { return time.Now().UTC() }
+func (s *Server) now() time.Time { return s.clock().UTC() }
 
 func (s *Server) routes() {
 	s.mux = http.NewServeMux()
 	s.mux.HandleFunc("GET /healthz", s.health)
 	s.mux.HandleFunc("GET /readyz", s.ready)
-	s.mux.HandleFunc("GET /v1/providers", s.listProviders)
-	s.mux.HandleFunc("GET /v1/login/{provider}", s.startLogin)
-	s.mux.HandleFunc("GET /v1/login/{provider}/callback", s.finishLogin)
-	s.mux.HandleFunc("GET /v1/session", s.orgRoute(false, s.sessionDetails))
-	s.mux.HandleFunc("POST /v1/logout", withoutBody(s.orgRoute(true, s.logout)))
-	s.mux.HandleFunc("PUT /v1/org/policy", s.orgRoute(true, s.setPolicy))
-	s.mux.HandleFunc("GET /v1/org/keys", s.orgRoute(false, s.listKeys))
-	s.mux.HandleFunc("POST /v1/org/keys/ed25519", s.orgRoute(true, s.addRawKey))
-	s.mux.HandleFunc("POST /v1/org/keys/webauthn/options", s.orgRoute(true, s.registrationOptions))
-	s.mux.HandleFunc("POST /v1/org/keys/webauthn", s.orgRoute(true, s.registerKey))
-	s.mux.HandleFunc("POST /v1/org/keys/{key}/revoke", withoutBody(s.orgRoute(true, s.revokeKey)))
-
-	s.mux.HandleFunc("POST /v1/testers", s.signup)
-	s.mux.HandleFunc("POST /v1/tester/tokens", withoutBody(s.testerRoute(s.newTesterToken)))
-	s.mux.HandleFunc("DELETE /v1/tester/tokens/{token_id}", withoutBody(s.testerRoute(s.revokeTesterToken)))
-	s.mux.HandleFunc("POST /v1/tester/drafts", s.testerRoute(s.createDraft))
-	s.mux.HandleFunc("POST /v1/tester/invitations", s.testerRoute(s.redeemInvitation))
-	s.mux.HandleFunc("POST /v1/org/testers/invitations", withoutBody(s.orgRoute(true, s.createInvitation)))
-	s.mux.HandleFunc("POST /v1/org/testers", s.orgRoute(true, s.allowTester))
-	s.mux.HandleFunc("DELETE /v1/org/testers/{fingerprint}", withoutBody(s.orgRoute(true, s.disallowTester)))
-	s.mux.HandleFunc("POST /v1/org/drafts", s.orgRoute(true, s.createDraft))
-	s.mux.HandleFunc("GET /v1/org/drafts", s.orgRoute(false, s.pendingDrafts))
-	s.mux.HandleFunc("DELETE /v1/org/drafts/{grant}", withoutBody(s.orgRoute(true, s.discardDraft)))
-	s.mux.HandleFunc("DELETE /v1/org/drafts/{grant}/approval", withoutBody(s.orgRoute(true, s.withdrawApproval)))
-	s.mux.HandleFunc("GET /v1/org/grants", s.orgRoute(false, s.issuedGrants))
-	s.mux.HandleFunc("GET /v1/grants/{grant}", s.ownerRoute(false, s.readGrant))
-	s.mux.HandleFunc("GET /v1/grants/{grant}/bundle", s.ownerRoute(false, s.readBundle))
-	s.mux.HandleFunc("POST /v1/grants/{grant}/presenters", withoutBody(s.ownerRoute(true, s.createPresenter)))
-	s.mux.HandleFunc("DELETE /v1/grants/{grant}/presenters/{token_id}", withoutBody(s.ownerRoute(true, s.revokePresenter)))
-	s.mux.HandleFunc("POST /v1/org/drafts/{grant}/sign/options", s.orgRoute(true, s.signOptions))
-	s.mux.HandleFunc("POST /v1/org/drafts/{grant}/sign", s.orgRoute(true, s.signDraft))
-	s.mux.HandleFunc("POST /v1/org/grants/{grant}/revoke/options", s.orgRoute(true, s.revocationOptions))
-	s.mux.HandleFunc("POST /v1/org/grants/{grant}/revoke", s.orgRoute(true, s.revokeGrant))
-
-	s.mux.HandleFunc("GET /v1/log/checkpoints/latest", s.latestCheckpoint)
-	s.mux.HandleFunc("GET /v1/log/checkpoints/{size}", s.checkpointBySize)
-	s.mux.HandleFunc("GET /v1/log/checkpoints/{size}/anchoring", s.checkpointAnchoring)
-	s.mux.HandleFunc("GET /v1/log/entries/{index}", s.logEntry)
-	s.mux.HandleFunc("GET /v1/log/proofs/inclusion", s.inclusionProof)
-	s.mux.HandleFunc("GET /v1/log/proofs/consistency", s.consistencyProof)
-	s.mux.HandleFunc("GET /v1/log/orgs/{org}/entries", s.orgFeed)
-	s.mux.HandleFunc("GET /v1/log/orgs/{org}/grants/{digest}/revocation", s.grantRevocation)
-	s.mux.HandleFunc("GET /v1/log/orgs/{org}/keys/{key}/revocation", s.keyRevocation)
-	s.mux.HandleFunc("POST /v1/revocation-status", s.revocationStatus)
-	s.mux.HandleFunc("GET /v1/orgs/{domain}", s.orgByDomain)
-	s.mux.HandleFunc("GET /v1/verify/nonce", s.testerNonce)
-	s.mux.HandleFunc("POST /v1/verify", s.verifyGrant)
+	s.accountRoutes()
+	s.keyRoutes()
+	s.grantRoutes()
+	s.logRoutes()
+	s.verifyRoutes()
 	s.browserRoutes()
 }
 
@@ -232,12 +201,12 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := s.log.View(r.Context(), func(view store.Reader) error {
-		_, err := s.checkedHead(view)
+		_, err := s.signer.CheckHead(view)
 		return err
 	})
 	if err != nil {
 		check := "log_head"
-		if errors.Is(err, store.ErrConflict) {
+		if errors.Is(err, logsign.ErrHeadMismatch) {
 			check = "log_head_mismatch"
 		}
 		s.logFailure(r.Context(), "readiness check failed", err, "check", check)

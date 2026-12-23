@@ -23,6 +23,7 @@ const (
 	maxInvitationsOrg  = 100
 	maxAllowedTesters  = 1000
 	signupsPerHour     = 10
+	invitationIDSize   = 8
 	testerAccessSchema = `
 CREATE TABLE IF NOT EXISTS server_tester_allows (
 	org TEXT NOT NULL,
@@ -178,6 +179,12 @@ func (s *Server) requireSigner(ctx context.Context, a actor) error {
 
 func (s *Server) createInvitation(w http.ResponseWriter, r *http.Request, a actor) {
 	ctx := r.Context()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if err := s.requireSigner(ctx, a); err != nil {
 		failed(w, r, err)
 		return
@@ -185,29 +192,32 @@ func (s *Server) createInvitation(w http.ResponseWriter, r *http.Request, a acto
 	code := authz.Token()
 	digest := authz.Digest(code)
 	expires := s.now().Add(invitationTTL).Truncate(time.Second)
-	s.writes.Lock()
-	defer s.writes.Unlock()
-	err := transact(ctx, s.state, func(tx *sql.Tx) error {
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		if err := s.sweepDrafts(ctx, tx); err != nil {
 			return err
 		}
-		result, err := tx.ExecContext(ctx, `INSERT INTO server_invitations(digest,org,expires)
-			SELECT ?,?,? WHERE (SELECT count(*) FROM server_invitations WHERE org=?)<?`,
-			digest[:], a.org, expires.Unix(), a.org, maxInvitationsOrg)
+		result, err := tx.ExecContext(ctx, `INSERT INTO server_invitations(digest,org,expires,created_by)
+			SELECT ?,?,?,? WHERE (SELECT count(*) FROM server_invitations WHERE org=?)<?`,
+			digest[:], a.org, expires.Unix(), a.principal, a.org, maxInvitationsOrg)
 		if err := affected(result, err); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return errQuota
 			}
 			return err
 		}
-		return s.audit(ctx, tx, a, "tester.invitation.create", encodeURL(digest[:8]))
+		return s.audit(ctx, tx, a, "tester.invitation.create", invitationID(digest))
 	})
 	if err != nil {
 		failed(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"invitation_code": code, "expires_at": expires})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"invitation_id": invitationID(digest), "invitation_code": code, "expires_at": expires,
+	})
 }
+
+// invitationID names an invitation without giving away its code.
+func invitationID(digest authz.Hash) string { return encodeURL(digest[:invitationIDSize]) }
 
 func (s *Server) allowTester(w http.ResponseWriter, r *http.Request, a actor) {
 	var input struct {
@@ -221,12 +231,18 @@ func (s *Server) allowTester(w http.ResponseWriter, r *http.Request, a actor) {
 		return
 	}
 	ctx := r.Context()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if err := s.requireSigner(ctx, a); err != nil {
 		failed(w, r, err)
 		return
 	}
-	err := transact(ctx, s.state, func(tx *sql.Tx) error {
-		return s.insertAllow(ctx, tx, a, a.org, input.Fingerprint)
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
+		return s.insertAllow(ctx, tx, a, a.org, a.principal, input.Fingerprint)
 	})
 	if err != nil {
 		failed(w, r, err)
@@ -235,11 +251,12 @@ func (s *Server) allowTester(w http.ResponseWriter, r *http.Request, a actor) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) insertAllow(ctx context.Context, tx *sql.Tx, a actor, org string, fingerprint []byte) error {
-	result, err := tx.ExecContext(ctx, `INSERT INTO server_tester_allows(org,fingerprint,created_at)
-		SELECT ?,?,? WHERE (SELECT count(*) FROM server_tester_allows WHERE org=?)<?
+// insertAllow records by, the member who let the tester in.
+func (s *Server) insertAllow(ctx context.Context, tx *sql.Tx, a actor, org, by string, fingerprint []byte) error {
+	result, err := tx.ExecContext(ctx, `INSERT INTO server_tester_allows(org,fingerprint,created_at,created_by)
+		SELECT ?,?,?,? WHERE (SELECT count(*) FROM server_tester_allows WHERE org=?)<?
 		ON CONFLICT(org,fingerprint) DO NOTHING`,
-		org, fingerprint, s.now().Format(timeFormat), org, maxAllowedTesters)
+		org, fingerprint, s.now().Format(timeFormat), by, org, maxAllowedTesters)
 	if err != nil {
 		return err
 	}
@@ -264,13 +281,17 @@ func (s *Server) disallowTester(w http.ResponseWriter, r *http.Request, a actor)
 		return
 	}
 	ctx := r.Context()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if err := s.requireSigner(ctx, a); err != nil {
 		failed(w, r, err)
 		return
 	}
-	s.writes.Lock()
-	defer s.writes.Unlock()
-	err := transact(ctx, s.state, func(tx *sql.Tx) error {
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `DELETE FROM server_tester_allows WHERE org=? AND fingerprint=?`, a.org, fingerprint[:])
 		if err := affected(result, err); err != nil {
 			return err
@@ -335,6 +356,12 @@ func (s *Server) redeemInvitation(w http.ResponseWriter, r *http.Request, a acto
 		return
 	}
 	ctx := r.Context()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	tester, err := s.tester(ctx, a.tester)
 	if err != nil {
 		failed(w, r, err)
@@ -346,17 +373,21 @@ func (s *Server) redeemInvitation(w http.ResponseWriter, r *http.Request, a acto
 		return
 	}
 	digest := authz.Digest(input.Code)
-	var org string
+	var org, by string
 	err = transact(ctx, s.state, func(tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx, `DELETE FROM server_invitations WHERE digest=? AND expires>? RETURNING org`,
-			digest[:], s.now().Unix()).Scan(&org)
+		err := tx.QueryRowContext(ctx, `DELETE FROM server_invitations WHERE digest=? AND expires>? RETURNING org,created_by`,
+			digest[:], s.now().Unix()).Scan(&org, &by)
 		if errors.Is(err, sql.ErrNoRows) {
 			return store.ErrNotFound
 		}
 		if err != nil {
 			return err
 		}
-		return s.insertAllow(ctx, tx, a, org, fingerprint[:])
+		// The request ID links this row to the tester's key in the next one.
+		if err := s.audit(ctx, tx, actor{org: org, tester: a.tester}, "tester.invitation.redeem", invitationID(digest)); err != nil {
+			return err
+		}
+		return s.insertAllow(ctx, tx, a, org, by, fingerprint[:])
 	})
 	if err != nil {
 		failed(w, r, err)

@@ -1,0 +1,1 @@
+{"grant_digest":"AhBF/URWzpy+donnk0re5bco84sTCMU31GA+TIeDCgg=","org_id":"example-org","revocation_signature":{"alg":"ed25519","key_id":"signer-1","sig":"cpdZqL8fsiuEmckZ1s4QRbBpkgL26PWPl8Po9GrV+qAzMmuba1D9llgB43YE5lYEOWsSFL0mak3BbaR7lKdUAA=="},"revoked_at":"2026-12-05T11:50:00Z","type":"grant.revoke"}

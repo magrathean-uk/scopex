@@ -9,16 +9,20 @@ import (
 	"time"
 )
 
-func TestGrantCanonicalAndLimits(t *testing.T) {
-	now := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
-	draft := Grant{
-		OrgID: "org-1", OrgDomains: []string{"EXAMPLE.COM."},
+var testTime = time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+
+func testDraft() Grant {
+	return Grant{
+		LogOrigin: "log.example.com/scopex", OrgID: "org-1", OrgDomains: []string{"EXAMPLE.COM."},
 		Tester:    Tester{Name: "Tester", PublicKey: make([]byte, ed25519.PublicKeySize)},
 		Targets:   []Target{{Selector: Selector{Type: Domain, Domain: "*.ExAmPle.com."}}},
-		NotBefore: now, NotAfter: now.Add(MaxWindow),
+		NotBefore: testTime, NotAfter: testTime.Add(MaxWindow),
 		Activities: []Activity{Recon}, Contact: "soc@example.com", Notes: strings.Repeat("é", MaxNotes),
 	}
-	g, err := New(draft, now)
+}
+
+func TestGrantCanonicalAndLimits(t *testing.T) {
+	g, err := New(testDraft(), testTime)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,6 +63,11 @@ func TestGrantCanonicalAndLimits(t *testing.T) {
 		func(g *Grant) { g.Constraints.Flags = []ConstraintFlag{NoDoS, NoDoS} },
 		func(g *Grant) { g.Activities = []Activity{"no-such-activity"} },
 		func(g *Grant) { g.Activities = []Activity{Recon, Recon} },
+		func(g *Grant) { g.LogOrigin = "" },
+		func(g *Grant) { g.LogOrigin = "log+1" },
+		func(g *Grant) { g.V = LegacyVersion },
+		func(g *Grant) { g.V = Version + 1 },
+		func(g *Grant) { g.Targets = []Target{{Selector: g.Targets[0].Selector}} },
 	} {
 		invalid := g
 		modify(&invalid)
@@ -156,12 +165,23 @@ func TestBusinessHours(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
-	if c.AllowsTime(start.Add(-time.Second)) || !c.AllowsTime(start) ||
-		c.AllowsTime(start.Add(8*time.Hour)) {
-		t.Fatal("business hours did not apply the local time and half-open boundaries")
+	for at, want := range map[time.Time]bool{
+		start.Add(-time.Second):               false,
+		start:                                 true,
+		start.Add(8 * time.Hour):              false,
+		start.AddDate(0, 0, 3):                true, // a Saturday: the hours apply to every day
+		start.AddDate(0, 6, 0):                false,
+		start.AddDate(0, 6, 0).Add(time.Hour): true,
+	} {
+		if allowed, known := c.AllowsTime(at); allowed != want || !known {
+			t.Errorf("AllowsTime(%v) = %v, %v", at, allowed, known)
+		}
 	}
-	saturday := start.AddDate(0, 0, 3)
-	if saturday.Weekday() != time.Saturday || !c.AllowsTime(saturday) {
-		t.Fatal("business hours did not apply to every calendar day")
+	c.BusinessHours.Timezone = "Europe/Nowhere"
+	if err := c.validate(); err != nil {
+		t.Errorf("a zone that this build lacks makes a signed grant unreadable: %v", err)
+	}
+	if allowed, known := c.AllowsTime(start); allowed || known {
+		t.Error("an unknown time zone allowed a time or passed as known")
 	}
 }

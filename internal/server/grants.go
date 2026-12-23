@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"errors"
+	"math"
 	"net/http"
 	"time"
 
@@ -36,7 +37,7 @@ func (s *Server) createDraft(w http.ResponseWriter, r *http.Request, a actor) {
 	if !readJSON(w, r, &input) {
 		return
 	}
-	body, err := s.saveDraft(r.Context(), a, input)
+	body, err := s.saveDraft(r, a, input)
 	if err != nil {
 		failed(w, r, err)
 		return
@@ -44,7 +45,8 @@ func (s *Server) createDraft(w http.ResponseWriter, r *http.Request, a actor) {
 	writeRaw(w, http.StatusCreated, body)
 }
 
-func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]byte, error) {
+func (s *Server) saveDraft(r *http.Request, a actor, input draftRequest) ([]byte, error) {
+	ctx := r.Context()
 	org, testerID := a.org, a.tester
 	if org == "" {
 		if input.TesterID != "" || !grant.ValidID(input.OrgID) {
@@ -57,8 +59,11 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 		}
 		testerID = input.TesterID
 	}
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	tester, err := s.tester(ctx, testerID)
 	if err != nil {
 		return nil, err
@@ -83,7 +88,7 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 		return nil, err
 	}
 	g, err := grant.New(grant.Grant{
-		OrgID: org, OrgDomains: orgDomains, Tester: tester,
+		LogOrigin: s.cfg.LogOrigin, OrgID: org, OrgDomains: orgDomains, Tester: tester,
 		Targets: input.Targets, Exclusions: input.Exclusions, NotBefore: input.NotBefore,
 		NotAfter: input.NotAfter, Activities: input.Activities, Constraints: input.Constraints,
 		Contact: input.Contact, Notes: input.Notes,
@@ -96,11 +101,11 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 		return nil, err
 	}
 	a.org = org
-	// Sign-up asks for no proof of the key, so drafts that others made under a
-	// tester's key must not stop the organisation from drafting for that tester.
-	keyLimit, orgLimit := maxDraftsPerOrg, maxDraftsPerOrg
+	// The drafts that a tester made must not stop the organisation from drafting
+	// for that tester.
+	accountLimit, keyLimit, orgLimit := math.MaxInt, maxDraftsPerOrg, maxDraftsPerOrg
 	if a.tester != "" {
-		keyLimit, orgLimit = maxDraftsPerTester, maxDraftsByTesters
+		accountLimit, keyLimit, orgLimit = maxDraftsPerTester, maxDraftsPerTester, maxDraftsByTesters
 	}
 	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		if err := s.sweepDrafts(ctx, tx); err != nil {
@@ -113,7 +118,7 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 				WHERE d.org=? AND d.published=0 AND t.public_key=?)<?
 			AND (SELECT count(*) FROM server_drafts WHERE org=? AND published=0)<?`,
 			g.GrantID, org, testerID, body, required, g.NotAfter.Unix(), g.NotAfter.Format(timeFormat), s.now().Unix(),
-			testerID, maxDraftsPerTester, org, tester.PublicKey, keyLimit, org, orgLimit)
+			testerID, accountLimit, org, tester.PublicKey, keyLimit, org, orgLimit)
 		if err := affected(result, err); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return errQuota
@@ -142,8 +147,12 @@ func (s *Server) unissued(ctx context.Context, a actor, id string) (draft, error
 
 func (s *Server) discardDraft(w http.ResponseWriter, r *http.Request, a actor) {
 	ctx := r.Context()
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if err := s.requireSigner(ctx, a); err != nil {
 		failed(w, r, err)
 		return
@@ -168,8 +177,12 @@ func (s *Server) discardDraft(w http.ResponseWriter, r *http.Request, a actor) {
 
 func (s *Server) withdrawApproval(w http.ResponseWriter, r *http.Request, a actor) {
 	ctx := r.Context()
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	d, err := s.unissued(ctx, a, r.PathValue("grant"))
 	if err != nil {
 		failed(w, r, err)
@@ -430,7 +443,7 @@ func (s *Server) signOptions(w http.ResponseWriter, r *http.Request, a actor) {
 		failed(w, r, store.ErrConflict)
 		return
 	}
-	c := ceremony{purpose: signGrant, grantID: d.id, keyID: key.Entry.KeyID, challenge: canon.Sum(d.body)}
+	c := ceremony{purpose: signGrant, grantID: d.id, keyID: key.Entry.KeyID, challenge: sig.PurposeGrant.Challenge(canon.Sum(d.body))}
 	s.sendSignOptions(w, r, a, c, owner)
 }
 
@@ -443,7 +456,8 @@ func (s *Server) pending(ctx context.Context, a actor, id string) (draft, grant.
 	if err != nil {
 		return d, g, err
 	}
-	if !s.now().Before(g.NotAfter) {
+	// A draft of an older format cannot be signed any more: it has to be made again.
+	if g.V != grant.Version || !s.now().Before(g.NotAfter) {
 		return d, g, store.ErrConflict
 	}
 	if _, err := s.getIssued(ctx, d.id, d.org); err == nil {
@@ -477,7 +491,7 @@ func (s *Server) sendSignOptions(w http.ResponseWriter, r *http.Request, a actor
 	writeJSON(w, http.StatusOK, result)
 }
 
-func (s *Server) signatureFor(input signingRequest, owner keyOwner, key store.Key, digest canon.Digest) (sig.Envelope, error) {
+func (s *Server) signatureFor(input signingRequest, owner keyOwner, key store.Key, purpose sig.Purpose, digest canon.Digest) (sig.Envelope, error) {
 	env := input.Signature
 	if env.Alg != key.Entry.Alg || env.KeyID != owner.keyID {
 		return sig.Envelope{}, errInvalid
@@ -486,7 +500,7 @@ func (s *Server) signatureFor(input signingRequest, owner keyOwner, key store.Ke
 		if len(input.CredentialID) == 0 || !authz.Equal(input.CredentialID, owner.credential) {
 			return sig.Envelope{}, errInvalid
 		}
-		if sig.Verify(env, key.Entry.PublicKey, digest, s.webPolicy) == nil {
+		if sig.Verify(env, key.Entry.PublicKey, purpose, digest, s.webPolicy) == nil {
 			return env, nil
 		}
 		normal, err := sig.CanonicalES256Signature(env.Signature)
@@ -497,7 +511,7 @@ func (s *Server) signatureFor(input signingRequest, owner keyOwner, key store.Ke
 	} else if len(input.CredentialID) != 0 {
 		return sig.Envelope{}, errInvalid
 	}
-	if sig.Verify(env, key.Entry.PublicKey, digest, s.webPolicy) != nil {
+	if sig.Verify(env, key.Entry.PublicKey, purpose, digest, s.webPolicy) != nil {
 		return sig.Envelope{}, errInvalid
 	}
 	return env, nil
@@ -577,8 +591,11 @@ func (s *Server) validApprovals(ctx context.Context, d draft) ([]priorApproval, 
 func (s *Server) approve(r *http.Request, a actor, input signingRequest) (approvalResult, error) {
 	var result approvalResult
 	ctx := r.Context()
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		return result, err
+	}
+	defer unlock()
 	d, g, err := s.pending(ctx, a, r.PathValue("grant"))
 	if err != nil {
 		return result, err
@@ -596,13 +613,13 @@ func (s *Server) approve(r *http.Request, a actor, input signingRequest) (approv
 		if err != nil {
 			return result, err
 		}
-		if c.challenge != digest {
+		if c.challenge != sig.PurposeGrant.Challenge(digest) {
 			return result, errForbidden
 		}
 	} else if input.Ceremony != "" {
 		return result, errInvalid
 	}
-	signature, err := s.signatureFor(input, owner, key, digest)
+	signature, err := s.signatureFor(input, owner, key, sig.PurposeGrant, digest)
 	if err != nil {
 		return result, err
 	}
@@ -722,7 +739,18 @@ func (s *Server) revocationOptions(w http.ResponseWriter, r *http.Request, a act
 		failed(w, r, err)
 		return
 	}
-	s.sendSignOptions(w, r, a, ceremony{purpose: revokeGrant, grantID: d.id, keyID: key.Entry.KeyID, challenge: digest, at: at}, owner)
+	s.sendSignOptions(w, r, a, ceremony{purpose: revokeGrant, grantID: d.id, keyID: key.Entry.KeyID,
+		challenge: revocationChallenge(key.Entry.Alg, digest), at: at}, owner)
+}
+
+// revocationChallenge is what the options answer. An authenticator signs the
+// challenge as it is. The holder of a raw key gets the plain revocation digest
+// to compare with their own and signs it for sig.PurposeRevocation.
+func revocationChallenge(alg sig.Algorithm, digest canon.Digest) canon.Digest {
+	if alg == sig.WebAuthn {
+		return sig.PurposeRevocation.Challenge(digest)
+	}
+	return digest
 }
 
 func (s *Server) revokeGrant(w http.ResponseWriter, r *http.Request, a actor) {
@@ -739,8 +767,11 @@ func (s *Server) revokeGrant(w http.ResponseWriter, r *http.Request, a actor) {
 
 func (s *Server) applyRevocation(r *http.Request, a actor, input signingRequest) error {
 	ctx := r.Context()
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	d, err := s.getDraft(ctx, r.PathValue("grant"), a)
 	if err != nil {
 		return err
@@ -761,10 +792,10 @@ func (s *Server) applyRevocation(r *http.Request, a actor, input signingRequest)
 		return err
 	}
 	digest, err := tlog.RevocationDigest(a.org, g.Entry.GrantDigest, c.at)
-	if err != nil || c.challenge != digest || c.at.After(s.now()) {
+	if err != nil || c.challenge != revocationChallenge(key.Entry.Alg, digest) || c.at.After(s.now()) {
 		return errInvalid
 	}
-	signature, err := s.signatureFor(input, owner, key, digest)
+	signature, err := s.signatureFor(input, owner, key, sig.PurposeRevocation, digest)
 	if err != nil {
 		return err
 	}
@@ -813,4 +844,19 @@ func publicAssertion(signature sig.Envelope) bool {
 		}
 	}
 	return true
+}
+
+func (s *Server) grantRoutes() {
+	s.mux.HandleFunc("POST /v1/tester/drafts", s.testerRoute(s.createDraft))
+	s.mux.HandleFunc("POST /v1/org/drafts", s.orgRoute(true, s.createDraft))
+	s.mux.HandleFunc("GET /v1/org/drafts", s.orgRoute(false, s.pendingDrafts))
+	s.mux.HandleFunc("DELETE /v1/org/drafts/{grant}", withoutBody(s.orgRoute(true, s.discardDraft)))
+	s.mux.HandleFunc("DELETE /v1/org/drafts/{grant}/approval", withoutBody(s.orgRoute(true, s.withdrawApproval)))
+	s.mux.HandleFunc("GET /v1/org/grants", s.orgRoute(false, s.issuedGrants))
+	s.mux.HandleFunc("GET /v1/grants/{grant}", s.ownerRoute(false, s.readGrant))
+	s.mux.HandleFunc("GET /v1/grants/{grant}/bundle", s.ownerRoute(false, s.readBundle))
+	s.mux.HandleFunc("POST /v1/org/drafts/{grant}/sign/options", s.orgRoute(true, s.signOptions))
+	s.mux.HandleFunc("POST /v1/org/drafts/{grant}/sign", s.orgRoute(true, s.signDraft))
+	s.mux.HandleFunc("POST /v1/org/grants/{grant}/revoke/options", s.orgRoute(true, s.revocationOptions))
+	s.mux.HandleFunc("POST /v1/org/grants/{grant}/revoke", s.orgRoute(true, s.revokeGrant))
 }

@@ -56,8 +56,51 @@ func TestLimiterRefill(t *testing.T) {
 	if !rate.Allow("a", now.Add(30*time.Second)) || rate.Allow("a", now.Add(30*time.Second)) {
 		t.Fatal("incorrect refill")
 	}
-	if !rate.Allow("c", now.Add(time.Minute)) {
-		t.Fatal("idle bucket did not expire")
+	if !rate.Allow("d", now.Add(2*time.Minute)) || len(rate.buckets) != 1 || rate.order.Len() != 1 {
+		t.Fatalf("idle buckets were kept: %d", len(rate.buckets))
+	}
+}
+
+func TestLimiterWait(t *testing.T) {
+	now := time.Now()
+	for _, test := range []struct {
+		name   string
+		n      int
+		window time.Duration
+		after  time.Duration // since the bucket was emptied
+		want   time.Duration
+	}{
+		{"minute", 2, time.Minute, 0, 30 * time.Second},
+		{"partly refilled", 2, time.Minute, 10 * time.Second, 20 * time.Second},
+		{"hour", 10, time.Hour, 0, 6 * time.Minute},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rate := NewWindowLimiter(test.n, test.window, 2)
+			for range test.n {
+				if ok, wait := rate.AllowWait("a", now); !ok || wait != 0 {
+					t.Fatalf("starting burst: %v, wait %v", ok, wait)
+				}
+			}
+			at := now.Add(test.after)
+			if ok, wait := rate.AllowWait("a", at); ok || wait != test.want {
+				t.Fatalf("empty bucket: %v, wait %v, want %v", ok, wait, test.want)
+			}
+			if rate.Allow("a", at.Add(test.want-time.Millisecond)) || !rate.Allow("a", at.Add(test.want+time.Millisecond)) {
+				t.Fatal("the next token did not arrive at the reported time")
+			}
+		})
+	}
+}
+
+// Abandoned entries of a table that refuses when it is full must make room.
+func TestExpiringRemovesAbandonedEntries(t *testing.T) {
+	now := time.Now()
+	state := NewExpiring[int](1)
+	if !state.Put(Digest(Token()), 1, now, 30*time.Second) || state.Put(Digest(Token()), 2, now, 30*time.Second) {
+		t.Fatal("wrong capacity")
+	}
+	if !state.Put(Digest(Token()), 3, now.Add(time.Minute), 30*time.Second) || state.Len() != 1 {
+		t.Fatal("an expired entry still takes up space")
 	}
 }
 
@@ -85,5 +128,49 @@ func TestExpiringOwnerQuotaAndEviction(t *testing.T) {
 	}
 	if _, ok := small.Get(first, now); ok || small.Len() != 3 {
 		t.Fatal("full table did not evict its oldest entry")
+	}
+}
+
+// A member past its own quota loses its own entry, an organisation past its cap
+// loses its oldest, and neither touches another organisation.
+func TestExpiringMemberAndOrganisationQuotas(t *testing.T) {
+	now := time.Now()
+	state := NewExpiring[string](100)
+	put := func(org, member, name string) {
+		state.PutForAll([]Owner{{org + "/" + member, 2}, {org, 4}}, Digest(name), name, now, time.Minute)
+	}
+	check := func(step string, live, gone []string) {
+		t.Helper()
+		for _, name := range live {
+			if _, ok := state.Get(Digest(name), now); !ok {
+				t.Fatalf("%s: %s was displaced", step, name)
+			}
+		}
+		for _, name := range gone {
+			if _, ok := state.Get(Digest(name), now); ok {
+				t.Fatalf("%s: %s was kept", step, name)
+			}
+		}
+	}
+	put("other", "x", "other-1")
+	put("org", "a", "a-1")
+	put("org", "b", "b-1")
+	put("org", "b", "b-2")
+	put("org", "b", "b-3")
+	check("member quota", []string{"other-1", "a-1", "b-2", "b-3"}, []string{"b-1"})
+	put("org", "c", "c-1")
+	put("org", "c", "c-2")
+	check("organisation cap", []string{"other-1", "b-2", "b-3", "c-1", "c-2"}, []string{"a-1"})
+	for i := range 1000 {
+		put("org", Token(), string(rune(i)))
+	}
+	if check("flood", []string{"other-1"}, []string{"b-2", "c-2"}); state.Len() != 5 {
+		t.Fatalf("%d entries, want the organisation's 4 and 1", state.Len())
+	}
+	// Every charge ends with its entry, or a quota would shrink over time.
+	put("other", "x", "last")
+	state.Put(Digest("sweep"), "", now.Add(time.Minute), time.Minute)
+	if len(state.owners) != 0 || state.Len() != 1 {
+		t.Fatalf("%d owners are still charged", len(state.owners))
 	}
 }

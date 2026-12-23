@@ -1,0 +1,228 @@
+// Package remote asks a Scopex server from outside. It follows no redirects,
+// bounds the time and the size of every answer, and speaks HTTPS, or HTTP to a
+// loopback address only. An answer is data: the caller verifies it.
+package remote
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/grant"
+	"github.com/magrathean-uk/scopex/internal/verify"
+)
+
+const (
+	// RequestTimeout bounds one request, from the name lookup to the last byte.
+	RequestTimeout = 3 * time.Second
+	// MaxOriginBytes bounds the text of an origin.
+	MaxOriginBytes = 2048
+	// RevocationStatusPath is the route for the signed revocation status.
+	RevocationStatusPath = "/v1/revocation-status"
+)
+
+// Every failed call matches exactly one of these with errors.Is.
+var (
+	ErrUnreachable   = errors.New("the server could not be reached or could not answer, check its address and try again")
+	ErrRateLimited   = errors.New("the server takes no more requests from here for now, try again in a minute")
+	ErrRefused       = errors.New("the server refused the request, check that its address is that of a Scopex server")
+	ErrInvalidAnswer = errors.New("the answer of the server is not usable")
+)
+
+// Error adds to the kind of failure what is safe to log. It never holds the
+// path, which can name a grant, the body, or text from the server.
+type Error struct {
+	Kind   error
+	Status int    // the HTTP status, 0 if there was no answer
+	Class  string // the cause in one word, for example "timeout"
+}
+
+func (e *Error) Error() string { return e.Kind.Error() }
+func (e *Error) Unwrap() error { return e.Kind }
+
+// ParseOrigin accepts only an origin and returns its one normal form, with
+// plain HTTP confined to loopback IP addresses.
+func ParseOrigin(raw string) (string, error) {
+	invalid := errors.New("must be an HTTPS origin or a loopback HTTP origin")
+	if len(raw) > MaxOriginBytes || strings.ContainsAny(raw, "?#") {
+		return "", invalid
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil ||
+		u.Opaque != "" || (u.Path != "" && u.Path != "/") || u.RawPath != "" || strings.HasSuffix(u.Host, ":") {
+		return "", invalid
+	}
+	host := u.Hostname()
+	if addr, err := netip.ParseAddr(host); err == nil && addr.Zone() == "" {
+		if u.Scheme == "http" && !addr.IsLoopback() {
+			return "", invalid
+		}
+		host = addr.String()
+	} else {
+		if u.Scheme != "https" || strings.ContainsAny(u.Host, "[]%") {
+			return "", invalid
+		}
+		host, _, err = grant.NormalizeDomain(host)
+		if err != nil {
+			return "", invalid
+		}
+	}
+	port := u.Port()
+	if port != "" {
+		p, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || p == 0 {
+			return "", invalid
+		}
+		port = strconv.FormatUint(p, 10)
+	}
+	if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return u.Scheme + "://" + host, nil
+}
+
+// Client talks to one server.
+type Client struct {
+	origin string
+	client *http.Client
+}
+
+var _ verify.RevocationStatusLookup = (*Client)(nil)
+
+// New makes a client for an origin such as https://scopex.example.test.
+func New(origin string) (*Client, error) {
+	base, err := ParseOrigin(origin)
+	if err != nil {
+		return nil, err
+	}
+	t := &http.Transport{
+		DialContext:            (&net.Dialer{Timeout: RequestTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:    RequestTimeout,
+		ResponseHeaderTimeout:  RequestTimeout,
+		MaxResponseHeaderBytes: 16 << 10,
+		MaxIdleConns:           4,
+		MaxIdleConnsPerHost:    4,
+		MaxConnsPerHost:        8,
+		IdleConnTimeout:        30 * time.Second,
+		ForceAttemptHTTP2:      true,
+		DisableCompression:     true,
+	}
+	return &Client{origin: base, client: &http.Client{
+		Transport: t,
+		Timeout:   RequestTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}}, nil
+}
+
+// Origin returns the server's origin as the caller configured it, in normal form.
+func (c *Client) Origin() string { return c.origin }
+
+// CloseIdleConnections ends connections that are kept for later requests.
+func (c *Client) CloseIdleConnections() { c.client.CloseIdleConnections() }
+
+// Request is one call to the server.
+type Request struct {
+	Method string
+	Path   string
+	Body   []byte // JSON, or nil
+	Token  string // bearer token, or empty
+	Limit  int    // largest accepted answer in bytes
+}
+
+// Do sends a request and returns the body of a 200 answer. A failure is an *Error.
+func (c *Client) Do(ctx context.Context, r Request) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, r.Method, c.origin+r.Path, bytes.NewReader(r.Body))
+	if err != nil {
+		return nil, &Error{Kind: ErrRefused, Class: "request"}
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Cache-Control", "no-cache")
+	if r.Body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if r.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+r.Token)
+	}
+	res, err := c.client.Do(req)
+	if err != nil {
+		return nil, &Error{Kind: ErrUnreachable, Class: errorClass(err)}
+	}
+	defer res.Body.Close()
+	switch {
+	case res.StatusCode == http.StatusOK:
+	case res.StatusCode == http.StatusTooManyRequests:
+		return nil, &Error{Kind: ErrRateLimited, Status: res.StatusCode, Class: "status"}
+	case res.StatusCode >= 500:
+		return nil, &Error{Kind: ErrUnreachable, Status: res.StatusCode, Class: "status"}
+	default:
+		return nil, &Error{Kind: ErrRefused, Status: res.StatusCode, Class: "status"}
+	}
+	if res.ContentLength > int64(r.Limit) {
+		return nil, &Error{Kind: ErrInvalidAnswer, Status: res.StatusCode, Class: "too-large"}
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, int64(r.Limit)+1))
+	if err != nil {
+		return nil, &Error{Kind: ErrUnreachable, Status: res.StatusCode, Class: errorClass(err)}
+	}
+	if len(data) > r.Limit {
+		return nil, &Error{Kind: ErrInvalidAnswer, Status: res.StatusCode, Class: "too-large"}
+	}
+	return data, nil
+}
+
+// errorClass names a cause without quoting the error, which can hold the URL.
+func errorClass(err error) string {
+	var dns *net.DNSError
+	var certificate *tls.CertificateVerificationError
+	var timeout net.Error
+	var connection *net.OpError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.As(err, &dns):
+		return "dns"
+	case errors.As(err, &certificate):
+		return "certificate"
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	case errors.As(err, &connection):
+		return "connection"
+	}
+	return "other"
+}
+
+// LookupRevocations asks for a signed revocation status (docs/WIRE.md, "Signed
+// revocation status"). It only transports the answer: the verifier
+// authenticates it against the pinned log key.
+func (c *Client) LookupRevocations(ctx context.Context, q verify.RevocationQuery) (verify.RevocationStatus, error) {
+	body, err := canon.Marshal(q)
+	if err != nil {
+		return verify.RevocationStatus{}, &Error{Kind: ErrRefused, Class: "request"}
+	}
+	data, err := c.Do(ctx, Request{Method: http.MethodPost, Path: RevocationStatusPath, Body: body, Limit: verify.MaxRevocationStatusBytes})
+	if err != nil {
+		return verify.RevocationStatus{}, err
+	}
+	status, err := verify.DecodeRevocationStatus(data)
+	if err != nil {
+		return verify.RevocationStatus{}, &Error{Kind: ErrInvalidAnswer, Status: http.StatusOK, Class: "invalid-answer"}
+	}
+	return status, nil
+}

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,7 +55,7 @@ func (w workspace) keygen(kind, name string, extra ...string) {
 
 func (w workspace) newGrant(name string, extra ...string) (stderr string) {
 	w.t.Helper()
-	_, stderr = w.run(0, append([]string{"grant", "new", "-org", "demo", "-domains", "example.test",
+	_, stderr = w.run(0, append([]string{"grant", "new", "-origin", testOrigin, "-org", "demo", "-domains", "example.test",
 		"-tester-name", "Example Tester", "-tester-key", w.path("tester.pub"), "-target", "*.example.test",
 		"-activities", "recon", "-contact", "soc@example.test", "-out", w.path(name)}, extra...)...)
 	return stderr
@@ -74,7 +75,7 @@ func newWorkspace(t *testing.T) workspace {
 	w.keygen("signer", "signer")
 	w.keygen("tester", "tester")
 	w.keygen("log", "log", "-origin", testOrigin)
-	w.run(0, "org", "add", "-db", db, "-org", "demo", "-domains", "example.test", "-evidence", w.write("evidence", testEvidence))
+	w.run(0, "org", "add", "-create", "-db", db, "-org", "demo", "-domains", "example.test", "-evidence", w.write("evidence", testEvidence))
 	w.run(0, "key", "add", "-db", db, "-org", "demo", "-key-id", "key-1", "-public", w.path("signer.pub"), "-assurance", "idp-admin")
 	w.run(0, "log", "checkpoint", "-db", db, "-log-key", w.path("log.key"), "-origin", testOrigin, "-out", w.path("old.note"))
 	now := time.Now().UTC()
@@ -158,6 +159,8 @@ func TestVerifyBundleAndLetter(t *testing.T) {
 	t.Cleanup(func() { dnsResolver = system })
 
 	trust := []string{"-log-public-key", w.path("log.pub")}
+	online := append(slices.Clone(trust), "-db", w.path("log.sqlite"), "-log-key", w.path("log.key"))
+	with := func(args []string, more ...string) []string { return append(slices.Clone(args), more...) }
 	twoDaysOn := time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)
 	for _, tc := range []struct {
 		name     string
@@ -168,18 +171,18 @@ func TestVerifyBundleAndLetter(t *testing.T) {
 		stderr   string
 		unwanted string
 	}{
-		{"checks that did not run", trust, nil, 0, "valid\n", "revocation_unchecked, tester_unbound", ""},
-		{"two days old", append(trust, "-at", twoDaysOn), nil, 1, "unverifiable\n", "checkpoint_stale", ""},
-		{"tester proof", append(trust, "-tester-key", w.path("tester.key")), nil, 0, "valid\n", "", "tester_unbound"},
-		{"somebody else", append(trust, "-tester-key", w.path("signer.key")), nil, 1, "invalid\n", "tester_proof_invalid", ""},
-		{"no proof", append(trust, "-require-tester"), nil, 1, "tester-unbound\n", "tester_proof_required", ""},
-		{"signed status", append(trust, "-db", w.path("log.sqlite"), "-log-key", w.path("log.key")), nil, 0, "valid\n", "", "revocation_"},
-		{"unsigned status", append(trust, "-db", w.path("log.sqlite")), nil, 1, "valid-with-warnings\n", "revocation_unverified", ""},
-		{"key not in DNS", append(trust, "-dns-check"), nil, 1, "valid-with-warnings\n", "identity_operator_attested", ""},
-		{"key in DNS", append(trust, "-dns-check"), listed, 0, "valid\n", "", "identity_operator_attested"},
-		{"DNS check off", append(trust, "-dns-check=false"), nil, 0, "valid\n", "identity_operator_attested", ""},
-		{"right origin", append(trust, "-origin", testOrigin), nil, 0, "valid\n", "", ""},
-		{"wrong origin", append(trust, "-origin", localOrigin), nil, 2, "", "--origin differs", ""},
+		{"no revocation source", trust, nil, 1, "valid-with-warnings\n", "revocation_unchecked", ""},
+		{"two days old", with(trust, "-at", twoDaysOn), nil, 1, "unverifiable\n", "checkpoint_stale", ""},
+		{"tester proof", with(online, "-tester-key", w.path("tester.key")), nil, 0, "valid\n", "", "tester_unbound"},
+		{"somebody else", with(trust, "-tester-key", w.path("signer.key")), nil, 1, "invalid\n", "tester_proof_invalid", ""},
+		{"no proof", with(trust, "-require-tester"), nil, 1, "tester-unbound\n", "tester_proof_required", ""},
+		{"signed status", online, nil, 0, "valid\n", "tester_unbound", "revocation_"},
+		{"unsigned status", with(trust, "-db", w.path("log.sqlite")), nil, 1, "valid-with-warnings\n", "revocation_unverified", ""},
+		{"key not in DNS", with(online, "-dns-check"), nil, 1, "valid-with-warnings\n", "identity_operator_attested", ""},
+		{"key in DNS", with(online, "-dns-check"), listed, 0, "valid\n", "", "identity_operator_attested"},
+		{"DNS check off", with(online, "-dns-check=false"), nil, 0, "valid\n", "identity_operator_attested", ""},
+		{"right origin", with(online, "-origin", testOrigin), nil, 0, "valid\n", "", ""},
+		{"wrong origin", with(trust, "-origin", localOrigin), nil, 2, "", "--origin differs", ""},
 		{"damaged key", []string{"-log-public-key", damaged}, nil, 2, "", "usable log public key", ""},
 		{"private key as public", []string{"-log-public-key", w.path("log.key")}, nil, 2, "", "usable log public key", ""},
 		{"another key of that name", []string{"-log-public-key", w.path("same-name.pub")}, nil, 1, "invalid\n", "checkpoint_invalid", ""},
@@ -301,15 +304,24 @@ func TestDatabaseCreationIsVisible(t *testing.T) {
 	w := workspace{t: t, dir: t.TempDir()}
 	db := w.path("log.sqlite")
 	w.keygen("log", "log")
+	add := []string{"org", "add", "-db", db, "-evidence", w.write("evidence", testEvidence)}
+	first := []string{"-org", "demo", "-domains", "example.test"}
 	w.run(2, "log", "checkpoint", "-db", db, "-log-key", w.path("log.key"))
-	if !available(db) {
-		t.Fatal("log checkpoint created a database")
+	w.run(2, append(add, first...)...)
+	files, err := os.ReadDir(w.dir)
+	if err != nil {
+		t.Fatal(err)
 	}
-	add := []string{"org", "add", "-db", db, "-domains", "example.test", "-evidence", w.write("evidence", testEvidence), "-org"}
-	if _, errOut := w.run(0, append(add, "demo")...); errOut != "new database created: "+db+"\n" {
+	if !available(db) || len(files) != 3 {
+		t.Fatalf("a command without -create left something behind: %v", files)
+	}
+	const created = "new database created: "
+	if _, errOut := w.run(0, append(append(add, "-create"), first...)...); !strings.HasPrefix(errOut, created+db+"\n") {
 		t.Errorf("first organisation: stderr %q", errOut)
 	}
-	if _, errOut := w.run(0, append(add, "other")...); errOut != "" {
+	second := []string{"-org", "other", "-domains", "other.test"}
+	w.run(2, append(append(add, "-create"), second...)...)
+	if _, errOut := w.run(0, append(add, second...)...); strings.Contains(errOut, created) || !strings.Contains(errOut, "log checkpoint") {
 		t.Errorf("second organisation: stderr %q", errOut)
 	}
 }

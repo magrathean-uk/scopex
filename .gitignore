@@ -13,7 +13,8 @@
 *.scopexd-lease*
 *.anchor-state.json
 *.anchor-progress
-scopex-monitor.json
+*.sqlite.head
+scopex-monitor*.json*
 # Fuzzing output: a failing input can be a working forgery
 **/testdata/fuzz/
 crash-*

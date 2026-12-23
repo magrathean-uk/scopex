@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +17,9 @@ import (
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/sfnt"
+	"golang.org/x/image/math/fixed"
 	"golang.org/x/mod/sumdb/note"
 
 	"github.com/magrathean-uk/scopex/internal/bundle"
@@ -116,8 +122,48 @@ func replaceAttachment(t *testing.T, doc *model.Context, tree types.Dict, wire [
 	spec["EF"] = types.Dict{"F": *ref, "UF": *ref}
 }
 
+// annotate puts a second way to the attachment on the first page.
+func annotate(t *testing.T, doc *model.Context, catalog, tree types.Dict) *types.IndirectRef {
+	t.Helper()
+	pages, err := doc.DereferenceDict(catalog["Pages"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := doc.DereferenceDict(pages["Kids"].(types.Array)[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap := types.StreamDict{
+		Dict: types.Dict{"Type": types.Name("XObject"), "Subtype": types.Name("Form"),
+			"BBox": types.Array{types.Integer(0), types.Integer(0), types.Integer(20), types.Integer(20)}},
+		Content: []byte("0 0 20 20 re S"),
+	}
+	if err := ap.Encode(); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := doc.IndRefForNewObject(ap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	annotation, err := doc.IndRefForNewObject(types.Dict{
+		"Type": types.Name("Annot"), "Subtype": types.Name("FileAttachment"), "FS": tree["Names"].(types.Array)[1],
+		"Rect": types.Array{types.Integer(40), types.Integer(40), types.Integer(60), types.Integer(60)},
+		"AP":   types.Dict{"N": *ref},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page["Annots"] = types.Array{*annotation}
+	return annotation
+}
+
 func TestHostileCarriers(t *testing.T) {
 	_, pdf, _ := fixture(t)
+	reasons := map[string]error{
+		"missing": errAttachment, "two attachments": errAttachment, "file annotation": errAttachment, "file annotation as Info": errAttachment,
+		"object limit": errPDF, "wrong attachment name": errAttachment,
+		"oversized after decompression": errBundleSize, "three pages": errPages,
+	}
 	for name, change := range map[string]func(*model.Context, types.Dict, types.Dict){
 		"missing": func(_ *model.Context, catalog, _ types.Dict) {
 			delete(catalog, "AF")
@@ -136,31 +182,10 @@ func TestHostileCarriers(t *testing.T) {
 			tree["Names"] = append(tree["Names"].(types.Array), name, *file)
 		},
 		"file annotation": func(doc *model.Context, catalog, tree types.Dict) {
-			pages, err := doc.DereferenceDict(catalog["Pages"])
-			if err != nil {
-				t.Fatal(err)
-			}
-			page, err := doc.DereferenceDict(pages["Kids"].(types.Array)[0])
-			if err != nil {
-				t.Fatal(err)
-			}
-			ap := types.StreamDict{
-				Dict: types.Dict{"Type": types.Name("XObject"), "Subtype": types.Name("Form"),
-					"BBox": types.Array{types.Integer(0), types.Integer(0), types.Integer(20), types.Integer(20)}},
-				Content: []byte("0 0 20 20 re S"),
-			}
-			if err := ap.Encode(); err != nil {
-				t.Fatal(err)
-			}
-			ref, err := doc.IndRefForNewObject(ap)
-			if err != nil {
-				t.Fatal(err)
-			}
-			page["Annots"] = types.Array{types.Dict{
-				"Type": types.Name("Annot"), "Subtype": types.Name("FileAttachment"), "FS": tree["Names"].(types.Array)[1],
-				"Rect": types.Array{types.Integer(40), types.Integer(40), types.Integer(60), types.Integer(60)},
-				"AP":   types.Dict{"N": *ref},
-			}}
+			annotate(t, doc, catalog, tree)
+		},
+		"file annotation as Info": func(doc *model.Context, catalog, tree types.Dict) {
+			doc.Info = annotate(t, doc, catalog, tree)
 		},
 		"object limit": func(doc *model.Context, catalog, _ types.Dict) {
 			refs := make(types.Array, 0, maxObjects)
@@ -179,7 +204,7 @@ func TestHostileCarriers(t *testing.T) {
 		"oversized after decompression": func(doc *model.Context, _ types.Dict, tree types.Dict) {
 			replaceAttachment(t, doc, tree, bytes.Repeat([]byte{'.'}, MaxBundleBytes+1))
 		},
-		"false page count": func(doc *model.Context, catalog, _ types.Dict) {
+		"three pages": func(doc *model.Context, catalog, _ types.Dict) {
 			tree, err := doc.DereferenceDict(catalog["Pages"])
 			if err != nil {
 				t.Fatal(err)
@@ -189,23 +214,195 @@ func TestHostileCarriers(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Extract(t.Context(), rewrite(t, pdf, change)); err == nil {
-				t.Fatal("accepted hostile PDF")
+			if _, err := Extract(t.Context(), rewrite(t, pdf, change)); err != reasons[name] {
+				t.Fatalf("got %v, want %v", err, reasons[name])
 			}
 		})
 	}
-	fabricated := pdfTrailer.ReplaceAll(bytes.TrimSpace(pdf), []byte("\nstartxref\n1\n%%EOF"))
-	for name, data := range map[string][]byte{
-		"truncated":                  pdf[:len(pdf)-10],
-		"truncated with forged xref": append(bytes.Clone(pdf[:len(pdf)/2]), []byte("\nstartxref\n1\n%%EOF")...),
-		"forged xref offset":         fabricated,
-		"oversized":                  make([]byte, MaxPDFBytes+1),
+	oneOfTwoPages := bytes.Replace(pdf, []byte("/Count 1/"), []byte("/Count 2/"), 1)
+	if bytes.Equal(oneOfTwoPages, pdf) {
+		t.Fatal("failed to change the page count")
+	}
+	for name, tc := range map[string]struct {
+		data []byte
+		want error
+	}{
+		"truncated":        {pdf[:len(pdf)-10], errPDF},
+		"false page count": {oneOfTwoPages, errPages},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Extract(t.Context(), data); err == nil {
-				t.Fatal("accepted hostile PDF")
+			if _, err := Extract(t.Context(), tc.data); err != tc.want {
+				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 		})
+	}
+	if _, err := Extract(t.Context(), make([]byte, MaxPDFBytes+1)); err == nil {
+		t.Fatal("accepted an oversized PDF")
+	}
+}
+
+// startxref returns the file up to its last startxref, then the given bytes and
+// a startxref that points at the first of them.
+func startxref(t *testing.T, pdf, inserted []byte, from int) []byte {
+	t.Helper()
+	end := bytes.LastIndex(pdf, []byte("startxref"))
+	if from < 0 || end < from {
+		t.Fatalf("cannot place an offset: from %d, startxref at %d", from, end)
+	}
+	changed := append(bytes.Clone(pdf[:from]), inserted...)
+	changed = append(changed, pdf[from:end]...)
+	return fmt.Appendf(changed, "startxref\n%d\n%%%%EOF\n", from)
+}
+
+func TestForgedXrefOffset(t *testing.T) {
+	_, pdf, _ := fixture(t)
+	const inStream = "xref\n0 1\n0000000000 65535 f \ntrailer\n<</Size 1>>\n"
+	withStream := rewrite(t, pdf, func(doc *model.Context, catalog, _ types.Dict) {
+		sd := types.StreamDict{Dict: types.NewDict(), Content: []byte("text\n" + inStream)}
+		if err := sd.Encode(); err != nil {
+			t.Fatal(err)
+		}
+		ref, err := doc.IndRefForNewObject(sd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		catalog["ExampleStream"] = *ref
+	})
+	table := bytes.LastIndex(pdf, []byte("\nxref")) + 1
+	if _, err := Extract(t.Context(), startxref(t, pdf, nil, table)); err != nil {
+		t.Fatalf("the genuine offset is refused: %v", err)
+	}
+	for _, tc := range []struct {
+		name     string
+		data     []byte
+		parsed   bool  // The offset passes for a cross-reference section, so the parser runs.
+		repaired error // What the parser then says, if this case is about that.
+	}{
+		{"inside the header", startxref(t, pdf, nil, 1), false, nil},
+		{"ordinary data", startxref(t, pdf, nil, bytes.Index(pdf, []byte("/Type/Catalog"))), false, nil},
+		{"text inside a stream", startxref(t, withStream, nil, bytes.Index(withStream, []byte(inStream))), true, nil},
+		{"another object", startxref(t, pdf, nil, bytes.Index(pdf, []byte("\n2 0 obj"))+1), true, errRepair},
+		{"object header before the table", startxref(t, pdf, []byte("99 0 obj\n"), table), true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Extract(t.Context(), tc.data); err != errPDF {
+				t.Fatalf("got %v, want %v", err, errPDF)
+			}
+			match := pdfTrailer.FindSubmatch(bytes.TrimSpace(tc.data))
+			if match == nil {
+				t.Fatal("the file has no startxref")
+			}
+			offset, err := strconv.Atoi(string(match[1]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if at := tc.data[offset:]; (isXrefTable(at) || xrefStream.Match(at)) != tc.parsed {
+				t.Fatalf("the case does not reach the check it is about: %q", at[:20])
+			}
+			if tc.repaired != nil {
+				if _, err := parse(t.Context(), tc.data); !errors.Is(err, tc.repaired) {
+					t.Fatalf("parser: got %v, want %v", err, tc.repaired)
+				}
+			}
+		})
+	}
+}
+
+// Many lines that end in "obj" keep the parser's repair busy for minutes, and
+// it does not look at the context.
+func TestExtractDoesNotRepair(t *testing.T) {
+	hostile := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte("1 0 obj\n"), 300_000)...)
+	hostile = append(hostile, "startxref\n9\n%%EOF\n"...)
+	done := make(chan error, 1)
+	go func() {
+		_, err := Extract(context.Background(), hostile)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != errPDF {
+			t.Fatalf("got %v, want %v", err, errPDF)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("still busy after 10 seconds")
+	}
+}
+
+func TestExtractStopsWithItsContext(t *testing.T) {
+	_, pdf, _ := fixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	r := &carrierReader{ctx: ctx, pdf: bytes.NewReader(pdf)}
+	if _, err := r.Read(make([]byte, 8)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if _, err := r.Read(make([]byte, 8)); err != context.Canceled {
+		t.Errorf("read after the end of the context: %v", err)
+	}
+	if _, err := r.Seek(9, io.SeekStart); err != context.Canceled {
+		t.Errorf("seek after the end of the context: %v", err)
+	}
+	if _, err := Extract(ctx, pdf); err != context.Canceled {
+		t.Errorf("Extract after the end of its context: %v", err)
+	}
+}
+
+func TestLetterEmbedsAFontWhereNeeded(t *testing.T) {
+	wire, pdf, _ := fixture(t)
+	if bytes.Contains(pdf, []byte("/FontFile2")) {
+		t.Error("a letter in Western European characters carries a font")
+	}
+	b, err := bundle.Decode(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Grant.Tester.Name = "\u0141ukasz \u0418\u0432\u0430\u043d\u043e\u0432"
+	if wire, err = b.Canonical(); err != nil {
+		t.Fatal(err)
+	}
+	if pdf, err = Build(t.Context(), wire, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Extract(t.Context(), pdf); err != nil || !bytes.Equal(got, wire) {
+		t.Fatalf("letter with an embedded font: %v, bytes match %t", err, bytes.Equal(got, wire))
+	}
+	first := glyph('\u0141')
+	drawn := fmt.Sprintf(" /Unicode 10 Tf <%04x> Tj /Body 10 Tf <%x> Tj", first, "ukasz ")
+	if first == 0 || !bytes.Contains(pdf, []byte(drawn)) || !bytes.Contains(pdf, []byte("/FontFile2")) {
+		t.Errorf("the page does not draw the name with the embedded font: %q", drawn)
+	}
+	if m := toUnicodeMap([]rune{'\u0141'}); !bytes.Contains(m, fmt.Appendf(nil, "<%04X> <0141>", first)) {
+		t.Errorf("the character cannot be copied from the page: %s", m)
+	}
+	// Every glyph must be as wide as one column of Courier.
+	advance, err := unicodeFont().GlyphAdvance(nil, sfnt.GlyphIndex(first), fixed.I(1000), font.HintingNone)
+	if err != nil || advance.Round() != 600 {
+		t.Errorf("advance %v, want 600: %v", advance, err)
+	}
+}
+
+func TestBuildAddresses(t *testing.T) {
+	wire, _, _ := fixture(t)
+	shown := func(pdf []byte, text string) bool { return bytes.Contains(pdf, fmt.Appendf(nil, "%x", text)) }
+	pdf, err := BuildWithServer(t.Context(), wire, "https://scopex.example.test/", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !shown(pdf, "https://scopex.example.test") || shown(pdf, "Verify URL") {
+		t.Error("the letter must name the server and no page to check it on")
+	}
+	pdf, err = BuildWithServer(t.Context(), wire, "https://scopex.example.test", "https://check.example.test/letter")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !shown(pdf, "https://check.example.test/letter") {
+		t.Error("the letter does not name the given verification page")
+	}
+	for _, server := range []string{"http://scopex.example.test", "https://scopex.example.test/path", "https://user@scopex.example.test",
+		"https://scopex.example.test?q", "scopex.example.test", "https://" + strings.Repeat("s", maxServerURL)} {
+		if _, err := BuildWithServer(t.Context(), wire, server, ""); err == nil {
+			t.Errorf("accepted the server address %q", server)
+		}
 	}
 }
 
@@ -221,8 +418,9 @@ func TestOnlyTheBundleIsVerified(t *testing.T) {
 		return verify.VerifyBytes(t.Context(), data, "test.example.test", at, policy, nil)
 	}
 	initial := check(pdf)
-	if initial.Status != verify.Valid {
-		t.Fatalf("expected valid fixture: %+v", initial)
+	// Authentic, but nobody was asked about a revocation.
+	if initial.Status != verify.ValidWithWarnings {
+		t.Fatalf("expected an authentic fixture: %+v", initial)
 	}
 
 	tampered := bytes.Replace(wire, []byte("<fixture>"), []byte("<changed>"), 1)
@@ -269,7 +467,7 @@ func TestLongLetterAndCompressedXref(t *testing.T) {
 		})
 	}
 	address := "https://scopex.example.test/verify"
-	pages := letter(b, address)
+	pages := letter(b, "", address)
 	if len(pages) != 2 || len(pages[0]) > linesPerPage || len(pages[1]) > linesPerPage {
 		t.Fatalf("letter pagination: %d pages", len(pages))
 	}
@@ -309,7 +507,7 @@ func TestLetterStatesBasisAndStatuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	var text []string
-	for _, page := range letter(b, "") {
+	for _, page := range letter(b, "", "") {
 		for _, line := range page {
 			text = append(text, line.text)
 		}

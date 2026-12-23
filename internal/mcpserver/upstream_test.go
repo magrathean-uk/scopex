@@ -22,6 +22,9 @@ import (
 	"golang.org/x/mod/sumdb/note"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/evidence"
+	"github.com/magrathean-uk/scopex/internal/remote"
+	"github.com/magrathean-uk/scopex/internal/tlog"
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
@@ -34,6 +37,50 @@ const (
 	statusFailing
 	statusForged
 )
+
+// countedKeys is a DNS check that finds every key.
+type countedKeys struct {
+	listedKeys
+	calls atomic.Int64
+}
+
+func (k *countedKeys) VerifyKeys(ctx context.Context, org tlog.Entry, keys []canon.Digest) verify.KeyIdentityResult {
+	k.calls.Add(1)
+	return k.listedKeys.VerifyKeys(ctx, org, keys)
+}
+
+// signedByOther signs a status again with another key for the same origin: a
+// well-formed answer that the pinned key did not sign.
+func signedByOther(t *testing.T, status verify.RevocationStatus, q verify.RevocationQuery, verifierKey string) verify.RevocationStatus {
+	t.Helper()
+	private, _, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{9}, 32)), testOrigin)
+	if err != nil {
+		t.Error(err)
+	}
+	signer, err := note.NewSigner(private)
+	if err != nil {
+		t.Error(err)
+	}
+	sign := func(text string) string {
+		signed, err := note.Sign(&note.Note{Text: text}, signer)
+		if err != nil {
+			t.Error(err)
+		}
+		return string(signed)
+	}
+	head, err := tlog.VerifyCheckpoint([]byte(status.Checkpoint), testOrigin, verifierKey)
+	if err != nil {
+		t.Error(err)
+	}
+	text, _, _ := strings.Cut(status.Checkpoint, "\n\n")
+	status.Checkpoint = sign(text + "\n")
+	absence, err := verify.AbsenceNote(status.Checkpoint, head.Size, q, true, q.SignerKeyIDs)
+	if err != nil {
+		t.Error(err)
+	}
+	status.NotRevoked = sign(absence)
+	return status
+}
 
 // TestLiveScopexProtocol drives the MCP client against a protocol fixture of
 // POST /v1/revocation-status (docs/WIRE.md, "Signed revocation status") backed
@@ -49,17 +96,14 @@ func TestLiveScopexProtocol(t *testing.T) {
 	}
 	tester := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{3}, ed25519.SeedSize))
 	token := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
-	live := verify.StoreRevocations{Store: f.db, LogOrigin: testOrigin, LogSignerKey: f.logKey, Now: func() time.Time { return testTime }}
-	// Same origin, different key: a well-formed answer the pinned key did not sign.
-	forgedSigner, _, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{9}, 32)), testOrigin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	forged := verify.StoreRevocations{Store: f.db, LogOrigin: testOrigin, LogSignerKey: forgedSigner, Now: func() time.Time { return testTime }}
+	live := evidence.Revocations{Store: f.db, Signer: f.log, Now: func() time.Time { return testTime }}
 	var proofCount, statusChecks atomic.Int64
+	var nonceStatus, nonceExpiry atomic.Int64
+	nonceExpiry.Store(int64(5 * time.Minute))
+	var audience string
 	var mode atomic.Int32
 	var refuseProof atomic.Bool
-	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		wantsAuth := strings.HasSuffix(r.URL.Path, "/bundle")
 		if wantsAuth && r.Header.Get("Authorization") != "Bearer "+token || !wantsAuth && r.Header.Get("Authorization") != "" {
@@ -70,7 +114,7 @@ func TestLiveScopexProtocol(t *testing.T) {
 		case "GET /v1/grants/" + b.Grant.GrantID + "/bundle", "GET /v1/grants/BAAAAAAAAAAAAAAAAAAAAAAAAA/bundle":
 			// The second route deliberately returns a bundle for a different ID.
 			w.Write(wire)
-		case "POST " + revocationStatusPath:
+		case "POST " + remote.RevocationStatusPath:
 			statusChecks.Add(1)
 			data, _ := io.ReadAll(r.Body)
 			q, err := verify.DecodeRevocationQuery(data)
@@ -78,11 +122,7 @@ func TestLiveScopexProtocol(t *testing.T) {
 				http.Error(w, "bad query", 400)
 				return
 			}
-			source := live
-			if statusMode(mode.Load()) == statusForged {
-				source = forged
-			}
-			status, err := source.LookupRevocations(r.Context(), q)
+			status, err := live.LookupRevocations(r.Context(), q)
 			if err != nil {
 				http.Error(w, "lookup failed", 500)
 				return
@@ -90,6 +130,8 @@ func TestLiveScopexProtocol(t *testing.T) {
 			switch statusMode(mode.Load()) {
 			case statusUnsigned:
 				status.NotRevoked = ""
+			case statusForged:
+				status = signedByOther(t, status, q, policy.LogVerifierKey)
 			case statusLegacy:
 				fmt.Fprint(w, `{"revoked_at":null}`)
 				return
@@ -100,7 +142,11 @@ func TestLiveScopexProtocol(t *testing.T) {
 			out, _ := canon.Marshal(status)
 			w.Write(out)
 		case "GET /v1/verify/nonce":
-			json.NewEncoder(w).Encode(map[string]any{"nonce": nonce[:], "expires_at": testTime.Add(5 * time.Minute)})
+			if code := nonceStatus.Load(); code != 0 {
+				http.Error(w, "no nonce", int(code))
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"nonce": nonce[:], "expires_at": testTime.Add(time.Duration(nonceExpiry.Load()))})
 		case "POST /v1/verify":
 			var received struct {
 				Bundle jsontext.Value `json:"bundle"`
@@ -111,11 +157,13 @@ func TestLiveScopexProtocol(t *testing.T) {
 				} `json:"tester_proof"`
 			}
 			var data json.RawMessage
+			// The proof counts only for this server, this grant and this target.
 			if err := json.NewDecoder(r.Body).Decode(&data); err != nil ||
 				canon.Decode(data, &received) != nil || (received.Target != testTarget && received.Target != "https://ok.example.test/status") ||
 				!bytes.Equal(received.Bundle, bytes.TrimSpace(wire)) ||
 				!bytes.Equal(received.Proof.Nonce, nonce[:]) ||
-				!ed25519.Verify(b.Grant.Tester.PublicKey, verify.TesterMessage(nonce), received.Proof.Signature) {
+				!verify.VerifyTesterProof(b.Grant.Tester.PublicKey, verify.TesterProof{ExpectedNonce: nonce, Audience: audience,
+					Signature: received.Proof.Signature}, f.digest, received.Target) {
 				http.Error(w, "invalid proof", 400)
 				return
 			}
@@ -129,26 +177,29 @@ func TestLiveScopexProtocol(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	t.Cleanup(remote.Close)
+	t.Cleanup(server.Close)
+	audience = server.URL
 
+	keys := &countedKeys{}
+	policy.KeyIdentity = keys
 	policy.RequireTester = true // The command's default whenever a server URL is configured.
-	s := openService(t, Config{Root: t.TempDir(), Policy: policy, TesterKey: tester, ServerURL: remote.URL, ServerToken: token})
+	s := openService(t, Config{Root: t.TempDir(), Policy: policy, TesterKey: tester, ServerURL: server.URL, ServerToken: token})
 	http := httptest.NewServer(s.HTTPHandler())
 	t.Cleanup(http.Close)
 	session := connect(t, &mcp.StreamableClientTransport{Endpoint: http.URL + "/mcp"})
-	byID := map[string]any{"grant_id": b.Grant.GrantID, "server_url": remote.URL, "target": testTarget, "activity": "recon"}
+	byID := map[string]any{"grant_id": b.Grant.GrantID, "server_url": server.URL, "target": testTarget, "activity": "recon"}
 
 	// A signed, verified status renews freshness and authorises with a bound tester.
 	out := call(t, session, "check_target", byID)
 	assertStatus(t, out, verify.Valid, "")
-	if out["tester_bound"] != true || out["in_scope"] != true || proofCount.Load() != 1 || statusChecks.Load() != 1 {
-		t.Fatalf("signed status did not authorise a bound tester once: %+v (status checks %d)", out, statusChecks.Load())
+	if out["tester_bound"] != true || out["in_scope"] != true || proofCount.Load() != 1 || statusChecks.Load() != 1 || keys.calls.Load() != 1 {
+		t.Fatalf("signed status did not authorise a bound tester once: %+v (status checks %d, DNS checks %d)", out, statusChecks.Load(), keys.calls.Load())
 	}
 	if slices.Contains(out["reason_codes"].([]any), any(string(verify.RevocationUnchecked))) {
 		t.Fatal("reported offline revocation while online")
 	}
 
-	// F4: unsigned, legacy, failing or wrongly signed answers are reported and never in scope.
+	// Unsigned, legacy, failing or wrongly signed answers are reported and never in scope.
 	for _, m := range []statusMode{statusUnsigned, statusLegacy, statusFailing, statusForged} {
 		mode.Store(int32(m))
 		out = call(t, session, "check_target", byID)
@@ -159,13 +210,43 @@ func TestLiveScopexProtocol(t *testing.T) {
 	}
 	mode.Store(int32(statusSigned))
 
-	// F6: a refused proof under require-tester is tester-unbound and not in scope.
-	refuseProof.Store(true)
-	out = call(t, session, "check_target", byID)
-	assertStatus(t, out, verify.TesterNotBound, verify.TesterProofRequired)
-	if out["tester_bound"] != false || out["in_scope"] != false {
-		t.Fatal("reported binding after the server refused the proof")
+	// Without a proof nothing is in scope, and the result says why there is none.
+	for name, tc := range map[string]struct {
+		status  int
+		expiry  time.Duration
+		refused bool
+		cause   verify.Reason
+	}{
+		"rate limit":        {status: 429, cause: testerProofRateLimited},
+		"server down":       {status: 503, cause: testerProofUnavailable},
+		"no such route":     {status: 404, cause: testerProofRefused},
+		"refused proof":     {expiry: 5 * time.Minute, refused: true, cause: testerProofRefused},
+		"server clock fast": {expiry: 10*time.Minute + time.Second, cause: testerProofClock},
+		"server clock slow": {expiry: 0, cause: testerProofClock},
+		"four minutes fast": {expiry: 9 * time.Minute},
+		"four minutes slow": {expiry: time.Minute},
+	} {
+		nonceStatus.Store(int64(tc.status))
+		nonceExpiry.Store(int64(tc.expiry))
+		refuseProof.Store(tc.refused)
+		out = call(t, session, "check_target", byID)
+		if err := validateOutput(t, resolveSchema(t, outputSchema(true, false)), out); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if tc.cause == "" {
+			if out["in_scope"] != true || out["tester_bound"] != true {
+				t.Fatalf("%s: a small clock difference denied: %+v", name, out)
+			}
+			continue
+		}
+		assertStatus(t, out, verify.TesterNotBound, verify.TesterProofRequired)
+		assertStatus(t, out, verify.TesterNotBound, tc.cause)
+		if out["tester_bound"] != false || out["in_scope"] != false {
+			t.Fatalf("%s: authorised without a proof: %+v", name, out)
+		}
 	}
+	nonceStatus.Store(0)
+	nonceExpiry.Store(int64(5 * time.Minute))
 	refuseProof.Store(false)
 
 	// The fixture refuses the proof if the query of a URL target reaches it.
@@ -176,7 +257,7 @@ func TestLiveScopexProtocol(t *testing.T) {
 		t.Fatalf("a URL target with a query was not authorised: %+v", out)
 	}
 
-	mismatch := call(t, session, "verify_authorisation", map[string]any{"grant_id": "BAAAAAAAAAAAAAAAAAAAAAAAAA", "server_url": remote.URL, "target": testTarget})
+	mismatch := call(t, session, "verify_authorisation", map[string]any{"grant_id": "BAAAAAAAAAAAAAAAAAAAAAAAAA", "server_url": server.URL, "target": testTarget})
 	assertStatus(t, mismatch, verify.Invalid, grantIDMismatch)
 	mismatch = call(t, session, "verify_authorisation", map[string]any{"grant_id": b.Grant.GrantID, "server_url": "https://wrong.example.test", "target": testTarget})
 	assertStatus(t, mismatch, verify.Unverifiable, serverMismatch)
@@ -188,64 +269,5 @@ func TestLiveScopexProtocol(t *testing.T) {
 	assertStatus(t, out, verify.Revoked, verify.GrantRevoked)
 	if out["in_scope"] != false || out["tester_bound"] != false || proofCount.Load() != before {
 		t.Fatal("revoked verification requested tester proof or authorised the target")
-	}
-}
-
-func TestUpstreamBounds(t *testing.T) {
-	var otherCalls atomic.Int64
-	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		otherCalls.Add(1)
-	}))
-	t.Cleanup(other.Close)
-	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/redirect":
-			http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
-		case "/large":
-			w.(http.Flusher).Flush()
-			fmt.Fprint(w, strings.Repeat("x", 1025))
-		case "/slow":
-			<-r.Context().Done()
-		}
-	}))
-	t.Cleanup(remote.Close)
-	u, err := newUpstream(remote.URL, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(u.client.CloseIdleConnections)
-	for _, route := range []string{"/redirect", "/large"} {
-		if _, err := u.request(t.Context(), http.MethodGet, route, route, nil, 1024, false); err == nil {
-			t.Fatalf("accepted an unbounded or redirected response: %s", route)
-		}
-	}
-	if otherCalls.Load() != 0 {
-		t.Fatal("followed an upstream redirect")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-	if _, err := u.request(ctx, http.MethodGet, "/slow", "/slow", nil, 1024, false); err == nil {
-		t.Fatal("accepted a request which exceeded its deadline")
-	}
-}
-
-func TestOriginPin(t *testing.T) {
-	for _, raw := range []string{
-		"http://example.test", "http://localhost", "https://example.test/extra", "https://example.test/?",
-		"https://example.test/#", "https://user@example.test", "file:///etc/passwd", "http://127.0.0.1:0",
-		"https://example.test:bad", "https://example.test%2etest", "http://[::1%25eth0]",
-	} {
-		if _, err := origin(raw); err == nil {
-			t.Errorf("accepted invalid origin %q", raw)
-		}
-	}
-	for raw, expected := range map[string]string{
-		"https://Example.TEST.:443/": "https://example.test",
-		"http://127.0.0.1:8080":      "http://127.0.0.1:8080",
-		"http://[::1]:8080":          "http://[::1]:8080",
-	} {
-		if actual, err := origin(raw); err != nil || actual != expected {
-			t.Errorf("origin %q yielded %q, %v", raw, actual, err)
-		}
 	}
 }

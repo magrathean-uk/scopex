@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,7 +43,7 @@ func TestBuiltTransports(t *testing.T) {
 				if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				addr := startLocal(t, binary, append(args, "--http", "127.0.0.1:0", "--http-token-file", tokenPath), func(line string) string {
+				addr, _ := startLocal(t, binary, append(args, "--http", "127.0.0.1:0", "--http-token-file", tokenPath), func(line string) string {
 					return strings.TrimPrefix(line, "scopex-mcp listening on ")
 				})
 				transport = &mcp.StreamableClientTransport{Endpoint: "http://" + addr + "/mcp", HTTPClient: &http.Client{Transport: bearer(token)}}
@@ -49,13 +51,20 @@ func TestBuiltTransports(t *testing.T) {
 			session := connect(t, transport)
 			in := map[string]any{"path": "letter.pdf", "target": e2eTarget}
 			out := call(t, session, "verify_authorisation", in)
-			assertStatus(t, out, verify.Valid, verify.RevocationUnchecked)
+			assertStatus(t, out, verify.ValidWithWarnings, verify.RevocationUnchecked)
 			if out["tester_bound"] != false || out["checkpoint_age_seconds"] == nil {
 				t.Fatal("offline result did not report age and an unbound tester")
 			}
 			assertTextIsolation(t, out, e2eMarker, e2eNotes)
 
-			in["target"], in["activity"] = "https://skip.example.test/private/item", "recon"
+			in["activity"] = "recon"
+			out = call(t, session, "check_target", in)
+			assertStatus(t, out, verify.ValidWithWarnings, verify.RevocationUnchecked)
+			if out["in_scope"] != false {
+				t.Fatal("a target was in scope although nobody checked revocation")
+			}
+
+			in["target"] = "https://skip.example.test/private/item"
 			out = call(t, session, "check_target", in)
 			assertStatus(t, out, verify.TargetNotInScope, verify.TargetExcluded)
 			if out["in_scope"] != false {
@@ -81,9 +90,19 @@ func TestBuiltScopexd(t *testing.T) {
 	if binary == "" || scopexd == "" || root == "" {
 		t.Skip("requires a built scopexd via scripts/e2e-pdf-mcp.sh")
 	}
+	// The tester proof names the server's public origin, so the port has to be
+	// known before the server starts.
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listen := free.Addr().String()
+	if err := free.Close(); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(t.TempDir(), "scopexd.json")
 	cfg, err := json.Marshal(map[string]any{
-		"listen": "127.0.0.1:0", "public_origin": "http://127.0.0.1:1",
+		"listen": listen, "public_origin": "http://" + listen,
 		"database": filepath.Join(root, "state.sqlite"), "log_origin": "scopex-local",
 		"log_key_file": filepath.Join(root, "log.key"), "allow_test_oidc": true,
 	})
@@ -93,7 +112,7 @@ func TestBuiltScopexd(t *testing.T) {
 	if err := os.WriteFile(path, cfg, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	addr := startLocal(t, scopexd, []string{"-config", path}, func(line string) string {
+	started := func(line string) string {
 		var event struct {
 			Message string `json:"msg"`
 			Address string `json:"address"`
@@ -102,7 +121,8 @@ func TestBuiltScopexd(t *testing.T) {
 			return ""
 		}
 		return event.Address
-	})
+	}
+	addr, stop := startLocal(t, scopexd, []string{"-config", path}, started)
 	cmd := exec.CommandContext(t.Context(), binary,
 		"--root", root, "--log-public-key", filepath.Join(root, "log.pub"), "--dns-check=false",
 		"--server-url", "http://"+addr, "--tester-key", filepath.Join(root, "tester.key"))
@@ -117,12 +137,18 @@ func TestBuiltScopexd(t *testing.T) {
 		t.Fatal("the real Scopex server did not bind the tester")
 	}
 
-	revoke := exec.CommandContext(t.Context(), filepath.Join(root, "scopex"), "grant", "revoke",
-		"--db", filepath.Join(root, "state.sqlite"), "--grant-id", os.Getenv("SCOPEX_E2E_GRANT_ID"),
-		"--key-id", "scope-signer", "--key", filepath.Join(root, "signer.key"))
-	if output, err := revoke.CombinedOutput(); err != nil {
-		t.Fatalf("fixture revocation failed: %v %s", err, output)
+	// The command line does not write to a log while a server holds it.
+	stop()
+	for _, args := range [][]string{
+		{"grant", "revoke", "--grant-id", os.Getenv("SCOPEX_E2E_GRANT_ID"), "--key-id", "scope-signer", "--key", filepath.Join(root, "signer.key")},
+		{"log", "checkpoint", "--log-key", filepath.Join(root, "log.key")},
+	} {
+		args = append(args, "--db", filepath.Join(root, "state.sqlite"))
+		if output, err := exec.CommandContext(t.Context(), filepath.Join(root, "scopex"), args...).CombinedOutput(); err != nil {
+			t.Fatalf("scopex %s %s failed: %v %s", args[0], args[1], err, output)
+		}
 	}
+	startLocal(t, scopexd, []string{"-config", path}, started)
 	out = call(t, session, "check_target", in)
 	assertStatus(t, out, verify.Revoked, verify.GrantRevoked)
 	if out["in_scope"] != false {
@@ -130,7 +156,8 @@ func TestBuiltScopexd(t *testing.T) {
 	}
 }
 
-func startLocal(t *testing.T, executable string, args []string, address func(string) string) string {
+// startLocal starts a server and returns its address and a function that stops it.
+func startLocal(t *testing.T, executable string, args []string, address func(string) string) (string, func()) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	cmd := exec.CommandContext(ctx, executable, args...)
@@ -148,17 +175,18 @@ func startLocal(t *testing.T, executable string, args []string, address func(str
 		cancel()
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	stop := sync.OnceFunc(func() {
 		cancel()
 		_ = cmd.Wait()
 	})
+	t.Cleanup(stop)
 	lines := bufio.NewScanner(stderr)
 	for lines.Scan() {
 		addr, err := netip.ParseAddrPort(address(lines.Text()))
 		if err == nil && addr.Addr().IsLoopback() && addr.Port() != 0 {
-			return addr.String()
+			return addr.String(), stop
 		}
 	}
 	t.Fatal("local test server did not bind a loopback address")
-	return ""
+	return "", nil
 }

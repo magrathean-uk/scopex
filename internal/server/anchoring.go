@@ -230,5 +230,5 @@ func (s *Server) checkpointAnchoring(w http.ResponseWriter, r *http.Request) {
 		cosignatures = [][]byte{}
 	}
 	w.Header().Set("Cache-Control", "public, max-age=15")
-	writeJSON(w, http.StatusOK, anchoringResponse{cp.Head.Size, string(cp.Signed), s.verifier, cosignatures, cp.Extras.TimestampProof})
+	writeJSON(w, http.StatusOK, anchoringResponse{cp.Head.Size, string(cp.Signed), s.signer.VerifierKey(), cosignatures, cp.Extras.TimestampProof})
 }

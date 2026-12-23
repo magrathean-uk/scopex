@@ -33,7 +33,9 @@ func (t *transaction) failed(err error) {
 	}
 }
 
-// RegisterOrg stores optional private identity evidence and appends its public commitment.
+// RegisterOrg stores optional private identity evidence and appends its public
+// commitment. A domain that another organisation holds is ErrConflict: the leaf
+// could never be taken back.
 func (t *transaction) RegisterOrg(e tlog.Entry, evidence []byte) (index int64, err error) {
 	defer func() { t.failed(err) }()
 	if e.Type != tlog.OrgRegister || len(evidence) > MaxEvidenceBytes ||
@@ -44,8 +46,16 @@ func (t *transaction) RegisterOrg(e tlog.Entry, evidence []byte) (index int64, e
 	if err != nil {
 		return 0, err
 	}
-	return index, t.exec("INSERT INTO organisations(id, register_idx, evidence) VALUES (?, ?, ?)",
-		e.OrgID, index, evidence)
+	if err := t.exec("INSERT INTO organisations(id, register_idx, evidence) VALUES (?, ?, ?)",
+		e.OrgID, index, evidence); err != nil {
+		return 0, err
+	}
+	for _, domain := range e.Domains {
+		if err := t.exec("INSERT INTO organisation_domains(domain, org_id) VALUES (?, ?)", domain, e.OrgID); err != nil {
+			return 0, err
+		}
+	}
+	return index, nil
 }
 
 func (t *transaction) AddKey(e tlog.Entry) (index int64, err error) {
@@ -71,6 +81,9 @@ func (t *transaction) RevokeKey(e tlog.Entry) (index int64, err error) {
 	if err != nil {
 		return 0, err
 	}
+	if err := t.proven(key.Record); err != nil {
+		return 0, err
+	}
 	if key.Revocation != nil || !tlog.SameKey(key.Entry, e) {
 		return 0, ErrConflict
 	}
@@ -88,6 +101,15 @@ func (t *transaction) IssueGrant(g grant.Grant, signatures []sig.Envelope, polic
 	if err != nil {
 		return 0, err
 	}
+	if err := g.CheckIssuable(); err != nil {
+		return 0, err
+	}
+	switch cp, err := t.LatestCheckpoint(); {
+	case err == nil && cp.Head.Origin != g.LogOrigin:
+		return 0, errors.New("the grant names another log origin; create and sign a new grant for the origin of this log")
+	case err != nil && !errors.Is(err, ErrNotFound):
+		return 0, err
+	}
 	if err := sig.ValidateSet(signatures); err != nil {
 		return 0, err
 	}
@@ -101,8 +123,9 @@ func (t *transaction) IssueGrant(g grant.Grant, signatures []sig.Envelope, polic
 	if !g.DomainsVerifiedBy(org.Entry.Domains) {
 		return 0, errors.New("grant claims an unregistered organisation domain")
 	}
-	digest := canon.Sum(body)
+	digest, purpose := canon.Sum(body), sig.GrantPurpose(g.V)
 	signerIDs := make([]string, 0, len(signatures))
+	relied := []Record{org.Record}
 	for _, envelope := range signatures {
 		key, err := t.Key(g.OrgID, envelope.KeyID)
 		if err != nil {
@@ -111,10 +134,14 @@ func (t *transaction) IssueGrant(g grant.Grant, signatures []sig.Envelope, polic
 		if key.Revocation != nil || key.Entry.Alg != envelope.Alg || g.IssuedAt.Before(key.Entry.AddedAt) {
 			return 0, errors.New("signer key is not eligible to issue a grant")
 		}
-		if err := sig.Verify(envelope, key.Entry.PublicKey, digest, policy); err != nil {
+		if err := sig.Verify(envelope, key.Entry.PublicKey, purpose, digest, policy); err != nil {
 			return 0, err
 		}
 		signerIDs = append(signerIDs, envelope.KeyID)
+		relied = append(relied, key.Record)
+	}
+	if err := t.proven(relied...); err != nil {
+		return 0, err
 	}
 	slices.Sort(signerIDs)
 	rawSigs, err := canon.Marshal(signatures)
@@ -139,16 +166,19 @@ func (t *transaction) RevokeGrant(e tlog.Entry, policy sig.WebAuthnPolicy) (inde
 	if err := e.Validate(); err != nil {
 		return 0, err
 	}
-	g, err := t.GrantByDigest(e.OrgID, e.GrantDigest)
+	issue, revoked, err := t.GrantStatus(e.OrgID, e.GrantDigest)
 	if err != nil {
 		return 0, err
 	}
-	if g.Revocation != nil || e.RevokedAt.Before(g.Entry.IssuedAt) {
+	if revoked != nil || e.RevokedAt.Before(issue.Entry.IssuedAt) {
 		return 0, ErrConflict
 	}
 	envelope := *e.RevocationSignature
 	key, err := t.Key(e.OrgID, envelope.KeyID)
 	if err != nil {
+		return 0, err
+	}
+	if err := t.proven(issue, key.Record); err != nil {
 		return 0, err
 	}
 	if key.Revocation != nil || key.Entry.Alg != envelope.Alg || e.RevokedAt.Before(key.Entry.AddedAt) {
@@ -158,7 +188,9 @@ func (t *transaction) RevokeGrant(e tlog.Entry, policy sig.WebAuthnPolicy) (inde
 	if err != nil {
 		return 0, err
 	}
-	if err := sig.Verify(envelope, key.Entry.PublicKey, digest, policy); err != nil {
+	// Readers still accept a revocation logged with a bare digest signature. A new
+	// one is refused, so that nobody signs a bare digest again.
+	if err := sig.Verify(envelope, key.Entry.PublicKey, sig.PurposeRevocation, digest, policy); err != nil {
 		return 0, err
 	}
 	index, err = tlog.Append(logAppender{t}, e)

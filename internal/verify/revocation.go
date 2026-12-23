@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	RevocationStatusVersion  = 1
+	RevocationStatusVersion  = 2
 	DefaultMaxRevocationAge  = 10 * time.Minute
 	MaxRevocationStatusBytes = 256 << 10
 )
@@ -35,12 +35,15 @@ type RevocationQuery struct {
 
 // RevocationStatus covers all requested subjects at one signed checkpoint.
 // Revocations contains proved leaves. NotRevoked signs for the remaining subjects.
+// RevokingKey is the proved key.add leaf of the key that signed the grant.revoke
+// leaf, so that a reader can check who revoked the grant.
 type RevocationStatus struct {
 	V           int                   `json:"v"`
 	Checkpoint  string                `json:"checkpoint"`
 	Consistency tlog.ConsistencyProof `json:"consistency"`
 	Revocations []bundle.EntryProof   `json:"revocations"`
 	NotRevoked  string                `json:"not_revoked,omitempty"`
+	RevokingKey *bundle.EntryProof    `json:"revoking_key,omitempty"`
 }
 
 // RevocationStatusLookup fetches signed status. The verifier authenticates every answer.
@@ -55,7 +58,8 @@ func (f RevocationStatusFunc) LookupRevocations(ctx context.Context, q Revocatio
 	return f(ctx, q)
 }
 
-func (q RevocationQuery) valid() bool {
+// Valid checks the shape of a query, not whether the log knows its subjects.
+func (q RevocationQuery) Valid() bool {
 	if q.V != RevocationStatusVersion || !grant.ValidID(q.OrgID) || q.GrantDigest == (canon.Digest{}) ||
 		q.From <= 0 || q.From > tlog.MaxTreeSize || len(q.SignerKeyIDs) == 0 || len(q.SignerKeyIDs) > sig.MaxSignatures {
 		return false
@@ -74,10 +78,10 @@ func (s RevocationStatus) valid() bool {
 		s.Revocations != nil && len(s.Revocations) <= sig.MaxSignatures+1 && len(s.Consistency.Hashes) <= 53
 }
 
-// DecodeRevocationQuery strictly decodes the v1 status request.
+// DecodeRevocationQuery strictly decodes a status request.
 func DecodeRevocationQuery(wire []byte) (RevocationQuery, error) {
 	var q RevocationQuery
-	if decodeRevocationWire(wire, &q) != nil || !q.valid() {
+	if decodeRevocationWire(wire, &q) != nil || !q.Valid() {
 		return RevocationQuery{}, errRevocationStatus
 	}
 	return q, nil
@@ -93,7 +97,7 @@ func DecodeRevocationStatus(wire []byte) (RevocationStatus, error) {
 }
 
 func decodeRevocationWire(wire []byte, dst any) error {
-	if len(wire) > MaxRevocationStatusBytes || canon.Decode(wire, dst) != nil {
+	if len(wire) > MaxRevocationStatusBytes || canon.DecodeWithLimit(wire, dst, canon.MaxShortArray) != nil {
 		return errRevocationStatus
 	}
 	received, err := canon.JSON(wire)
@@ -107,7 +111,9 @@ func decodeRevocationWire(wire []byte, dst any) error {
 	return nil
 }
 
-func absenceNote(checkpoint string, size int64, q RevocationQuery, missingGrant bool, missingKeys []string) (string, error) {
+// AbsenceNote returns the text that the log key signs for the queried subjects
+// without a revocation at the checkpoint: the grant and the listed keys.
+func AbsenceNote(checkpoint string, size int64, q RevocationQuery, missingGrant bool, missingKeys []string) (string, error) {
 	// The type separates the signed assertion from any other log-key signature.
 	statement := struct {
 		Type             string       `json:"type"`
@@ -127,8 +133,9 @@ func absenceNote(checkpoint string, size int64, q RevocationQuery, missingGrant 
 }
 
 type checkedRevocations struct {
-	grant *bundle.EntryProof
-	keys  map[string]bundle.EntryProof
+	grant  *bundle.EntryProof
+	signed bool // a key of the organisation signed the grant's revocation
+	keys   map[string]bundle.EntryProof
 }
 
 func (r checkedRevocations) missingKeys(q RevocationQuery) []string {
@@ -141,10 +148,24 @@ func (r checkedRevocations) missingKeys(q RevocationQuery) []string {
 	return missing
 }
 
+// signedByOrganisation reports whether an enrolled key of the organisation
+// signed the logged revocation. The leaf alone shows only what the operator
+// logged.
+func signedByOrganisation(head tlog.Head, revoke bundle.EntryProof, key *bundle.EntryProof, policy sig.WebAuthnPolicy) bool {
+	envelope := *revoke.Entry.RevocationSignature
+	if key == nil || key.Entry.Type != tlog.KeyAdd || key.Entry.OrgID != revoke.Entry.OrgID ||
+		key.Entry.KeyID != envelope.KeyID || key.Entry.Alg != envelope.Alg ||
+		key.Proof.Index >= revoke.Proof.Index || checkProof(head, *key) != nil {
+		return false
+	}
+	digest, err := tlog.RevocationDigest(revoke.Entry.OrgID, revoke.Entry.GrantDigest, revoke.Entry.RevokedAt)
+	return err == nil && sig.VerifyRevocation(envelope, key.Entry.PublicKey, digest, policy) == nil
+}
+
 // checkRevocations keeps every revocation proved under an authentic checkpoint,
-// whatever the checkpoint's age, because a revocation is permanent. Time,
-// consistency with the bundle and the absence statement decide only whether the
-// answer is complete. Only a complete answer renews freshness.
+// whatever the checkpoint's age or the time in the leaf, because a revocation is
+// permanent. Times, consistency with the bundle and the absence statement decide
+// only whether the answer is complete. Only a complete answer renews freshness.
 func checkRevocations(s RevocationStatus, q RevocationQuery, old tlog.Head, issue bundle.EntryProof,
 	keys map[string]bundle.KeyProof, at time.Time, policy Policy) (checkedRevocations, bool) {
 	maxAge := policy.MaxRevocationAge
@@ -160,16 +181,19 @@ func checkRevocations(s RevocationStatus, q RevocationQuery, old tlog.Head, issu
 		at.Sub(head.Time) <= maxAge && tlog.VerifyConsistency(old, head, s.Consistency) == nil
 	for _, proved := range s.Revocations {
 		e := proved.Entry
-		if e.OrgID != q.OrgID || e.RevokedAt.After(head.Time) || checkProof(head, proved) != nil {
+		if e.OrgID != q.OrgID || checkProof(head, proved) != nil {
 			complete = false
 			continue
+		}
+		// An honest log has no such time, but the leaf still revokes.
+		if e.RevokedAt.After(head.Time) || (e.Type == tlog.GrantRevoke && e.RevokedAt.Before(issue.Entry.IssuedAt)) {
+			complete = false
 		}
 		switch e.Type {
 		case tlog.GrantRevoke:
 			// The leaf may precede the bundle's issue leaf: logging a revoked
 			// grant a second time does not bring it back.
-			if checked.grant != nil || e.GrantDigest != q.GrantDigest ||
-				e.RevokedAt.Before(issue.Entry.IssuedAt) {
+			if checked.grant != nil || e.GrantDigest != q.GrantDigest {
 				complete = false
 				continue
 			}
@@ -191,6 +215,13 @@ func checkRevocations(s RevocationStatus, q RevocationQuery, old tlog.Head, issu
 			complete = false
 		}
 	}
+	if checked.grant != nil {
+		// A revocation without a good signature still counts: refusing it could
+		// only turn a denial into a permission.
+		checked.signed = signedByOrganisation(head, *checked.grant, s.RevokingKey, policy.WebAuthn)
+	} else if s.RevokingKey != nil {
+		complete = false
+	}
 	missingKeys := checked.missingKeys(q)
 	if !complete || slices.ContainsFunc(missingKeys, func(id string) bool { return keys[id].Revocation != nil }) {
 		return checked, false
@@ -198,7 +229,7 @@ func checkRevocations(s RevocationStatus, q RevocationQuery, old tlog.Head, issu
 	if checked.grant != nil && len(missingKeys) == 0 {
 		return checked, s.NotRevoked == ""
 	}
-	want, err := absenceNote(s.Checkpoint, head.Size, q, checked.grant == nil, missingKeys)
+	want, err := AbsenceNote(s.Checkpoint, head.Size, q, checked.grant == nil, missingKeys)
 	verifier, keyErr := note.NewVerifier(policy.LogVerifierKey)
 	if err != nil || keyErr != nil {
 		return checked, false

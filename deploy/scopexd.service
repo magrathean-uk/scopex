@@ -11,7 +11,11 @@ WorkingDirectory=/var/lib/scopexd
 LoadCredential=log.key:/etc/scopexd/log.key
 Environment=SCOPEXD_LOG_KEY_FILE=%d/log.key
 EnvironmentFile=-/etc/scopexd/scopexd.env
-ExecStart=/usr/local/bin/scopexd -config /etc/scopexd/config.json
+# The variable is empty except for the first start, which creates the log:
+#   systemctl set-environment SCOPEXD_FIRST_START=-init-log
+#   systemctl start scopexd
+#   systemctl unset-environment SCOPEXD_FIRST_START
+ExecStart=/usr/local/bin/scopexd -config /etc/scopexd/config.json $SCOPEXD_FIRST_START
 Restart=on-failure
 TimeoutStopSec=35s
 UMask=0077

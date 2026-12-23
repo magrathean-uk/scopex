@@ -29,10 +29,11 @@ const (
 	securityAdmin  = "194ae4cb-b126-40b2-bd5b-6091b380977d"
 )
 
-var (
-	ErrIdentity = errors.New("identity provider could not authenticate an organisation account")
-	tenantUUID  = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-)
+var tenantUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// maxDomains bounds the domains of one organisation. Each is permanent in the
+// public log.
+const maxDomains = 100
 
 type Config struct {
 	Kind          string `json:"kind"`
@@ -47,8 +48,11 @@ type Config struct {
 }
 
 // GoogleAdministrator is an optional Directory API check of the signed-in user.
+// Only a clear answer is false without an error. A lookup that could not be
+// completed is an error and fails the sign-in, because the level of a key that
+// is enrolled afterwards stays in the public log.
 type GoogleAdministrator interface {
-	IsAdministrator(ctx context.Context, accessToken, subject, email string) bool
+	IsAdministrator(ctx context.Context, accessToken, subject, email string) (bool, error)
 }
 
 // EntraDomains reports whether Graph supplied an authoritative list. Insufficient
@@ -66,10 +70,14 @@ type Provider struct {
 }
 
 type Identity struct {
-	Issuer   string
-	Subject  string
-	Tenant   string
-	Domain   string
+	Issuer  string
+	Subject string
+	Tenant  string
+	Domain  string
+	// Domains are the domains that the provider verified for the tenant and
+	// that an organisation can register, the user's own first. It is empty when
+	// only an initial onmicrosoft.com domain is known.
+	Domains  []string
 	Admin    bool
 	Evidence []byte
 }
@@ -156,7 +164,7 @@ func (p *Provider) AuthorizationURL(redirect, state, nonce, verifier string) str
 
 func (p *Provider) Complete(ctx context.Context, redirect, code, nonce, verifier string) (Identity, error) {
 	if code == "" || len(code) > 4096 || nonce == "" || verifier == "" {
-		return Identity{}, ErrIdentity
+		return Identity{}, tokenInvalid("authorization_code")
 	}
 	form := url.Values{
 		"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {redirect},
@@ -167,7 +175,7 @@ func (p *Provider) Complete(ctx context.Context, redirect, code, nonce, verifier
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.config.Token, strings.NewReader(form.Encode()))
 	if err != nil {
-		return Identity{}, ErrIdentity
+		return Identity{}, unavailable("token_exchange", 0)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
@@ -177,12 +185,19 @@ func (p *Provider) Complete(ctx context.Context, redirect, code, nonce, verifier
 		Type    string `json:"token_type"`
 		Scope   string `json:"scope"`
 	}
-	if _, err = requestJSON(p.http, req, &tokens); err != nil {
-		return Identity{}, ErrIdentity
+	status, raw, err := request(p.http, req)
+	if err != nil {
+		return Identity{}, unavailable("token_exchange", status)
+	}
+	if status != http.StatusOK {
+		return Identity{}, exchangeRefused(status, raw)
+	}
+	if json.Unmarshal(raw, &tokens) != nil {
+		return Identity{}, unavailable("token_exchange", status)
 	}
 	fields, err := p.validate(ctx, tokens.IDToken, nonce, code, tokens.Access, time.Now().UTC())
 	if err != nil {
-		return Identity{}, ErrIdentity
+		return Identity{}, err
 	}
 	access := tokens.Access
 	if !strings.EqualFold(tokens.Type, "Bearer") || len(access) > 32<<10 || strings.ContainsAny(access, "\r\n") {
@@ -190,10 +205,25 @@ func (p *Provider) Complete(ctx context.Context, redirect, code, nonce, verifier
 	}
 	result, err := p.organisation(ctx, fields, access, tokens.Scope)
 	if err != nil {
-		return Identity{}, ErrIdentity
+		return Identity{}, err
 	}
 	result.Evidence = []byte(tokens.IDToken)
 	return result, nil
+}
+
+// exchangeRefused tells an outage and a stale code from a registration that the
+// provider no longer accepts (RFC 6749 section 5.2).
+func exchangeRefused(status int, raw []byte) error {
+	if status < 400 || status >= 500 || status == http.StatusTooManyRequests || status == http.StatusRequestTimeout {
+		return unavailable("token_exchange", status)
+	}
+	var answer struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(raw, &answer) == nil && answer.Error == "invalid_grant" {
+		return &Error{Kind: TokenInvalid, Step: "authorization_code", Status: status}
+	}
+	return &Error{Kind: ClientRejected, Step: "token_exchange", Status: status}
 }
 
 type claims map[string]jsontext.Value
@@ -209,49 +239,61 @@ func field[T any](m claims, name string) (value T) {
 func (p *Provider) organisation(ctx context.Context, c claims, access, scope string) (Identity, error) {
 	result := Identity{Issuer: field[string](c, "iss"), Subject: field[string](c, "sub")}
 	email := field[string](c, "email")
+	var domains []string // every domain the provider listed for the tenant
 	switch p.config.Kind {
 	case "google":
 		result.Issuer = p.config.Issuer
 		if !field[bool](c, "email_verified") || emailDomain(email) == "" {
-			return Identity{}, ErrIdentity
+			return Identity{}, notEligible("email")
 		}
 		result.Domain = normalDomain(field[string](c, "hd"))
 		result.Tenant = result.Domain
 		if result.Domain != "" && p.google != nil && access != "" {
-			result.Admin = p.google.IsAdministrator(ctx, access, result.Subject, email)
+			admin, err := p.google.IsAdministrator(ctx, access, result.Subject, email)
+			if err != nil {
+				return Identity{}, lookupFailed(err, "directory")
+			}
+			result.Admin = admin
 		}
 	case "entra":
 		result.Tenant = field[string](c, "tid")
 		result.Subject = field[string](c, "oid")
 		upn := field[string](c, "upn")
+		name := upn
 		idp := field[string](c, "idp")
-		if !tenantUUID.MatchString(result.Subject) || strings.Contains(strings.ToLower(upn), "#ext#") ||
+		if !tenantUUID.MatchString(result.Subject) {
+			return Identity{}, tokenInvalid("subject")
+		}
+		if strings.Contains(strings.ToLower(upn), "#ext#") ||
 			attestedTrue(c, "acct") || (c["idp"] != nil && idp != result.Issuer &&
 			idp != "https://sts.windows.net/"+result.Tenant+"/") {
-			return Identity{}, ErrIdentity
+			return Identity{}, notEligible("guest_account")
 		}
-		if upn == "" {
-			upn = field[string](c, "preferred_username")
+		if name == "" {
+			name = field[string](c, "preferred_username")
 		}
-		result.Domain = emailDomain(upn)
-		if result.Domain == "" || strings.Contains(strings.ToLower(upn), "#ext#") {
-			return Identity{}, ErrIdentity
+		result.Domain = emailDomain(name)
+		if result.Domain == "" || strings.Contains(strings.ToLower(name), "#ext#") {
+			return Identity{}, notEligible("domain")
 		}
-		// EDOV attests the email domain. Bind that domain to the UPN before use.
-		verified := attestedTrue(c, "xms_edov") && emailDomain(email) == result.Domain
+		// EDOV attests the email domain, but not that this tenant holds it: a guest
+		// has a verified address elsewhere, and preferred_username can repeat it.
+		// Only a UPN is always in a domain of the tenant.
+		verified := upn != "" && attestedTrue(c, "xms_edov") && emailDomain(email) == result.Domain
 		if access != "" && p.entra != nil && (p.config.EntraGraph || graphScope(scope)) {
-			domains, available, err := p.entra.VerifiedDomains(ctx, access, result.Tenant)
+			listed, available, err := p.entra.VerifiedDomains(ctx, access, result.Tenant)
 			if err != nil {
-				return Identity{}, ErrIdentity
+				return Identity{}, lookupFailed(err, "verified_domains")
 			}
 			if available {
-				verified = slices.ContainsFunc(domains, func(domain string) bool {
-					return normalDomain(domain) == result.Domain
-				})
+				for _, name := range listed {
+					domains = append(domains, normalDomain(name))
+				}
+				verified = slices.Contains(domains, result.Domain)
 			}
 		}
 		if !verified {
-			return Identity{}, ErrIdentity
+			return Identity{}, notEligible("domain_verification")
 		}
 		roles := field[[]string](c, "wids")
 		result.Admin = slices.Contains(roles, globalAdmin) || slices.Contains(roles, securityAdmin)
@@ -260,13 +302,30 @@ func (p *Provider) organisation(ctx context.Context, c claims, access, scope str
 		result.Domain = normalDomain(field[string](c, "domain"))
 		result.Admin = field[bool](c, "admin")
 		if !field[bool](c, "email_verified") || emailDomain(email) != result.Domain {
-			return Identity{}, ErrIdentity
+			return Identity{}, notEligible("email")
 		}
 	}
-	if result.Tenant == "" || len(result.Tenant) > 255 || result.Domain == "" {
-		return Identity{}, ErrIdentity
+	if result.Domain == "" {
+		return Identity{}, notEligible("domain")
 	}
+	if result.Tenant == "" || len(result.Tenant) > 255 {
+		return Identity{}, tokenInvalid("tenant")
+	}
+	result.Domains = registrable(result.Domain, domains)
 	return result, nil
+}
+
+// registrable lists the domains that an organisation can register: own first,
+// each once, and none of the domains that Entra gives to every tenant.
+func registrable(own string, verified []string) []string {
+	var result []string
+	for _, domain := range append([]string{own}, verified...) {
+		if domain != "" && !strings.HasSuffix(domain, ".onmicrosoft.com") && !slices.Contains(result, domain) &&
+			len(result) < maxDomains {
+			result = append(result, domain)
+		}
+	}
+	return result
 }
 
 func attestedTrue(c claims, name string) bool {
@@ -312,19 +371,18 @@ func normalDomain(domain string) string {
 	return domain
 }
 
-func requestJSON(client *http.Client, req *http.Request, dst any) (int, error) {
+// request returns the status and the body. An error means that no complete
+// answer of acceptable size arrived.
+func request(client *http.Client, req *http.Request) (int, []byte, error) {
 	res, err := client.Do(req)
 	if err != nil {
-		return 0, ErrIdentity
+		return 0, nil, err
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return res.StatusCode, ErrIdentity
-	}
 	const maxResponse = 512 << 10
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxResponse+1))
-	if err != nil || len(raw) > maxResponse || json.Unmarshal(raw, dst) != nil {
-		return res.StatusCode, ErrIdentity
+	if err == nil && len(raw) > maxResponse {
+		err = errors.New("identity provider answer is too long")
 	}
-	return res.StatusCode, nil
+	return res.StatusCode, raw, err
 }

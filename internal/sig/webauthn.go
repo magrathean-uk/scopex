@@ -41,6 +41,9 @@ var coseCBOR = func() cbor.EncMode {
 	return mode
 }()
 
+// flagUserVerified is the UV flag of the authenticator data.
+const flagUserVerified = 0x04
+
 func decodeCOSE(raw []byte) (any, error) {
 	bad := errors.New("invalid WebAuthn COSE public key")
 	var m map[int64]any
@@ -74,7 +77,7 @@ func decodeCOSE(raw []byte) (any, error) {
 	return nil, bad
 }
 
-func verifyWebAuthn(e Envelope, rawKey []byte, digest canon.Digest, policy WebAuthnPolicy) error {
+func verifyWebAuthn(e Envelope, rawKey []byte, want canon.Digest, policy WebAuthnPolicy) error {
 	key, err := decodeCOSE(rawKey)
 	if err != nil {
 		return err
@@ -86,7 +89,7 @@ func verifyWebAuthn(e Envelope, rawKey []byte, digest canon.Digest, policy WebAu
 	var typ, challenge, origin string
 	if canon.Decode(fields["type"], &typ) != nil || typ != "webauthn.get" ||
 		canon.Decode(fields["challenge"], &challenge) != nil ||
-		challenge != base64.RawURLEncoding.EncodeToString(digest[:]) ||
+		challenge != base64.RawURLEncoding.EncodeToString(want[:]) ||
 		canon.Decode(fields["origin"], &origin) != nil || origin == "" ||
 		!slices.Contains(policy.Origins, origin) || policy.RPID == "" {
 		return errors.New("WebAuthn client data failed policy")
@@ -103,7 +106,7 @@ func verifyWebAuthn(e Envelope, rawKey []byte, digest canon.Digest, policy WebAu
 	flags := auth[32]
 	const (
 		up = 0x01
-		uv = 0x04
+		uv = flagUserVerified
 		be = 0x08
 		bs = 0x10
 		ed = 0x80

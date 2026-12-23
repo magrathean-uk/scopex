@@ -5,19 +5,14 @@ cd -- "$(dirname -- "$0")/.."
 work="$(mktemp -d "${TMPDIR:-/tmp}/scopex-pdf-mcp.XXXXXXXX")"
 cleanup() {
     rm -f -- "$work"/{scopex,scopex-mcp,scopexd,state.sqlite,state.sqlite-shm,state.sqlite-wal,state.sqlite-journal} \
-        "$work"/{state.sqlite.scopexd-lease,state.sqlite.scopexd-lease-journal,state.sqlite.scopexd-lease-wal,state.sqlite.scopexd-lease-shm} \
+        "$work"/{state.sqlite.scopexd-lease,state.sqlite.scopexd-lease-journal,state.sqlite.scopexd-lease-wal,state.sqlite.scopexd-lease-shm,state.sqlite.head} \
         "$work"/{signer.key,signer.pub,tester.key,tester.pub,log.key,log.pub,evidence,grant.json,signature.json,bundle.json,letter.pdf,extracted.json}
     rmdir -- "$work"
 }
 trap cleanup EXIT
 export CGO_ENABLED=0
 
-go build -o "$work/" ./cmd/scopex ./cmd/scopex-mcp
-scopexd="${SCOPEX_E2E_SCOPEXD_BINARY:-}"
-if [[ -z "$scopexd" && -f cmd/scopexd/main.go ]]; then
-    go build -o "$work/scopexd" ./cmd/scopexd
-    scopexd="$work/scopexd"
-fi
+go build -o "$work/" ./cmd/scopex ./cmd/scopex-mcp ./cmd/scopexd
 
 scopex="$work/scopex"
 db="$work/state.sqlite"
@@ -25,7 +20,7 @@ for kind in signer tester log; do
     "$scopex" keygen "$kind" --private "$work/$kind.key" --public "$work/$kind.pub" >/dev/null
 done
 printf '%s\n' 'synthetic identity evidence' >"$work/evidence"
-"$scopex" org add --db "$db" --org fixture --domains example.test --evidence "$work/evidence" >/dev/null
+"$scopex" org add --create --db "$db" --org fixture --domains example.test --evidence "$work/evidence" >/dev/null
 "$scopex" key add --db "$db" --org fixture --key-id scope-signer --public "$work/signer.pub" --assurance idp-admin >/dev/null
 
 start="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -46,10 +41,10 @@ grant_id="${BASH_REMATCH[1]}"
 "$scopex" grant issue --db "$db" --grant "$work/grant.json" --signature "$work/signature.json" \
     --log-key "$work/log.key" --out "$work/bundle.json" >/dev/null
 
-"$scopex" pdf build --bundle "$work/bundle.json" --out "$work/letter.pdf" >/dev/null
+"$scopex" pdf build --bundle "$work/bundle.json" --log-public-key "$work/log.pub" --out "$work/letter.pdf" >/dev/null
 "$scopex" pdf extract "$work/letter.pdf" --out "$work/extracted.json" >/dev/null
 cmp "$work/bundle.json" "$work/extracted.json"
-pdf_verify=(--json pdf verify "$work/letter.pdf" --log-public-key "$work/log.pub")
+pdf_verify=(--json pdf verify "$work/letter.pdf" --log-public-key "$work/log.pub" --db "$db" --log-key "$work/log.key")
 allowed="$("$scopex" "${pdf_verify[@]}" --target 'https://ok.example.test/status' --activity recon)"
 [[ "$allowed" == *'"status":"valid"'* ]]
 bound="$("$scopex" "${pdf_verify[@]}" --target 'https://ok.example.test/status' --tester-key "$work/tester.key" --require-tester)"
@@ -61,8 +56,15 @@ denied=0
 excluded="$("$scopex" "${pdf_verify[@]}" --target 'https://skip.example.test/private/item')" || denied=$?
 [[ "$denied" == 1 && "$excluded" == *'"status":"target-not-in-scope"'* && "$excluded" == *'"target_excluded"'* ]]
 
-SCOPEX_E2E_MCP_BINARY="$work/scopex-mcp" SCOPEX_E2E_FILE_ROOT="$work" \
-    SCOPEX_E2E_SCOPEXD_BINARY="$scopexd" SCOPEX_E2E_GRANT_ID="$grant_id" \
-    go test -v -count=1 -run '^TestBuilt(Transports|Scopexd)$' ./internal/mcpserver
+# go test also succeeds when a test was renamed or skipped, so look for each result.
+status=0
+result="$(SCOPEX_E2E_MCP_BINARY="$work/scopex-mcp" SCOPEX_E2E_FILE_ROOT="$work" \
+    SCOPEX_E2E_SCOPEXD_BINARY="$work/scopexd" SCOPEX_E2E_GRANT_ID="$grant_id" \
+    go test -v -count=1 -run '^TestBuilt(Transports|Scopexd)$' ./internal/mcpserver 2>&1)" || status=$?
+printf '%s\n' "$result"
+[[ "$status" == 0 ]] || exit "$status"
+for test in TestBuiltTransports TestBuiltScopexd; do
+    grep -q "^--- PASS: $test " <<<"$result" || { printf '%s did not run.\n' "$test" >&2; exit 1; }
+done
 
 printf '%s\n' 'Scopex PDF and MCP workflow passed.'

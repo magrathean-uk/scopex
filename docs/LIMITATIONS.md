@@ -1,24 +1,42 @@
 # Known limitations
 
-- Operator trust for identity. With the default policy, the binding between an organisation and its signer keys is attested by the Scopex operator and published in the log (`identity_basis: operator-attested`). It is auditable, not operator-proof. Operator-independent proof today is the DNS record `_scopex.<domain>` checked by the verifier (`--dns-check` and `--require-independent-identity`; in `scopex bundle verify` the first implies the second).
+- Operator trust for identity. With the default policy, the binding between an organisation and its signer keys is attested by the Scopex operator and published in the log (`identity_basis: operator-attested`). It is auditable, not operator-proof. Operator-independent proof today is the DNS record `_scopex.<domain>` checked by the verifier (`--dns-check` and `--require-independent-identity`; in `scopex bundle verify` and `scopex pdf verify` the first implies the second).
 - Asserted targets. An organisation can list assets outside its verified domains (IP ranges, cloud accounts, other domains). These verify as `valid-with-warnings` with `target_basis_asserted`, never plain `valid`; nobody has proved ownership.
-- Two-signer policy lives in server state, not in the log, and offline verification counts keys rather than people.
-- The passkey signing page is served by the operator. A malicious operator could show one grant and obtain a signature over another. Signing a grant with the CLI does not have this weakness. Revoking through `scopexd` with a raw key does: it means signing a digest that the server chose, so recompute it first from the organisation ID, the grant digest and the time, as in [WIRE.md](WIRE.md).
+- Two-signer policy lives in server state, not in the log, and offline verification counts keys rather than people. Lowering it needs two administrator accounts at the identity provider, so a person who can create such accounts can still lower it alone.
+- The passkey signing page is served by the operator. A malicious operator could show one grant and obtain a signature over another. The CLI does not depend on that page: `scopex grant sign` prints what the grant file says before it signs, and `scopex grant sign-revocation` works out the revocation from your own copy of the grant. You still have to read that summary, because the file itself may come from the server or the tester.
 - The DNS check at key enrolment uses one resolver and no DNSSEC. The verifier's DNS check (`--dns-check`) has no DNSSEC either, so use a resolver you trust.
-- The organisation's assurance level (`organisation_assurance`) is the operator's statement.
-- Offline verification does not show that a grant was revoked, whatever the age of the checkpoint: a revoked grant can be put into a fresh bundle.
+- The verifier's DNS check asks the logged domain and its parents up to the registrable domain, not the names below. Key records that exist only at a subdomain do not contradict a grant for the whole domain.
+- The organisation's assurance level (`organisation_assurance`) is the operator's statement. `domain_control_unverified` says when DNS did not confirm a `domain-control` level.
+- `scopex org add` checks neither the identity evidence nor the domain's DNS record. It refuses the method `eseal`, because nothing here can check a seal.
+- The ID token behind a registration is not kept, only its digest, so the registration cannot be checked against the provider later. Backups made by earlier versions still hold the token.
+- The server's database holds the sign-in address of every member who signed in, for the organisation's own administrators. It is kept after the member leaves.
+- The registered domains of an organisation cannot be changed, released or transferred. See [OPERATIONS.md](OPERATIONS.md).
+- Offline verification does not show that a grant was revoked, whatever the age of the checkpoint: a revoked grant can be put into a fresh bundle. The best offline result is therefore `valid-with-warnings` with `revocation_unchecked`.
+- A letter built without `--server-url` cannot be confirmed offline: `scopex pdf verify` gives `valid-with-warnings` at best until the reader adds the address of the server.
 - "Not revoked" is the operator's word. Run the monitor and check that your revocation appears in the log.
-- Verifying a grant does not check witness cosignatures. `scopex anchor verify` does that separately.
-- `scopexd /v1/verify` returns the verdict without the `in_scope` decision and takes no `activity`; `scopex-mcp` does both.
-- `scopex-mcp` without `--server-url` leaves the tester proof optional and cannot check revocation live.
-- URL path exclusions are normalised conservatively but do not cover every server-specific alias (for example NTFS stream and short-name forms).
-- A URL exclusion covers one scheme and port. The same path on another port or over `http` instead of `https` is not excluded.
+- `scopexd` does not notice that its database was replaced by an older copy. The CLI commands that write to a log, and `scopex bundle verify` and `scopex pdf verify` with `--db` and `--log-key`, compare it with a record of the last head that was signed (`<database>.head`). That record is a file beside the database: if the whole folder is restored, or the file is lost, only monitors and witnesses can show that the log went back.
+- Someone who can write to the server's database can hide a revocation from the status answers by clearing its table entry. Only a full audit of the database finds this. The code has one (`logsign.Audit`), but no program runs it yet. It checks passkey signatures on stored grants only for their form; verifiers check them in full. The revocation stays in the public log, where a monitor or anyone who reads the entries can still see it.
+- A revocation counts even when no signer's signature can be verified on it (`revocation_signature_unverified`). An operator can therefore stop a test, but not start one.
+- Witness cosignatures are checked only when the verifier names the witnesses (`--witness-key`). Without them the verdict says `witness_unchecked`, and a second history signed with the same log key is not noticed. The cosignatures cover the bundle's checkpoint. The fresh checkpoint of a revocation status has none and is only shown to extend the bundle's, so an operator can still answer "not revoked" from a fork that starts after it.
+- A witness cannot prove a fork from a larger checkpoint if the size it holds is a power of two, because the consistency proof then does not name the old root. It refuses the checkpoint and writes it to its log.
+- A monitor without `--witness-key` sees only what the server shows it. A history made for this monitor alone goes unnoticed until its checkpoint is compared with a witness or another monitor. With witness keys, a stale view can still pass: compare the checkpoint time that the monitor prints or sends in its heartbeat.
+- A witness's report that it has seen a larger tree is not signed by the log. Confirm it with the witness's latest checkpoint before you act on it.
+- `scopex anchor verify --explorer` trusts the explorer for the current height and the choice of chain. It checks the proof of work and a minimum difficulty of each header itself. Use `--header` with a header from your own node to trust no explorer.
+- `scopexd /v1/verify` returns the verdict without the `in_scope` decision and takes no `activity`; `scopex-mcp` does both. The route makes no DNS check and asks for no witnesses either, so a key enrolled as `domain-control` counts as `idp-member` there.
+- `scopex-mcp` without `--server-url` cannot check revocation, so `check_target` authorises nothing unless its operator sets `--accept-unchecked-revocation`. The tester proof is then optional, and a revoked grant passes until it ends.
+- Version 1 grants do not name their log, so another log that a verifier trusts could carry a copy of one after its revocation. Version 2 grants name it.
+- Two builds with different public suffix lists can disagree about whether a name in a signed grant is too wide. The build that finds it too wide does not match that target.
+- URL path exclusions are normalised conservatively, including letter case and Unicode forms, but do not cover every server-specific alias (for example NTFS stream and short-name forms, or letters without their accents).
+- A URL exclusion says nothing about other host names that serve the same application. Exclude those names too.
+- A verdict for a URL covers that URL only. Exclusions below it are listed (`exclusion_below_target`) but do not deny, so a crawler has to respect them itself.
 - Address exclusions (`cidr`) do not apply to host names, even when a name resolves into the excluded range. Exclude the names too.
-- Tester sign-up asks for no proof of the private key. Someone who knows a tester's public key can sign up with it and use up that tester's 20 open drafts in an organisation that allows the key. The organisation can then draft for the tester itself, or discard the drafts.
+- Names and notes that need invisible characters, such as the joiners of Persian text or of some emoji, are refused in new grants.
+- The PDF letter prints Latin, Greek and Cyrillic text. Any other character, for example Chinese, Japanese, Arabic or Hebrew, and every invisible character is printed as its code (`U+4E2D`). A long name in such a script is cut in the letter. The attached bundle keeps the original text.
+- Someone who holds a stolen tester token can revoke the tester's other tokens and keep renewing their own until the tester signs up again with the same key. That ends every earlier token of the account. Presenter tokens that the thief made for a grant stay valid for up to 24 hours unless they are deleted.
 - Synced passkeys are accepted and not marked as such.
 - Authenticators that offer only RS256 cannot be enrolled.
 - On Windows, key files and databases get no owner-only protection; they keep the access rights of their folder.
-- The ID token of the first signer to sign in for an organisation is kept in the server's database.
+- On a file system without hard links, such as FAT or exFAT, the CLI cannot write an output file in one step. A crash at that moment can leave an incomplete file.
 - Whole-script confusable hostnames are not flagged; matching is exact after IDNA normalisation.
 - The default log origin `scopex` is not unique per deployment; set your own.
 - Not yet built: eIDAS seal as an identity method, a Postgres store. Not yet tested: live Google Workspace and Microsoft Entra tenants, hardware security keys.

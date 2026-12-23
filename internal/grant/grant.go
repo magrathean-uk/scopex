@@ -1,4 +1,4 @@
-// Package grant defines version 1 authorisation grants and their signed encoding.
+// Package grant defines authorisation grants and their signed encoding.
 package grant
 
 import (
@@ -7,12 +7,10 @@ import (
 	"crypto/rand"
 	"encoding/base32"
 	"errors"
-	"fmt"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
-	_ "time/tzdata"
 	"unicode"
 	"unicode/utf8"
 
@@ -20,23 +18,18 @@ import (
 )
 
 const (
-	Version    = 1
+	// Version is what New makes. LegacyVersion names no log, and its signatures
+	// cover a bare digest. It stays readable for grants already handed out, but
+	// is never signed or issued again.
+	Version       = 2
+	LegacyVersion = 1
+
 	MaxTargets = 500
 	MaxWindow  = 90 * 24 * time.Hour
-	MaxNotes   = 500
-)
-
-type Activity string
-
-const (
-	Recon             Activity = "recon"
-	VulnScan          Activity = "vuln-scan"
-	Exploit           Activity = "exploit"
-	SocialEngineering Activity = "social-engineering"
-	Physical          Activity = "physical"
-	DoS               Activity = "dos"
-	CredentialAttacks Activity = "credential-attacks"
-	PostExploitation  Activity = "post-exploitation"
+	// MaxLead limits the start of a new grant after its time of issue, so that a
+	// signature does not become usable long after everyone has forgotten it.
+	MaxLead  = 90 * 24 * time.Hour
+	MaxNotes = 500
 )
 
 type ConstraintFlag string
@@ -46,6 +39,11 @@ const (
 	NoDataExfil       ConstraintFlag = "no-data-exfil"
 	BusinessHoursOnly ConstraintFlag = "business-hours-only"
 )
+
+var constraintFlags = []ConstraintFlag{NoDoS, NoDataExfil, BusinessHoursOnly}
+
+// ConstraintFlags returns every constraint in the documented order.
+func ConstraintFlags() []ConstraintFlag { return slices.Clone(constraintFlags) }
 
 // BusinessHours is a daily local-time window, inclusive at Start and exclusive at End.
 type BusinessHours struct {
@@ -65,8 +63,10 @@ type Tester struct {
 }
 
 // Grant is the private, signed payload. Dates are encoded as UTC RFC 3339.
+// LogOrigin names the one log that may issue the grant. Version 1 has none.
 type Grant struct {
 	V           int         `json:"v"`
+	LogOrigin   string      `json:"log_origin,omitempty"`
 	GrantID     string      `json:"grant_id"`
 	OrgID       string      `json:"org_id"`
 	OrgDomains  []string    `json:"org_domains"`
@@ -85,6 +85,7 @@ type Grant struct {
 
 var idEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+var zoneName = regexp.MustCompile(`^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*$`)
 
 // ValidID checks the shared syntax for organisation and key identifiers.
 func ValidID(id string) bool { return identifier.MatchString(id) }
@@ -94,25 +95,56 @@ func ValidInstant(t time.Time) bool {
 	return !t.IsZero() && t.Location() == time.UTC && t.Year() >= 1 && t.Year() <= 9999
 }
 
+// ValidOrigin checks the name of a transparency log, which is also the key name
+// of its signed checkpoints.
+func ValidOrigin(origin string) bool {
+	return origin != "" && len(origin) <= 253 && ValidText(origin, 253, false) &&
+		!strings.ContainsRune(origin, '+') && strings.IndexFunc(origin, unicode.IsSpace) < 0
+}
+
 // ValidText checks the Unicode scalar limit and rejects control characters.
 // Notes may contain tabs and newlines.
 func ValidText(value string, max int, multiline bool) bool {
-	if !utf8.ValidString(value) || utf8.RuneCountInString(value) > max {
-		return false
+	return checkText(value, max, multiline) == nil
+}
+
+func checkText(value string, max int, multiline bool) error {
+	if !utf8.ValidString(value) {
+		return reasonInvalidText
+	}
+	if utf8.RuneCountInString(value) > max {
+		return reasonTooLong
 	}
 	for _, r := range value {
 		if unicode.IsControl(r) && !(multiline && (r == '\n' || r == '\t' || r == '\r')) {
-			return false
+			return reasonControlCharacters
 		}
 	}
-	return true
+	return nil
+}
+
+func checkRequiredText(value string, max int) error {
+	if strings.TrimSpace(value) == "" {
+		return reasonRequired
+	}
+	return checkText(value, max, false)
+}
+
+// Disguised reports a character that shows nothing or changes the order of the
+// text around it. Such a character can make a grant read differently from the
+// bytes that are signed.
+func Disguised(r rune) bool {
+	const brailleBlank = '\u2800'
+	return r == brailleBlank || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp,
+		unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point)
 }
 
 // New constructs a normalised grant with a fresh ID and salt. It replaces
-// any draft ID and salt, and fills a missing issue time from now.
+// any draft ID and salt, and fills a missing issue time from now. The draft
+// names the log that will issue the grant.
 func New(draft Grant, now time.Time) (Grant, error) {
 	if draft.V != 0 && draft.V != Version {
-		return Grant{}, errors.New("unsupported grant draft version")
+		return Grant{}, fieldError("v", -1, reasonUnsupportedVersion)
 	}
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
@@ -127,17 +159,26 @@ func New(draft Grant, now time.Time) (Grant, error) {
 	if draft.IssuedAt.IsZero() {
 		draft.IssuedAt = now
 	}
-	return draft.normalise()
+	g, err := draft.normalise()
+	if err != nil {
+		return Grant{}, err
+	}
+	if err := g.CheckIssuable(); err != nil {
+		return Grant{}, err
+	}
+	return g, nil
 }
 
 // DecodeDraft reads editable JSON strictly. Use New to assign its ID and salt.
 func DecodeDraft(data []byte) (Grant, error) {
 	var g Grant
-	err := canon.Decode(data, &g)
+	err := canon.DecodeWithLimit(data, &g, canon.MaxShortArray)
 	return g, err
 }
 
-// Decode accepts only a complete, normalised canonical grant.
+// Decode accepts only a complete, normalised canonical grant of a readable
+// version. It does not apply CheckIssuable, so that a grant once issued can
+// always be read and revoked.
 func Decode(data []byte) (Grant, error) {
 	g, err := DecodeDraft(data)
 	if err != nil {
@@ -171,84 +212,203 @@ func (g Grant) Digest() (canon.Digest, error) {
 }
 
 // Validate checks limits, semantics, and the normalised spelling of signed fields.
+// The answer for given bytes is the same in every build.
 func (g Grant) Validate() error {
 	n, err := g.normalise()
 	if err != nil {
 		return err
 	}
-	if !slices.Equal(n.OrgDomains, g.OrgDomains) ||
-		!slices.Equal(n.Targets, g.Targets) || !slices.Equal(n.Exclusions, g.Exclusions) ||
-		!ValidInstant(g.IssuedAt) || !ValidInstant(g.NotBefore) || !ValidInstant(g.NotAfter) {
-		return errors.New("grant fields are not normalised")
+	for _, list := range []struct {
+		field string
+		index int
+	}{
+		{"org_domains", firstDifference(n.OrgDomains, g.OrgDomains)},
+		{"targets", firstDifference(n.Targets, g.Targets)},
+		{"exclusions", firstDifference(n.Exclusions, g.Exclusions)},
+	} {
+		if list.index >= 0 {
+			return fieldError(list.field, list.index, reasonNotNormalised)
+		}
+	}
+	for _, instant := range g.instants() {
+		if !ValidInstant(instant.at) {
+			return fieldError(instant.field, -1, reasonNotNormalised)
+		}
+	}
+	return nil
+}
+
+// firstDifference compares lists of equal length and returns -1 if they agree.
+func firstDifference[T comparable](a, b []T) int {
+	for i := range a {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return -1
+}
+
+type namedInstant struct {
+	field string
+	at    time.Time
+}
+
+func (g Grant) instants() []namedInstant {
+	return []namedInstant{{"issued_at", g.IssuedAt}, {"not_before", g.NotBefore}, {"not_after", g.NotAfter}}
+}
+
+// CheckIssuable applies the rules for a new grant that can change with this
+// build or with policy: the public suffix list, the time zone names, the
+// permitted characters and the start. Decode and Validate leave them out,
+// because a grant already signed must stay readable. The grant must be valid.
+func (g Grant) CheckIssuable() error {
+	if g.V != Version {
+		return fieldError("v", -1, reasonUnsupportedVersion)
+	}
+	for _, text := range []struct{ field, value string }{
+		{"log_origin", g.LogOrigin}, {"tester.name", g.Tester.Name}, {"contact", g.Contact}, {"notes", g.Notes},
+	} {
+		if strings.ContainsFunc(text.value, Disguised) {
+			return fieldError(text.field, -1, reasonDisguisedText)
+		}
+	}
+	if g.NotBefore.Sub(g.IssuedAt) > MaxLead {
+		return fieldError("not_before", -1, reasonStartsTooLate)
+	}
+	for i, target := range g.Targets {
+		if strings.ContainsFunc(target.PathPrefix, Disguised) {
+			return fieldError("targets", i, reasonDisguisedText)
+		}
+		if target.widerThanRegistrable() {
+			return fieldError("targets", i, reasonDomainTooWide)
+		}
+		if target.Basis != target.Selector.Basis(g.OrgDomains) {
+			return fieldError("targets", i, reasonInvalidBasis)
+		}
+	}
+	for i, exclusion := range g.Exclusions {
+		if strings.ContainsFunc(exclusion.PathPrefix, Disguised) {
+			return fieldError("exclusions", i, reasonDisguisedText)
+		}
+	}
+	if hours := g.Constraints.BusinessHours; hours != nil {
+		if _, known := Location(hours.Timezone); !known {
+			return fieldError("constraints.business_hours.timezone", -1, reasonUnknownTimezone)
+		}
 	}
 	return nil
 }
 
 func (g Grant) normalise() (Grant, error) {
-	if g.V != Version || !ValidID(g.OrgID) {
-		return Grant{}, errors.New("invalid grant version or organisation identifier")
+	switch g.V {
+	case Version:
+		if g.LogOrigin == "" {
+			return Grant{}, fieldError("log_origin", -1, reasonRequired)
+		}
+		if !ValidOrigin(g.LogOrigin) {
+			return Grant{}, fieldError("log_origin", -1, reasonInvalidOrigin)
+		}
+	case LegacyVersion:
+		if g.LogOrigin != "" {
+			return Grant{}, fieldError("log_origin", -1, reasonNotAllowed)
+		}
+	default:
+		return Grant{}, fieldError("v", -1, reasonUnsupportedVersion)
+	}
+	if !ValidID(g.OrgID) {
+		return Grant{}, fieldError("org_id", -1, reasonInvalidID)
 	}
 	id, err := idEncoding.DecodeString(g.GrantID)
-	if err != nil || len(id) != 16 || idEncoding.EncodeToString(id) != g.GrantID || len(g.Salt) != 32 {
-		return Grant{}, errors.New("invalid grant ID or salt")
+	if err != nil || len(id) != 16 || idEncoding.EncodeToString(id) != g.GrantID {
+		return Grant{}, fieldError("grant_id", -1, reasonInvalidID)
 	}
-	if strings.TrimSpace(g.Tester.Name) == "" || !ValidText(g.Tester.Name, 200, false) ||
-		len(g.Tester.PublicKey) != ed25519.PublicKeySize ||
-		strings.TrimSpace(g.Contact) == "" || !ValidText(g.Contact, 320, false) ||
-		!ValidText(g.Notes, MaxNotes, true) {
-		return Grant{}, errors.New("invalid tester, contact or notes")
+	if len(g.Salt) != 32 {
+		return Grant{}, fieldError("salt", -1, reasonInvalidLength)
+	}
+	if err := checkRequiredText(g.Tester.Name, 200); err != nil {
+		return Grant{}, fieldError("tester.name", -1, err)
+	}
+	if len(g.Tester.PublicKey) != ed25519.PublicKeySize {
+		return Grant{}, fieldError("tester.public_key", -1, reasonInvalidLength)
+	}
+	if err := checkRequiredText(g.Contact, 320); err != nil {
+		return Grant{}, fieldError("contact", -1, err)
+	}
+	if err := checkText(g.Notes, MaxNotes, true); err != nil {
+		return Grant{}, fieldError("notes", -1, err)
 	}
 	g.IssuedAt, g.NotBefore, g.NotAfter = g.IssuedAt.UTC(), g.NotBefore.UTC(), g.NotAfter.UTC()
-	if !ValidInstant(g.IssuedAt) || !ValidInstant(g.NotBefore) || !ValidInstant(g.NotAfter) ||
-		!g.NotBefore.Before(g.NotAfter) || g.NotAfter.Sub(g.NotBefore) > MaxWindow ||
-		!g.IssuedAt.Before(g.NotAfter) {
-		return Grant{}, errors.New("invalid grant time window")
+	for _, instant := range g.instants() {
+		if instant.at.IsZero() {
+			return Grant{}, fieldError(instant.field, -1, reasonRequired)
+		}
+		if !ValidInstant(instant.at) {
+			return Grant{}, fieldError(instant.field, -1, reasonInvalidTime)
+		}
 	}
-	if len(g.Targets) == 0 || len(g.Targets) > MaxTargets || len(g.Exclusions) > MaxTargets {
-		return Grant{}, errors.New("invalid number of targets or exclusions")
+	if !g.NotBefore.Before(g.NotAfter) {
+		return Grant{}, fieldError("not_after", -1, reasonInvalidWindow)
 	}
-	g.OrgDomains, err = NormalizeDomains(g.OrgDomains)
+	if g.NotAfter.Sub(g.NotBefore) > MaxWindow {
+		return Grant{}, fieldError("not_after", -1, reasonWindowTooLong)
+	}
+	if !g.IssuedAt.Before(g.NotAfter) {
+		return Grant{}, fieldError("not_after", -1, reasonEndsBeforeIssue)
+	}
+	if len(g.Targets) == 0 {
+		return Grant{}, fieldError("targets", -1, reasonRequired)
+	}
+	if len(g.Targets) > MaxTargets {
+		return Grant{}, fieldError("targets", -1, reasonTooMany)
+	}
+	if len(g.Exclusions) > MaxTargets {
+		return Grant{}, fieldError("exclusions", -1, reasonTooMany)
+	}
+	domains, i, err := normalizeDomains(g.OrgDomains)
 	if err != nil {
-		return Grant{}, err
+		return Grant{}, fieldError("org_domains", i, err)
 	}
+	g.OrgDomains = domains
 	g.Targets = slices.Clone(g.Targets)
 	for i, t := range g.Targets {
 		selector, err := t.Selector.Normalize()
 		if err != nil {
-			return Grant{}, fmt.Errorf("target %d: %w", i, err)
+			return Grant{}, fieldError("targets", i, err)
 		}
-		if err := selector.validateTargetBreadth(); err != nil {
-			return Grant{}, fmt.Errorf("target %d: %w", i, err)
+		if selector.cidrTooWide() {
+			return Grant{}, fieldError("targets", i, reasonCIDRTooWide)
 		}
 		g.Targets[i].Selector = selector
-		basis := selector.Basis(g.OrgDomains)
-		if t.Basis == "" {
-			g.Targets[i].Basis = basis
-		} else if t.Basis != Asserted && (t.Basis != OrgDomain || basis != OrgDomain) {
-			return Grant{}, errors.New("invalid target basis")
+		switch {
+		case t.Basis == "":
+			// Only a draft lacks the basis. Validate refuses it whatever this gives.
+			g.Targets[i].Basis = selector.Basis(g.OrgDomains)
+		case t.Basis == Asserted:
+		case t.Basis == OrgDomain && slices.ContainsFunc(g.OrgDomains, selector.liesUnder):
+		default:
+			return Grant{}, fieldError("targets", i, reasonInvalidBasis)
 		}
 	}
 	g.Exclusions = slices.Clone(g.Exclusions)
 	for i, exclusion := range g.Exclusions {
 		g.Exclusions[i], err = exclusion.Normalize()
 		if err != nil {
-			return Grant{}, fmt.Errorf("exclusion %d: %w", i, err)
+			return Grant{}, fieldError("exclusions", i, err)
 		}
 	}
-	if len(g.Activities) == 0 || len(g.Activities) > 8 {
-		return Grant{}, errors.New("invalid number of activities")
+	if len(g.Activities) == 0 {
+		return Grant{}, fieldError("activities", -1, reasonRequired)
 	}
-	seen := make(map[Activity]bool)
-	for _, activity := range g.Activities {
-		switch activity {
-		case Recon, VulnScan, Exploit, SocialEngineering, Physical, DoS, CredentialAttacks, PostExploitation:
-		default:
-			return Grant{}, errors.New("unknown activity")
+	if len(g.Activities) > len(activities) {
+		return Grant{}, fieldError("activities", -1, reasonTooMany)
+	}
+	for i, activity := range g.Activities {
+		if !activity.Known() {
+			return Grant{}, fieldError("activities", i, reasonUnknownActivity)
 		}
-		if seen[activity] {
-			return Grant{}, errors.New("duplicate activity")
+		if slices.Contains(g.Activities[:i], activity) {
+			return Grant{}, fieldError("activities", i, reasonDuplicate)
 		}
-		seen[activity] = true
 	}
 	if err := g.Constraints.validate(); err != nil {
 		return Grant{}, err
@@ -257,54 +417,58 @@ func (g Grant) normalise() (Grant, error) {
 }
 
 func (c Constraints) validate() error {
-	if len(c.Flags) > 3 {
-		return errors.New("too many constraints")
+	const flags, window = "constraints.flags", "constraints.business_hours"
+	if len(c.Flags) > len(constraintFlags) {
+		return fieldError(flags, -1, reasonTooMany)
 	}
-	seen := make(map[ConstraintFlag]bool)
-	for _, flag := range c.Flags {
-		switch flag {
-		case NoDoS, NoDataExfil, BusinessHoursOnly:
-		default:
-			return errors.New("unknown constraint")
+	for i, flag := range c.Flags {
+		if !slices.Contains(constraintFlags, flag) {
+			return fieldError(flags, i, reasonUnknownConstraint)
 		}
-		if seen[flag] {
-			return errors.New("duplicate constraint")
+		if slices.Contains(c.Flags[:i], flag) {
+			return fieldError(flags, i, reasonDuplicate)
 		}
-		seen[flag] = true
 	}
 	hours := c.BusinessHours
-	if seen[BusinessHoursOnly] != (hours != nil) {
-		return errors.New("business-hours-only requires a timezone and window")
-	}
-	if hours == nil {
+	if !slices.Contains(c.Flags, BusinessHoursOnly) {
+		if hours != nil {
+			return fieldError(window, -1, reasonFlagMissing)
+		}
 		return nil
 	}
-	if hours.Timezone == "" || hours.Timezone == "Local" || len(hours.Timezone) > 100 {
-		return errors.New("invalid timezone")
+	if hours == nil {
+		return fieldError(window, -1, reasonRequired)
 	}
-	if _, err := time.LoadLocation(hours.Timezone); err != nil {
-		return errors.New("invalid timezone")
+	// Whether the zone exists depends on the build, so only its form counts here.
+	if hours.Timezone == "Local" || len(hours.Timezone) > 100 || !zoneName.MatchString(hours.Timezone) {
+		return fieldError(window+".timezone", -1, reasonInvalidTimezone)
 	}
-	start, e1 := time.Parse("15:04", hours.Start)
-	end, e2 := time.Parse("15:04", hours.End)
-	if e1 != nil || e2 != nil || start.Format("15:04") != hours.Start ||
-		end.Format("15:04") != hours.End || !start.Before(end) {
-		return errors.New("invalid business-hours window")
+	start, err := time.Parse("15:04", hours.Start)
+	if err != nil || start.Format("15:04") != hours.Start {
+		return fieldError(window+".start", -1, reasonInvalidTime)
+	}
+	end, err := time.Parse("15:04", hours.End)
+	if err != nil || end.Format("15:04") != hours.End {
+		return fieldError(window+".end", -1, reasonInvalidTime)
+	}
+	if !start.Before(end) {
+		return fieldError(window+".end", -1, reasonInvalidWindow)
 	}
 	return nil
 }
 
-// AllowsTime applies the daily business-hours constraint, if present.
-func (c Constraints) AllowsTime(at time.Time) bool {
+// AllowsTime applies the daily business-hours constraint, if present. It is not
+// known when this build does not have the grant's time zone.
+func (c Constraints) AllowsTime(at time.Time) (allowed, known bool) {
 	if c.BusinessHours == nil {
-		return true
+		return true, true
 	}
-	loc, err := time.LoadLocation(c.BusinessHours.Timezone)
-	if err != nil {
-		return false
+	loc, known := Location(c.BusinessHours.Timezone)
+	if !known {
+		return false, false
 	}
 	local := at.In(loc).Format("15:04")
-	return c.BusinessHours.Start <= local && local < c.BusinessHours.End
+	return c.BusinessHours.Start <= local && local < c.BusinessHours.End, true
 }
 
 // DomainsVerifiedBy reports whether every domain claimed by the grant occurs

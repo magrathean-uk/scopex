@@ -8,11 +8,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
+	"golang.org/x/text/unicode/norm"
 )
 
 type TargetType string
@@ -63,68 +63,67 @@ var opaquePart = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 // NormalizeDomain returns a DNS hostname in lowercase ASCII IDNA form.
 // It reports whether any one label mixes writing scripts.
 func NormalizeDomain(input string) (domain string, mixed bool, err error) {
-	if input == "" || len(input) > 1024 || !utf8.ValidString(input) {
-		return "", false, errors.New("invalid DNS name")
-	}
-	domain, err = idna.Lookup.ToASCII(input)
+	domain, err = normalizeDomain(input)
 	if err != nil {
-		return "", false, errors.New("invalid DNS name")
+		return "", false, err
+	}
+	return domain, mixedScript(domain), nil
+}
+
+func normalizeDomain(input string) (string, error) {
+	if input == "" || len(input) > 1024 || !utf8.ValidString(input) {
+		return "", reasonInvalidDomain
+	}
+	domain, err := idna.Lookup.ToASCII(input)
+	if err != nil {
+		return "", reasonInvalidDomain
 	}
 	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
 	labels := strings.Split(domain, ".")
 	if len(domain) > 253 || numericLabel.MatchString(labels[len(labels)-1]) {
-		return "", false, errors.New("invalid or ambiguous DNS name")
+		return "", reasonInvalidDomain
 	}
 	for _, label := range labels {
 		if !dnsLabel.MatchString(label) {
-			return "", false, errors.New("invalid DNS label")
+			return "", reasonInvalidDomain
 		}
 		if strings.HasPrefix(label, "xn--") {
-			decoded, err := idna.Lookup.ToUnicode(label)
-			if err != nil {
-				return "", false, errors.New("invalid IDNA label")
-			}
-			mixed = mixed || mixedLabel(decoded)
-		}
-	}
-	return domain, mixed, nil
-}
-
-func mixedLabel(label string) bool {
-	var script string
-	for _, r := range label {
-		for name, table := range unicode.Scripts {
-			if name != "Common" && name != "Inherited" && unicode.Is(table, r) {
-				if script != "" && script != name {
-					return true
-				}
-				script = name
-				break
+			if _, err := idna.Lookup.ToUnicode(label); err != nil {
+				return "", reasonInvalidDomain
 			}
 		}
 	}
-	return false
+	return domain, nil
 }
 
 // NormalizeDomains checks and normalises a bounded, duplicate-free domain list.
 func NormalizeDomains(domains []string) ([]string, error) {
-	if len(domains) == 0 || len(domains) > MaxTargets {
-		return nil, errors.New("invalid number of organisation domains")
+	result, _, err := normalizeDomains(domains)
+	return result, err
+}
+
+// normalizeDomains also returns the position of the wrong domain, or -1.
+func normalizeDomains(domains []string) ([]string, int, error) {
+	if len(domains) == 0 {
+		return nil, -1, reasonRequired
+	}
+	if len(domains) > MaxTargets {
+		return nil, -1, reasonTooMany
 	}
 	result := make([]string, len(domains))
 	seen := make(map[string]bool, len(domains))
 	for i, input := range domains {
-		name, _, err := NormalizeDomain(input)
+		name, err := normalizeDomain(input)
 		if err != nil {
-			return nil, err
+			return nil, i, err
 		}
 		if seen[name] {
-			return nil, errors.New("duplicate organisation domain")
+			return nil, i, reasonDuplicate
 		}
 		result[i] = name
 		seen[name] = true
 	}
-	return result, nil
+	return result, -1, nil
 }
 
 // Normalize returns the unique wire spelling of a selector.
@@ -135,7 +134,7 @@ func (s Selector) Normalize() (Selector, error) {
 	case Domain:
 		fields.Domain = s.Domain
 		host := strings.TrimPrefix(s.Domain, "*.")
-		normal, _, err := NormalizeDomain(host)
+		normal, err := normalizeDomain(host)
 		if err != nil {
 			return Selector{}, err
 		}
@@ -147,9 +146,9 @@ func (s Selector) Normalize() (Selector, error) {
 		fields.Scheme, fields.Host, fields.Port, fields.PathPrefix = s.Scheme, s.Host, s.Port, s.PathPrefix
 		r.Scheme = strings.ToLower(s.Scheme)
 		if r.Scheme != "http" && r.Scheme != "https" {
-			return Selector{}, errors.New("invalid URL scheme")
+			return Selector{}, reasonInvalidScheme
 		}
-		host, _, err := normalizeHost(s.Host)
+		host, err := normalizeHost(s.Host)
 		if err != nil {
 			return Selector{}, err
 		}
@@ -162,7 +161,7 @@ func (s Selector) Normalize() (Selector, error) {
 			r.PathPrefix = "/"
 		}
 		if !validPath(r.PathPrefix) {
-			return Selector{}, errors.New("invalid URL path prefix")
+			return Selector{}, reasonInvalidPath
 		}
 		if r.PathPrefix != "/" {
 			r.PathPrefix = strings.TrimSuffix(r.PathPrefix, "/")
@@ -171,11 +170,11 @@ func (s Selector) Normalize() (Selector, error) {
 		fields.CIDR = s.CIDR
 		prefix, err := netip.ParsePrefix(s.CIDR)
 		if err != nil {
-			return Selector{}, errors.New("invalid CIDR")
+			return Selector{}, reasonInvalidCIDR
 		}
 		if prefix.Addr().Is4In6() {
 			if prefix.Bits() < 96 {
-				return Selector{}, errors.New("ambiguous IPv4-mapped CIDR")
+				return Selector{}, reasonInvalidCIDR
 			}
 			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
 		}
@@ -183,33 +182,33 @@ func (s Selector) Normalize() (Selector, error) {
 	case CloudAccount:
 		fields.Provider, fields.AccountID = s.Provider, s.AccountID
 		if !opaquePart.MatchString(s.Provider) || !opaquePart.MatchString(s.AccountID) {
-			return Selector{}, errors.New("invalid cloud account")
+			return Selector{}, reasonInvalidAccount
 		}
 		r.Provider, r.AccountID = strings.ToLower(s.Provider), s.AccountID
 	case App:
 		fields.Store, fields.BundleID = s.Store, s.BundleID
 		if !opaquePart.MatchString(s.Store) || !opaquePart.MatchString(s.BundleID) {
-			return Selector{}, errors.New("invalid app")
+			return Selector{}, reasonInvalidApp
 		}
 		r.Store, r.BundleID = strings.ToLower(s.Store), s.BundleID
 	default:
-		return Selector{}, errors.New("unknown target type")
+		return Selector{}, reasonUnknownTargetType
 	}
 	if s != fields {
-		return Selector{}, errors.New("fields do not match target type")
+		return Selector{}, reasonWrongTargetFields
 	}
 	return r, nil
 }
 
-func normalizeHost(input string) (string, bool, error) {
+func normalizeHost(input string) (string, error) {
 	s := input
 	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
 		s = s[1 : len(s)-1]
 	}
 	if addr, err := netip.ParseAddr(s); err == nil && addr.Zone() == "" {
-		return addr.Unmap().String(), false, nil
+		return addr.Unmap().String(), nil
 	}
-	return NormalizeDomain(input)
+	return normalizeDomain(input)
 }
 
 func validPath(path string) bool {
@@ -248,51 +247,91 @@ func defaultPort(scheme string) uint16 {
 	return 80
 }
 
-// validateTargetBreadth limits positive scope. Exclusions can cover wider ranges.
-func (s Selector) validateTargetBreadth() error {
-	switch s.Type {
-	case Domain:
-		if !hasRegistrableDomain(strings.TrimPrefix(s.Domain, "*.")) {
-			return errors.New("target domain has no registrable domain")
-		}
-	case URL:
-		if _, err := netip.ParseAddr(s.Host); err != nil && !hasRegistrableDomain(s.Host) {
-			return errors.New("target URL host has no registrable domain")
-		}
-	case CIDR:
-		// Normalize has already converted IPv4-mapped CIDRs to native IPv4.
-		prefix := netip.MustParsePrefix(s.CIDR)
-		minimum := 48
-		if prefix.Addr().Is4() {
-			minimum = 16
-		}
-		if prefix.Bits() < minimum {
-			return errors.New("target CIDR is wider than the permitted prefix")
-		}
+// cidrTooWide limits the address range of a target. Exclusions can cover wider
+// ranges. Normalize has already converted IPv4-mapped CIDRs to native IPv4.
+func (s Selector) cidrTooWide() bool {
+	if s.Type != CIDR {
+		return false
 	}
-	return nil
+	prefix, err := netip.ParsePrefix(s.CIDR)
+	if err != nil {
+		return true
+	}
+	if prefix.Addr().Is4() {
+		return prefix.Bits() < 16
+	}
+	return prefix.Bits() < 48
 }
 
+// widerThanRegistrable reports a named target that covers hosts of more than one
+// owner. The answer depends on the public suffix list in this build.
+func (s Selector) widerThanRegistrable() bool {
+	name, ok := s.dnsName()
+	if !ok {
+		return false
+	}
+	if s.Type == Domain && name != s.Domain {
+		// Every name under a wildcard suffix such as *.kawasaki.jp is a suffix
+		// itself, although kawasaki.jp is not.
+		return !hasRegistrableDomain(name) || !hasRegistrableDomain("x."+name)
+	}
+	return !hasRegistrableDomain(name)
+}
+
+// dnsName returns the host name of a domain or URL selector without a wildcard.
+func (s Selector) dnsName() (name string, ok bool) {
+	switch s.Type {
+	case Domain:
+		return strings.TrimPrefix(s.Domain, "*."), true
+	case URL:
+		_, err := netip.ParseAddr(s.Host)
+		return s.Host, err != nil
+	default:
+		return "", false
+	}
+}
+
+// effectiveTLDPlusOne is a variable so that a test can change the list.
+var effectiveTLDPlusOne = publicsuffix.EffectiveTLDPlusOne
+
 func hasRegistrableDomain(host string) bool {
-	_, err := publicsuffix.EffectiveTLDPlusOne(host)
+	_, err := effectiveTLDPlusOne(host)
 	return err == nil
 }
 
-// Basis classifies the selector against verified organisation domains.
-func (s Selector) Basis(domains []string) Basis {
-	host := s.Host
-	switch s.Type {
-	case Domain:
-		host = strings.TrimPrefix(s.Domain, "*.")
-	case URL:
-		if _, err := netip.ParseAddr(host); err == nil {
-			return Asserted
-		}
-	default:
-		return Asserted
+// ParentDomains returns the names above a normalised domain up to its
+// registrable domain, which comes first. One owner holds all of them. A
+// registrable domain and a public suffix have none.
+func ParentDomains(domain string) []string {
+	registrable, err := effectiveTLDPlusOne(domain)
+	if err != nil {
+		return nil
 	}
+	var parents []string
+	for domain != registrable {
+		_, domain, _ = strings.Cut(domain, ".")
+		parents = append(parents, domain)
+	}
+	slices.Reverse(parents)
+	return parents
+}
+
+// liesUnder reports a selector whose host name is the domain or a name below it.
+func (s Selector) liesUnder(domain string) bool {
+	name, ok := s.dnsName()
+	if !ok {
+		return false
+	}
+	rest, ok := strings.CutSuffix(name, domain)
+	return ok && (rest == "" || strings.HasSuffix(rest, "."))
+}
+
+// Basis classifies the selector against verified organisation domains. A public
+// suffix proves nothing about the names below it, so the answer depends on the
+// list in this build.
+func (s Selector) Basis(domains []string) Basis {
 	for _, domain := range domains {
-		if (host == domain || strings.HasSuffix(host, "."+domain)) && hasRegistrableDomain(domain) {
+		if s.liesUnder(domain) && hasRegistrableDomain(domain) {
 			return OrgDomain
 		}
 	}
@@ -341,12 +380,12 @@ func parseTarget(input string) (Query, error) {
 	if strings.Contains(input, "://") {
 		return parseURL(input)
 	}
-	host, mixed, err := normalizeHost(input)
+	host, err := normalizeHost(input)
 	if err != nil {
 		return Query{}, err
 	}
 	ip, _ := netip.ParseAddr(host)
-	return Query{kind: Domain, host: host, ip: ip, MixedScript: mixed}, nil
+	return Query{kind: Domain, host: host, ip: ip, MixedScript: mixedScript(host)}, nil
 }
 
 var errAmbiguousPath = errors.New("ambiguous URL target path")
@@ -361,7 +400,7 @@ func parseURL(input string) (Query, error) {
 	if scheme != "http" && scheme != "https" {
 		return Query{}, errors.New("invalid URL target scheme")
 	}
-	host, mixed, err := normalizeHost(u.Hostname())
+	host, err := normalizeHost(u.Hostname())
 	if err != nil {
 		return Query{}, err
 	}
@@ -387,7 +426,7 @@ func parseURL(input string) (Query, error) {
 		return Query{}, errAmbiguousPath
 	}
 	return Query{kind: URL, host: host, ip: ip, scheme: scheme, port: port,
-		path: path, pathAlias: !validPath(path) || spacedDotSegment(path), MixedScript: mixed}, nil
+		path: path, pathAlias: !validPath(path) || spacedDotSegment(path), MixedScript: mixedScript(host)}, nil
 }
 
 // Matches reports whether the normalised selector covers the parsed concrete target.
@@ -445,21 +484,54 @@ func exclusionSegments(path string) []string {
 	return segments
 }
 
-func (s Selector) excludes(q Query, path []string) bool {
+// pathReadings holds the segments of one path as different servers read them:
+// as written, with each segment in its Unicode compatibility form, and with the
+// form applied to the whole path first, which can make new separators and dots.
+type pathReadings [3][]string
+
+func readPath(path string) pathReadings {
+	// The decomposed form also lets the comparison ignore the case of letters
+	// that have a composed character in one case only.
+	written := exclusionSegments(path)
+	var folded []string
+	for _, part := range written {
+		if part = strings.TrimRight(norm.NFKD.String(part), ". "); part != "" {
+			folded = append(folded, part)
+		}
+	}
+	return pathReadings{written, folded, exclusionSegments(norm.NFKD.String(path))}
+}
+
+// under reports whether the path is prefix or lies below it in any reading.
+func (r pathReadings) under(prefix pathReadings) bool {
+	for i, path := range r {
+		if len(prefix[i]) <= len(path) && slices.EqualFunc(prefix[i], path[:len(prefix[i])], strings.EqualFold) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s Selector) excludes(q Query, path pathReadings) bool {
 	if s.Matches(q) {
 		return true
 	}
 	if s.Type != URL || !s.matchesURLOrigin(q) {
 		return false
 	}
-	prefix := exclusionSegments(s.PathPrefix)
-	return len(prefix) <= len(path) && slices.EqualFunc(prefix, path[:len(prefix)], strings.EqualFold)
+	return path.under(readPath(s.PathPrefix))
 }
 
+// Match is what a grant says about one query. PartialExclusions are URL
+// exclusions that cover part of a host query, or that exclude the queried path
+// of the same host under another scheme or port, where the same application
+// often answers too. ExclusionsBelow are URL exclusions on the same host
+// strictly below the queried path. They do not deny the queried URL itself.
 type Match struct {
 	Targets           []int
 	Excluded          bool
 	PartialExclusions []Exclusion
+	ExclusionsBelow   []Exclusion
 	MixedScript       bool
 }
 
@@ -478,24 +550,33 @@ func (g Grant) MatchTarget(input string) (Match, error) {
 }
 
 // Match returns matching target indices. An exclusion always clears all matches.
+// A target that this build considers wider than a registrable domain matches
+// nothing: the grant may have been signed under another public suffix list.
 func (g Grant) Match(q Query) Match {
 	result := Match{MixedScript: q.MixedScript}
-	path := exclusionSegments(q.path)
+	path := readPath(q.path)
 	for _, exclusion := range g.Exclusions {
 		if exclusion.excludes(q, path) {
 			result.Excluded = true
-			result.PartialExclusions = nil
+			result.PartialExclusions, result.ExclusionsBelow = nil, nil
 			return result
 		}
-		if exclusion.Type == URL && q.kind == Domain && exclusion.Host == q.host {
+		if exclusion.Type != URL || exclusion.Host != q.host {
+			continue
+		}
+		prefix := readPath(exclusion.PathPrefix)
+		switch {
+		case q.kind == Domain || path.under(prefix):
 			result.PartialExclusions = append(result.PartialExclusions, exclusion)
+		case prefix.under(path):
+			result.ExclusionsBelow = append(result.ExclusionsBelow, exclusion)
 		}
 	}
 	if q.pathAlias {
 		return result
 	}
 	for i, target := range g.Targets {
-		if target.Matches(q) {
+		if target.Matches(q) && !target.widerThanRegistrable() {
 			result.Targets = append(result.Targets, i)
 		}
 	}
@@ -540,7 +621,7 @@ func ParseSelector(input string) (Selector, error) {
 		}
 		return (Selector{Type: App, Store: q.namespace, BundleID: q.id}).Normalize()
 	}
-	if host, _, err := normalizeHost(input); err == nil {
+	if host, err := normalizeHost(input); err == nil {
 		if ip, err := netip.ParseAddr(host); err == nil {
 			return (Selector{Type: CIDR, CIDR: netip.PrefixFrom(ip, ip.BitLen()).String()}).Normalize()
 		}

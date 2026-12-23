@@ -4,16 +4,18 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 
-	"modernc.org/sqlite"
+	_ "modernc.org/sqlite" // the "sqlite" driver
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 const schemaV1 = `
 CREATE TABLE leaves (
@@ -57,15 +59,40 @@ CREATE TABLE checkpoints (
 CREATE INDEX checkpoints_by_size ON checkpoints(size DESC, serial DESC);
 `
 
+// Version 2 gives each domain to one organisation and lets a reader page
+// through the grants of one organisation without walking the whole log.
+const schemaV2 = `
+CREATE TABLE organisation_domains (
+	domain TEXT PRIMARY KEY,
+	org_id TEXT NOT NULL REFERENCES organisations(id)
+) STRICT;
+CREATE INDEX grants_by_issue ON grants(org_id, issue_idx);
+CREATE INDEX grants_by_revocation ON grants(org_id, revoke_idx);
+`
+
+// Mode says whether OpenSQLite may make a new database.
+type Mode int
+
+const (
+	// Existing opens a Scopex database and refuses everything else.
+	Existing Mode = iota
+	// Create also makes a missing database, or fills one that has no tables.
+	Create
+)
+
 // SQLite is a WAL-backed store with private grant and evidence rows.
 type SQLite struct {
 	db *sql.DB
+	// current is set once the schema is known to be schemaVersion.
+	current atomic.Bool
 }
 
 var _ Store = (*SQLite)(nil)
 
-// OpenSQLite opens or creates a local SQLite file and applies schema migrations.
-func OpenSQLite(ctx context.Context, path string) (*SQLite, error) {
+// OpenSQLite opens a local Scopex database. A file that is not one is refused
+// before anything in it is changed. A database of an earlier schema version is
+// upgraded by its first Update, so that commands that only read leave it as it is.
+func OpenSQLite(ctx context.Context, path string, mode Mode) (*SQLite, error) {
 	if path == "" {
 		return nil, errors.New("database path is required")
 	}
@@ -73,76 +100,183 @@ func OpenSQLite(ctx context.Context, path string) (*SQLite, error) {
 	if err != nil {
 		return nil, errors.New("invalid database path")
 	}
-	name, err := os.OpenFile(absolute, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err == nil {
-		if err := name.Close(); err != nil {
-			return nil, errors.New("could not create private database file")
+	if mode == Create {
+		file, err := os.OpenFile(absolute, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		switch {
+		case err == nil:
+			if file.Close() != nil {
+				return nil, errors.New("could not create private database file")
+			}
+		case errors.Is(err, os.ErrNotExist):
+			return nil, errors.New("the folder for the database does not exist; create it first")
+		case !errors.Is(err, os.ErrExist):
+			return nil, errors.New("could not create the database file; check that its folder is writable")
 		}
-	} else if !errors.Is(err, os.ErrExist) {
-		return nil, errors.New("could not open database file")
 	}
 	info, err := os.Lstat(absolute)
-	if err != nil || !info.Mode().IsRegular() ||
-		(runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0) {
-		return nil, errors.New("database must be a private regular file")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNoDatabase
+	}
+	if err != nil {
+		return nil, errors.New("could not open database file")
+	}
+	if !privateFile(info) {
+		return nil, errors.New("database must be a private regular file; remove access for group and others")
+	}
+	version, err := schemaIn(ctx, absolute)
+	switch {
+	case err != nil:
+		return nil, err
+	case version == 0 && mode != Create:
+		return nil, ErrNotScopex
+	case version < 0 || version > schemaVersion:
+		return nil, unsupportedSchema(version)
 	}
 
-	uriPath := filepath.ToSlash(absolute)
-	if !strings.HasPrefix(uriPath, "/") {
-		uriPath = "/" + uriPath
-	}
-	u := url.URL{Scheme: "file", Path: uriPath}
-	query := url.Values{
+	// mode=rw: the driver itself must never create a file.
+	db, err := openURI(absolute, url.Values{
+		"mode":    {"rw"},
 		"_pragma": {"busy_timeout(5000)", "foreign_keys(1)"},
 		"_txlock": {"immediate"},
-	}
-	u.RawQuery = query.Encode()
-	db, err := sql.Open("sqlite", u.String())
+	})
 	if err != nil {
 		return nil, storageError(err)
 	}
 	db.SetMaxOpenConns(8)
 	db.SetMaxIdleConns(8)
-	var mode string
-	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err != nil || mode != "wal" {
+	var journal string
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journal); err != nil {
+		db.Close()
+		return nil, storageError(err)
+	}
+	if journal != "wal" {
 		db.Close()
 		return nil, errors.New("could not enable SQLite WAL mode")
 	}
 	s := &SQLite{db: db}
-	if err := s.migrate(ctx); err != nil {
-		db.Close()
-		return nil, err
+	s.current.Store(version == schemaVersion)
+	if version == 0 {
+		if err := s.create(ctx); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	return s, nil
 }
 
+func privateFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && (runtime.GOOS == "windows" || info.Mode().Perm()&0o077 == 0)
+}
+
+func openURI(absolute string, query url.Values) (*sql.DB, error) {
+	path := filepath.ToSlash(absolute)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}
+	return sql.Open("sqlite", u.String())
+}
+
+// schemaIn reads the schema version of a file through a read-only connection.
+// It returns 0 for a file without any table.
+func schemaIn(ctx context.Context, absolute string) (int, error) {
+	db, err := openURI(absolute, url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(5000)"}})
+	if err != nil {
+		return 0, storageError(err)
+	}
+	defer db.Close()
+	var objects, marked int
+	err = db.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN type = 'table' AND name = 'scopex_schema' THEN 1 END)
+		FROM sqlite_master`).Scan(&objects, &marked)
+	if hasCode(err, codeNotADatabase) {
+		return 0, ErrNotScopex
+	}
+	if err != nil {
+		return 0, storageError(err)
+	}
+	if objects == 0 {
+		return 0, nil
+	}
+	if marked == 0 {
+		return 0, ErrNotScopex
+	}
+	var version int
+	err = db.QueryRowContext(ctx, "SELECT version FROM scopex_schema WHERE id = 1").Scan(&version)
+	// A table of that name without the version is another program's.
+	if errors.Is(err, sql.ErrNoRows) || hasCode(err, codeError) {
+		return 0, ErrNotScopex
+	}
+	if err != nil {
+		return 0, storageError(err)
+	}
+	if version == 0 {
+		return 0, unsupportedSchema(version)
+	}
+	return version, nil
+}
+
+func unsupportedSchema(version int) error {
+	return fmt.Errorf("the database has schema version %d, which this version of Scopex does not support; use the version that wrote it, or a later one", version)
+}
+
 func (s *SQLite) Close() error { return storageError(s.db.Close()) }
 
-func (s *SQLite) migrate(ctx context.Context) error {
-	return s.Update(ctx, func(w Writer) error {
-		tx := w.(*transaction)
+// create fills an empty file. Another process may have done so since the file
+// was looked at, so it checks again inside the transaction.
+func (s *SQLite) create(ctx context.Context) error {
+	return s.run(ctx, false, func(tx *transaction) error {
 		err := tx.exec(`CREATE TABLE IF NOT EXISTS scopex_schema (
 			id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL
 		) STRICT`)
 		if err != nil {
 			return err
 		}
-		var version int
-		err = tx.row("SELECT version FROM scopex_schema WHERE id = 1").Scan(&version)
-		if errors.Is(err, sql.ErrNoRows) {
-			if err := tx.exec(schemaV1); err != nil {
-				return err
-			}
-			return tx.exec("INSERT INTO scopex_schema(id, version) VALUES (1, ?)", schemaVersion)
+		if _, err := tx.schema(); !errors.Is(err, ErrNotFound) {
+			return err
 		}
-		if err != nil {
-			return storageError(err)
+		if err := tx.exec(schemaV1 + schemaV2); err != nil {
+			return err
 		}
-		if version != schemaVersion {
-			return errors.New("unsupported SQLite schema version")
-		}
-		return nil
+		return tx.exec("INSERT INTO scopex_schema(id, version) VALUES (1, ?)", schemaVersion)
 	})
+}
+
+// upgrade brings a database of an earlier schema version up to date.
+func (s *SQLite) upgrade(ctx context.Context) error {
+	if s.current.Load() {
+		return nil
+	}
+	err := s.run(ctx, false, func(tx *transaction) error {
+		version, err := tx.schema()
+		if err != nil || version == schemaVersion {
+			return err
+		}
+		if version != 1 {
+			return unsupportedSchema(version)
+		}
+		if err := tx.exec(schemaV2); err != nil {
+			return err
+		}
+		registrations, err := tx.Registrations()
+		if err != nil {
+			return err
+		}
+		for _, r := range registrations {
+			for _, domain := range r.Entry.Domains {
+				// Version 1 let two organisations register one domain. Those
+				// leaves cannot be taken back, so the first keeps the domain.
+				if err := tx.exec("INSERT INTO organisation_domains(domain, org_id) VALUES (?, ?) ON CONFLICT(domain) DO NOTHING",
+					domain, r.Entry.OrgID); err != nil {
+					return err
+				}
+			}
+		}
+		return tx.exec("UPDATE scopex_schema SET version = ? WHERE id = 1", schemaVersion)
+	})
+	if err == nil {
+		s.current.Store(true)
+	}
+	return err
 }
 
 func (s *SQLite) View(ctx context.Context, fn func(Reader) error) error {
@@ -150,6 +284,9 @@ func (s *SQLite) View(ctx context.Context, fn func(Reader) error) error {
 }
 
 func (s *SQLite) Update(ctx context.Context, fn func(Writer) error) error {
+	if err := s.upgrade(ctx); err != nil {
+		return err
+	}
 	return s.run(ctx, false, func(tx *transaction) error { return fn(tx) })
 }
 
@@ -188,19 +325,8 @@ func (t *transaction) exec(query string, args ...any) error {
 	return storageError(err)
 }
 
-func storageError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	var dbErr *sqlite.Error
-	if errors.As(err, &dbErr) && dbErr.Code()&0xff == 19 { // SQLITE_CONSTRAINT
-		return ErrConflict
-	}
-	return errors.New("SQLite operation failed")
+func (t *transaction) schema() (int, error) {
+	var version int
+	err := t.row("SELECT version FROM scopex_schema WHERE id = 1").Scan(&version)
+	return version, storageError(err)
 }
