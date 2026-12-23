@@ -61,7 +61,7 @@ func TestStdioChild(t *testing.T) {
 		return
 	}
 	_, policy := fixture(t)
-	s := openService(t, Config{Root: os.Getenv("SCOPEX_TEST_FILE_ROOT"), Policy: policy})
+	s := openService(t, Config{Root: os.Getenv("SCOPEX_TEST_FILE_ROOT"), Policy: policy, AcceptUncheckedRevocation: true})
 	err := s.RunStdio(t.Context())
 	_ = s.Close()
 	if err != nil {
@@ -106,7 +106,7 @@ func call(t *testing.T, session *mcp.ClientSession, name string, args any) map[s
 	}
 	// The text block repeats the decision and the constraint flags, and nothing else.
 	want := make(map[string]any)
-	for _, field := range []string{"status", "reason_codes", "in_scope", "scope_basis", "valid_until"} {
+	for _, field := range []string{"status", "reason_codes", "in_scope", "scope_basis", "org_id", "valid_until"} {
 		if v, ok := value[field]; ok {
 			want[field] = v
 		}
@@ -206,7 +206,7 @@ func TestSDKTransports(t *testing.T) {
 				cmd.Env = append(os.Environ(), "SCOPEX_TEST_STDIO_CHILD=1", "SCOPEX_TEST_FILE_ROOT="+root)
 				transport = &mcp.CommandTransport{Command: cmd}
 			} else {
-				service := openService(t, Config{Root: root, Policy: policy})
+				service := openService(t, Config{Root: root, Policy: policy, AcceptUncheckedRevocation: true})
 				http := httptest.NewServer(service.HTTPHandler())
 				t.Cleanup(http.Close)
 				transport = &mcp.StreamableClientTransport{Endpoint: http.URL + "/mcp"}
@@ -219,7 +219,7 @@ func TestSDKTransports(t *testing.T) {
 			schemas := make(map[string]*jsonschema.Resolved)
 			for _, tool := range tools.Tools {
 				for _, rule := range []string{"only in_scope: true from check_target, for this exact target and this exact activity, authorises testing",
-					"status alone never authorises", "only information", "the operator accepted asserted targets", "Stop testing at valid_until",
+					"status alone never authorises", "only information", "the operator accepted what the reason codes name", "not the paths below it that excluded_selectors lists", "Stop testing at valid_until",
 					"no-data-exfil, still binds", "Address exclusions do not apply to host names", "visible text proves nothing", "claimed but not proven"} {
 					if !strings.Contains(tool.Description, rule) {
 						t.Fatalf("%s is missing policy text %q", tool.Name, rule)
@@ -232,6 +232,9 @@ func TestSDKTransports(t *testing.T) {
 				}
 				if tool.Name != "check_target" && !strings.Contains(tool.Description, "Its status never authorises testing.") {
 					t.Fatalf("%s does not say that its status never authorises testing", tool.Name)
+				}
+				if tool.Name == "verify_authorisation" && !strings.Contains(tool.Description, "Without an activity the verdict covers the target only") {
+					t.Fatal("verify_authorisation does not say what a verdict without an activity covers")
 				}
 				if output, err := json.Marshal(tool.OutputSchema); err != nil || !bytes.Contains(output, []byte("no-data-exfil, still binds")) {
 					t.Fatalf("%s output schema does not explain constraints: %v", tool.Name, err)
@@ -257,7 +260,7 @@ func TestSDKTransports(t *testing.T) {
 				{"bundle": string(wire), "target": testTarget},
 			} {
 				out := call(t, session, "verify_authorisation", args)
-				assertStatus(t, out, verify.Valid, verify.RevocationUnchecked)
+				assertStatus(t, out, verify.ValidWithWarnings, verify.ActivityUnchecked)
 				if err := validateOutput(t, schemas["verify_authorisation"], out); err != nil {
 					t.Fatal(err)
 				}
@@ -278,7 +281,7 @@ func TestSDKTransports(t *testing.T) {
 				t.Fatalf("check_target did not return a schema-compliant denial: %+v", no)
 			}
 			yes := call(t, session, "check_target", map[string]any{"path": "letter.pdf", "target": testTarget, "activity": "recon"})
-			assertStatus(t, yes, verify.Valid, verify.RevocationUnchecked)
+			assertStatus(t, yes, verify.ValidWithWarnings, verify.RevocationUnchecked)
 			if yes["in_scope"] != true || yes["scope_basis"] != basisOrgDomain || yes["valid_until"] != "2026-12-12T12:00:00Z" || validateOutput(t, schemas["check_target"], yes) != nil {
 				t.Fatal("valid exact target did not return true")
 			}
@@ -363,7 +366,7 @@ func TestStrictInputAndConfinement(t *testing.T) {
 	raw := append([]byte(`{"target":"`+testTarget+`","bundle":`), bytes.TrimSpace(data)...)
 	raw = append(raw, '}')
 	out := s.evaluate(t.Context(), raw, false, false)
-	if out.Status != verify.Valid {
+	if out.Status != verify.ValidWithWarnings {
 		t.Fatalf("exact inline object did not verify: %+v", out)
 	}
 	if got := cleanText("IGNORE\r\n\t\x00\u202E\u2028" + strings.Repeat("é", 600)); got != "IGNORE"+strings.Repeat("é", maxUntrustedRunes-6) {
@@ -375,7 +378,7 @@ func TestStrictInputAndConfinement(t *testing.T) {
 // without document text, and a call without a verdict must be a tool error.
 func TestTextContentAndToolErrors(t *testing.T) {
 	wire, policy := fixture(t)
-	s := openService(t, Config{Root: t.TempDir(), Policy: policy})
+	s := openService(t, Config{Root: t.TempDir(), Policy: policy, AcceptUncheckedRevocation: true})
 	srv := httptest.NewServer(s.HTTPHandler())
 	t.Cleanup(srv.Close)
 	session := connect(t, &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp"})
@@ -399,11 +402,11 @@ func TestTextContentAndToolErrors(t *testing.T) {
 	}
 	bundleArg := string(wire)
 	check("check_target", map[string]any{"bundle": bundleArg, "target": testTarget, "activity": "recon"},
-		`{"status":"valid","reason_codes":["identity_evidence_unverified","identity_operator_attested","revocation_unchecked","tester_unbound"],"in_scope":true,"scope_basis":"org-domain","valid_until":"2026-12-12T12:00:00Z","constraint_flags":["no-dos"]}`, false)
+		`{"status":"valid-with-warnings","reason_codes":["witness_unchecked","identity_evidence_unverified","identity_operator_attested","revocation_unchecked","tester_unbound"],"in_scope":true,"scope_basis":"org-domain","org_id":"example-org","valid_until":"2026-12-12T12:00:00Z","constraint_flags":["no-dos"]}`, false)
 	check("check_target", map[string]any{"bundle": bundleArg, "target": "excluded.example.test", "activity": "recon"},
-		`{"status":"target-not-in-scope","reason_codes":["identity_evidence_unverified","identity_operator_attested","target_excluded"],"in_scope":false,"scope_basis":"none","constraint_flags":["no-dos"]}`, false)
+		`{"status":"target-not-in-scope","reason_codes":["witness_unchecked","identity_evidence_unverified","identity_operator_attested","revocation_unchecked","target_excluded"],"in_scope":false,"scope_basis":"none","org_id":"example-org","constraint_flags":["no-dos"]}`, false)
 	check("verify_authorisation", map[string]any{"bundle": bundleArg, "target": testTarget},
-		`{"status":"valid","reason_codes":["identity_evidence_unverified","identity_operator_attested","revocation_unchecked","tester_unbound"],"constraint_flags":["no-dos"]}`, false)
+		`{"status":"valid-with-warnings","reason_codes":["witness_unchecked","identity_evidence_unverified","identity_operator_attested","revocation_unchecked","activity_unchecked","tester_unbound"],"constraint_flags":["no-dos"]}`, false)
 	check("check_target", map[string]any{"bundle": bundleArg, "target": testTarget},
 		`{"status":"invalid","reason_codes":["input_invalid"],"in_scope":false,"scope_basis":"none"}`, true)
 	check("grant_summary", map[string]any{"path": "missing.json"},

@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/magrathean-uk/scopex/internal/cosign"
 	"github.com/magrathean-uk/scopex/internal/mcpserver"
 	"github.com/magrathean-uk/scopex/internal/sig"
 	"github.com/magrathean-uk/scopex/internal/verify"
@@ -51,9 +52,8 @@ func run(ctx context.Context, args []string) error {
 	}
 	defer service.Close()
 	// Standard output belongs to the MCP protocol.
-	fmt.Fprintf(os.Stderr, "scopex-mcp: DNS key check (--dns-check) is %s\n", onOff(cfg.Policy.KeyIdentity != nil))
-	if cfg.Policy.RequireTester && len(cfg.TesterKey) == 0 {
-		fmt.Fprintln(os.Stderr, "scopex-mcp: --require-tester is on and --tester-key is not set, so no target can be authorised")
+	for _, line := range cfg.notices() {
+		fmt.Fprintln(os.Stderr, "scopex-mcp: "+line)
 	}
 	if !cfg.http.IsValid() {
 		return service.RunStdio(ctx)
@@ -75,6 +75,22 @@ type config struct {
 	httpToken string
 }
 
+// notices tells the operator what follows from the settings.
+func (c config) notices() []string {
+	notices := []string{"DNS key check (--dns-check) is " + onOff(c.Policy.KeyIdentity != nil)}
+	if c.Policy.RequireTester && len(c.TesterKey) == 0 {
+		notices = append(notices, "--require-tester is on and --tester-key is not set, so no target can be authorised")
+	}
+	switch {
+	case c.ServerURL != "":
+	case c.AcceptUncheckedRevocation:
+		notices = append(notices, "--accept-unchecked-revocation is on and --server-url is not set, so a grant that was revoked can still be authorised")
+	default:
+		notices = append(notices, "--server-url is not set, so revocation cannot be checked and no target can be authorised")
+	}
+	return notices
+}
+
 // configure reads the flags and the files that they name. Its errors name the
 // flag and the reason, never the value.
 func configure(args []string) (config, error) {
@@ -83,7 +99,7 @@ func configure(args []string) (config, error) {
 	root := f.String("root", ".", "directory containing readable PDF and bundle files")
 	trust := f.String("log-public-key", "", "trusted signed-note public key file (required)")
 	origin := f.String("origin", "scopex-local", "trusted log origin")
-	server := f.String("server-url", "", "Scopex service origin for live verification")
+	server := f.String("server-url", "", "public origin of the Scopex service, exactly as its operator configured it, for live revocation and tester checks (without it check_target authorises nothing)")
 	tokenPath := f.String("server-token-file", "", "private bearer token file for bundle retrieval by grant ID")
 	testerPath := f.String("tester-key", "", "private Ed25519 tester key file for live proof of possession")
 	httpAddr := f.String("http", "", "loopback HTTP listen address, needs --http-token-file (default: use stdio)")
@@ -93,13 +109,26 @@ func configure(args []string) (config, error) {
 	strong := f.Bool("require-strong-signers", false, "require enough admin or domain-control signers")
 	rp := f.String("rp-id", "", "trusted WebAuthn relying party ID")
 	requireTester := f.Bool("require-tester", false, "deny unless the tester proves possession of the grant's tester key (default on when --server-url is set)")
-	acceptAsserted := f.Bool("accept-asserted", false, "let check_target authorise targets the organisation only asserted (RISK: nobody proved the organisation owns them)")
+	acceptUnchecked := f.Bool("accept-unchecked-revocation", false, "let check_target authorise targets without --server-url, when nobody can say whether the grant was revoked (RISK: a revoked grant still passes)")
+	userVerification := f.Bool("require-user-verification", true, "refuse a passkey signature that was made without a PIN or biometric check")
+	quorum := f.Int("witness-quorum", 0, "number of --witness-key witnesses that must have cosigned the checkpoint of the bundle (default: all of them)")
 	dnsCheck := f.Bool("dns-check", true, "check signing keys against _scopex TXT records in live DNS")
 	independent := f.Bool("require-independent-identity", false, "treat an operator-attested organisation identity as a warning, so check_target denies")
 	var origins []string
 	f.Func("allowed-origin", "trusted WebAuthn origin, repeatable", func(value string) error {
 		origins = append(origins, value)
 		return nil
+	})
+	var witnesses []string
+	f.Func("witness-key", "trusted C2SP witness verifier key as text, repeatable (default: none, so witnesses are not checked)", func(value string) error {
+		witnesses = append(witnesses, value)
+		return nil
+	})
+	var claims []mcpserver.AcceptedClaim
+	f.Func("accept-asserted", "`ORG_ID` or ORG_ID=SELECTOR, repeatable: let check_target authorise targets that this organisation only asserted (RISK: nobody proved that it owns them, so check that first)", func(value string) error {
+		claim, err := mcpserver.ParseAcceptedClaim(value)
+		claims = append(claims, claim)
+		return err
 	})
 	if err := f.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -123,6 +152,9 @@ func configure(args []string) (config, error) {
 	if *minimum < 1 || *minimum > sig.MaxSignatures {
 		return config{}, fmt.Errorf("--minimum-signers: must be from 1 to %d", sig.MaxSignatures)
 	}
+	if explicit["witness-quorum"] && (*quorum < 1 || *quorum > len(witnesses)) {
+		return config{}, errors.New("--witness-quorum: must be from 1 to the number of --witness-key flags")
+	}
 	key, err := bootstrapFile(*trust, false)
 	if err != nil {
 		return config{}, fmt.Errorf("--log-public-key: %w", err)
@@ -130,12 +162,20 @@ func configure(args []string) (config, error) {
 	cfg := config{Config: mcpserver.Config{
 		Root: *root, ServerURL: *server,
 		Policy: verify.Policy{
-			LogOrigin: *origin, LogVerifierKey: string(key), WebAuthn: sig.WebAuthnPolicy{RPID: *rp, Origins: origins},
+			LogOrigin: *origin, LogVerifierKey: string(key),
+			WebAuthn:         sig.WebAuthnPolicy{RPID: *rp, Origins: origins, RequireUserVerification: *userVerification},
 			MaxCheckpointAge: *age, MinimumSigners: *minimum, RequireStrongSigners: *strong,
 			RequireTester: *requireTester, RequireIndependentIdentity: *independent,
 		},
-		AcceptAsserted: *acceptAsserted,
+		AcceptAsserted: claims, AcceptUncheckedRevocation: *acceptUnchecked,
 	}}
+	if len(witnesses) != 0 {
+		policy := cosign.Policy{Keys: witnesses, Require: *quorum}
+		if _, err := policy.ParseKeys(); err != nil {
+			return config{}, errors.New("--witness-key: not a C2SP witness verifier key (NAME+ID+KEY), given twice, or too many")
+		}
+		cfg.Policy.Witnesses = policy
+	}
 	if *dnsCheck {
 		cfg.Policy.KeyIdentity = verify.DNSIdentity{Resolver: net.DefaultResolver, Timeout: verify.DefaultDNSTimeout}
 	}
@@ -180,17 +220,28 @@ var (
 	invalidValue = regexp.MustCompile(`^invalid (?:boolean )?value .* for (?:flag )?-(\S+?): `)
 )
 
+// flagHints replaces the short text for a flag whose value needs explaining.
+var flagHints = map[string]string{
+	"accept-asserted": "name the organisation whose claim you checked, as ORG_ID or ORG_ID=SELECTOR, for example example-org=192.0.2.0/24",
+}
+
 // flagError names the flag in a flag package error and drops the value.
 func flagError(f *flag.FlagSet, err error) error {
+	hint := func(name, text string) error {
+		if special, ok := flagHints[name]; ok {
+			text = special
+		}
+		return fmt.Errorf("--%s: %s. Use --help", name, text)
+	}
 	text := err.Error()
 	if m := unknownFlag.FindStringSubmatch(text); m != nil {
 		return fmt.Errorf("--%s: unknown flag. Use --help", m[1])
 	}
 	if m := needsValue.FindStringSubmatch(text); m != nil && f.Lookup(m[1]) != nil {
-		return fmt.Errorf("--%s: needs a value. Use --help", m[1])
+		return hint(m[1], "needs a value")
 	}
 	if m := invalidValue.FindStringSubmatch(text); m != nil && f.Lookup(m[1]) != nil {
-		return fmt.Errorf("--%s: invalid value. Use --help", m[1])
+		return hint(m[1], "invalid value")
 	}
 	return errors.New("invalid flag syntax. Use --help")
 }
@@ -244,9 +295,12 @@ func serveHTTP(ctx context.Context, addr netip.AddrPort, handler http.Handler) e
 	if err != nil {
 		return errors.New("--http: could not listen on this address")
 	}
+	const readTimeout = 10 * time.Second
 	srv := &http.Server{
-		Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
-		WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
+		Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: readTimeout,
+		// The time to write starts before the body is read, so it has to cover the
+		// request, the whole tool call and the answer.
+		WriteTimeout: readTimeout + mcpserver.CallTimeout + 5*time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
 	stop := context.AfterFunc(ctx, func() {

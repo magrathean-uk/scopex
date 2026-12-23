@@ -16,6 +16,7 @@ import (
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/pdfcarrier"
+	"github.com/magrathean-uk/scopex/internal/remote"
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
@@ -36,7 +37,16 @@ const (
 	serverMismatch    verify.Reason = "server_mismatch"
 	grantIDMismatch   verify.Reason = "grant_id_mismatch"
 	internalError     verify.Reason = "internal_error"
+	// Why there is no tester proof. They stand beside tester_proof_required.
+	testerProofUnavailable verify.Reason = "tester_proof_unavailable"
+	testerProofRateLimited verify.Reason = "tester_proof_rate_limited"
+	testerProofRefused     verify.Reason = "tester_proof_refused"
+	testerProofClock       verify.Reason = "tester_proof_clock"
 )
+
+// ownReasons are the reason codes that this server adds to those of the verifier.
+var ownReasons = []verify.Reason{inputInvalid, sourceUnavailable, carrierInvalid, serverMismatch, grantIDMismatch, internalError,
+	testerProofUnavailable, testerProofRateLimited, testerProofRefused, testerProofClock}
 
 const maxActivityBytes = 64
 
@@ -102,7 +112,7 @@ func parseInput(wire []byte, targetRequired, activityRequired bool) (input, bool
 	case in.inline != nil:
 		return in, in.grantID == "" && in.serverURL == ""
 	default:
-		return in, grantID.MatchString(in.grantID) && in.serverURL != "" && len(in.serverURL) <= maxURLBytes
+		return in, grantID.MatchString(in.grantID) && in.serverURL != "" && len(in.serverURL) <= remote.MaxOriginBytes
 	}
 }
 
@@ -118,14 +128,17 @@ func (s *Service) source(ctx context.Context, in input) ([]byte, verify.Reason) 
 		if !pdf {
 			return wire, ""
 		}
+		// A PDF takes the place of the bundle request in CallTimeout.
+		ctx, cancel := context.WithTimeout(ctx, remote.RequestTimeout)
+		defer cancel()
 		attachment, err := pdfcarrier.Extract(ctx, wire)
 		if err != nil {
 			return nil, carrierInvalid
 		}
 		return attachment, ""
 	default:
-		provided, err := origin(in.serverURL)
-		if err != nil || s.upstream == nil || provided != s.upstream.base {
+		provided, err := remote.ParseOrigin(in.serverURL)
+		if err != nil || s.upstream == nil || provided != s.upstream.Origin() {
 			return nil, serverMismatch
 		}
 		wire, err := s.upstream.bundle(ctx, in.grantID)

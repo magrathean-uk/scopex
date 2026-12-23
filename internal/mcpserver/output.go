@@ -26,9 +26,13 @@ type result struct {
 	InScope   *bool          `json:"in_scope,omitempty"`
 	// ScopeBasis says which target basis the check_target decision used.
 	ScopeBasis string `json:"scope_basis,omitempty"`
+	// OrgID is set by check_target for an authenticated grant.
+	OrgID string `json:"org_id,omitempty"`
 	// ValidUntil is set by check_target only when InScope is true.
 	ValidUntil time.Time     `json:"valid_until,omitzero"`
 	Grant      *grantSummary `json:"grant,omitempty"`
+	// target is the query that the verdict is about.
+	target string
 	// failed marks an input, source or internal failure: no verdict was reached.
 	failed bool
 }
@@ -40,6 +44,7 @@ type decisionText struct {
 	Reasons    []verify.Reason `json:"reason_codes"`
 	InScope    *bool           `json:"in_scope,omitempty"`
 	ScopeBasis string          `json:"scope_basis,omitempty"`
+	OrgID      string          `json:"org_id,omitempty"`
 	ValidUntil time.Time       `json:"valid_until,omitzero"`
 	// Flags are the signed constraint flags, all of them known values.
 	Flags []grant.ConstraintFlag `json:"constraint_flags,omitempty"`
@@ -91,20 +96,19 @@ func failure(status verify.Status, reason verify.Reason) result {
 
 // validUntil returns the first instant after at when the grant stops applying:
 // not_after or the end of the business hours, whichever is earlier. It steps
-// through the minutes with the wall-clock rule of Constraints.AllowsTime, so a
-// clock change cannot move the end. A window never passes midnight, because a
-// grant requires its start to be before its end. The zero time means unknown.
+// through the minutes with the verifier's own rule, so neither a clock change nor
+// other time zone data can move the end. A window never passes midnight, because
+// a grant requires its start to be before its end. The zero time means unknown.
 func validUntil(g grant.Grant, at time.Time) time.Time {
-	hours := g.Constraints.BusinessHours
-	if hours == nil {
+	if g.Constraints.BusinessHours == nil {
 		return g.NotAfter
 	}
-	loc, err := time.LoadLocation(hours.Timezone)
-	if err != nil {
-		return time.Time{}
-	}
 	for end := at.Truncate(time.Minute).Add(time.Minute); end.Before(g.NotAfter); end = end.Add(time.Minute) {
-		if local := end.In(loc).Format("15:04"); local < hours.Start || local >= hours.End {
+		allowed, known := g.Constraints.AllowsTime(end)
+		if !known {
+			return time.Time{}
+		}
+		if !allowed {
 			return end.UTC()
 		}
 	}
