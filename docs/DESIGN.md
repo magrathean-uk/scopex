@@ -12,7 +12,15 @@ Constraints: a small testing firm cannot get DNS changed at the client for each 
 
 Parties: the **organisation** (owns targets), its **signers** (people entitled to authorise testing), the **tester** (firm or person, holds a tester key), the **verifier** (AI agent, tool or person), the **operator** (runs Scopex), **witnesses** and **monitors** (third parties watching the log).
 
-Trust goal: the operator cannot forge a grant, cannot hide one, and cannot rewrite history. Signing keys never leave the organisation's people. Everything the operator asserts is in an append-only log that others can audit.
+Trust goal: the operator cannot alter a grant after a signer has signed it, and never holds a signer's private key. Signing keys never leave the organisation's people. What the operator asserts goes into a log that others can audit.
+
+The operator is not prevented from enrolling a key of its own for an organisation, signing a grant with it and logging both. Under the default policy that grant verifies as `valid`, with `identity_operator_attested` as information only. These controls detect or refuse operator misbehaviour:
+
+- Forging: a monitor that follows the organisation's domain reports the added key and the grant. A verifier that sets both `--dns-check` and `--require-independent-identity` returns plain `valid` only when every signing key is listed in the organisation's `_scopex.<domain>` TXT record.
+- Hiding (showing a verifier a log that monitors do not see): comparing checkpoints between independent readers, or requiring witness cosignatures with `scopex anchor verify`.
+- Rewriting: the consistency check against a checkpoint that a monitor or witness saved earlier. A Bitcoin timestamp shows that a checkpoint existed by a given time.
+
+None of these protects a verifier by default. Monitors, witnesses and timestamps have to be set up, and grant verification checks neither cosignatures nor other readers' checkpoints. `scopex-mcp` runs the DNS check by default on a host with a network, but without `--require-independent-identity` it still accepts an `idp-admin` key that DNS does not list. See [Known limitations](LIMITATIONS.md) for what remains open.
 
 ### Organisation identity (one-time, done by the organisation, not the tester)
 
@@ -72,7 +80,7 @@ Output: a structured verdict with `status` (`valid`, `valid-with-warnings`, `inv
 | Forged PDF | No valid signature, no log entry: `invalid`. |
 | Stolen genuine grant | Tester key proof of possession; without it `tester_bound=false` and the verdict says so. |
 | Insider without authority signs | Signer assurance levels, default policy, optional two-signer rule, org monitoring of its own log entries. |
-| Operator registers a fake org or key | Entries are public; identity evidence is provider-signed and checkable by bundle holders; DNS level cannot be faked by the operator. |
+| Operator registers a fake org or key | Entries are public; identity evidence is provider-signed and checkable by bundle holders; a logged DNS level is only the operator's claim until the verifier checks live DNS (`--dns-check` with `--require-independent-identity`). |
 | Operator rewrites or forks the log | Consistency proofs, witness cosignatures, Bitcoin timestamps. |
 | Use after revocation | Online revocation lookup; offline verdicts carry checkpoint age and a freshness limit. |
 | Look-alike targets | IDNA and normalisation before matching; mixed-script hostnames flagged. |
