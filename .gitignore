@@ -4,3 +4,20 @@
 /scopex
 /scopexd
 /scopex-witness
+.DS_Store
+# Keys, databases and state files that the commands write in the working folder
+*.key
+*.seed
+*.sqlite
+*.sqlite-*
+*.scopexd-lease*
+*.anchor-state.json
+*.anchor-progress
+scopex-monitor.json
+# Fuzzing output: a failing input can be a working forgery
+**/testdata/fuzz/
+crash-*
+timeout-*
+oom-*
+slow-unit-*
+/corpus/

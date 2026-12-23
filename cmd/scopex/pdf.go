@@ -4,14 +4,9 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"net"
 	"strings"
-	"time"
 
-	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/pdfcarrier"
-	"github.com/magrathean-uk/scopex/internal/sig"
-	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
 func init() {
@@ -80,66 +75,18 @@ func (c *command) pdfExtract(ctx context.Context, args []string) (int, error) {
 func (c *command) pdfVerify(ctx context.Context, args []string) (int, error) {
 	f := flags("pdf verify")
 	input := f.String("pdf", "", "Input PDF `file`, or give FILE first.")
-	target := f.String("target", "", descTarget+" Required.")
-	public := f.String("log-public-key", "", descLogPublic)
-	origin := f.String("origin", localOrigin, descExpectOrig)
-	rawAt := f.String("at", "", descEvalTime)
-	dbPath := f.String("db", "", "SQLite database `file` for live revocation checks. Default: none, so no live check.")
-	age := f.Duration("max-checkpoint-age", 0, descMaxAge)
-	minimum := f.Int("minimum-signers", 0, descMinSigners)
-	strong := f.Bool("require-strong-signers", false, descStrong)
-	rp := f.String("rp-id", "", descRP)
-	activity := f.String("activity", "", descActivity)
-	dnsCheck := f.Bool("dns-check", false, descDNS)
-	independent := f.Bool("require-independent-identity", false, descIndep)
-	var origins stringsFlag
-	f.Var(&origins, "allowed-origin", descOrigins)
+	v := newVerifyFlags(f)
 	if err := c.parsePDF(f, args, input); err != nil {
 		return 2, err
 	}
-	if *target == "" {
-		return 2, errors.New("target is required")
+	if err := v.check("pdf"); err != nil {
+		return 2, err
 	}
 	wire, err := readPDF(ctx, *input)
 	if err != nil {
 		return 2, err
 	}
-	at, err := instant(*rawAt, time.Now())
-	if err != nil {
-		return 2, err
-	}
-	policy := verify.Policy{
-		LogOrigin: *origin, MaxCheckpointAge: *age, MinimumSigners: *minimum,
-		RequireStrongSigners: *strong, WebAuthn: sig.WebAuthnPolicy{RPID: *rp, Origins: origins},
-		Activity: grant.Activity(*activity), RequireIndependentIdentity: *independent,
-	}
-	if *dnsCheck {
-		policy.KeyIdentity = verify.DNSIdentity{Resolver: net.DefaultResolver, Timeout: verify.DefaultDNSTimeout}
-	}
-	if *public != "" {
-		trust, err := readFile(*public, 512)
-		if err != nil {
-			return 2, err
-		}
-		policy.LogVerifierKey = strings.TrimSpace(string(trust))
-	}
-	if *dbPath != "" {
-		db, err := openExisting(ctx, *dbPath)
-		if err != nil {
-			return 2, err
-		}
-		defer db.Close()
-		live := dbRevocations{db}
-		policy.Revocations, policy.KeyRevocations = live, live
-	}
-	verdict := verify.VerifyBytes(ctx, wire, *target, at, policy, nil)
-	if err := c.output(verdict, string(verdict.Status)); err != nil {
-		return 2, err
-	}
-	if verdict.Status != verify.Valid {
-		return 1, nil
-	}
-	return 0, nil
+	return c.verifyWire(ctx, wire, v)
 }
 
 func readPDF(ctx context.Context, path string) ([]byte, error) {
