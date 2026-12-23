@@ -5,6 +5,7 @@ cd -- "$(dirname -- "$0")/.."
 work="$(mktemp -d "${TMPDIR:-/tmp}/scopex-e2e.XXXXXXXX")"
 cleanup() {
     rm -f -- "$work"/{scopex,state.sqlite,state.sqlite-shm,state.sqlite-wal,state.sqlite.scopexd-lease,state.sqlite.scopexd-lease-journal,state.sqlite.head,signer.key,signer.pub,tester.key,tester.pub,log.key,log.pub,evidence,grant.json,draft-copy.json,signature.json,bundle.json,tampered.json,refreshed.json,old.note,new.note,consistency.json,inclusion.json,entry.json,revocation.json,forged.json,member-grant.json,member-signature.json,member-bundle.json}
+    rm -rf -- "$work/demo"
     rmdir -- "$work"
 }
 trap cleanup EXIT
@@ -143,5 +144,19 @@ expect_json 1 valid-with-warnings '"key_revoked_after_issuance"' bundle verify -
     --log-key "$work/log.key" --out "$work/member-bundle.json" > /dev/null
 expect_json 1 valid-with-warnings '"signer_member_assurance"' bundle verify --bundle "$work/member-bundle.json" \
     --log-public-key "$work/log.pub" --target 'ok.example.test'
+
+"$scopex" log checkpoint --db "$db" --log-key "$work/log.key" > /dev/null
+expect_json 0 valid '' log audit --db "$db" --log-key "$work/log.key"
+
+# The demonstration answers its three questions as it says.
+"$scopex" --json demo --out "$work/demo" > /dev/null
+demo() {
+    (cd "$work/demo" && "$scopex" --json pdf verify authorisations/demonstration-letter.pdf --target "$1" --activity "$2" \
+        --log-public-key private/demonstration-log.pub --db private/demonstration-log.sqlite \
+        --log-key private/demonstration-log.key 2>/dev/null) || true
+}
+[[ "$(demo https://app.example.test/login vuln-scan)" == *'"status":"valid"'* ]]
+[[ "$(demo https://payroll.example.test/ vuln-scan)" == *'"status":"target-not-in-scope"'* ]]
+[[ "$(demo https://app.example.test/login exploit)" == *'"status":"activity-not-authorised"'* ]]
 
 printf '%s\n' 'Scopex local workflow passed.'

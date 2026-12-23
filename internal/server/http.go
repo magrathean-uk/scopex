@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
-	"github.com/magrathean-uk/scopex/internal/logsign"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
@@ -262,10 +261,6 @@ func callStack() []string {
 	}
 }
 
-// loggedCauses have fixed texts without private data.
-var loggedCauses = []error{store.ErrInconsistent, logsign.ErrKeyMismatch, logsign.ErrHeadMismatch,
-	logsign.ErrClockBehind, logsign.ErrRolledBack}
-
 // logFailure records the class of an error. Its text can hold private data.
 func (s *Server) logFailure(ctx context.Context, message string, err error, attrs ...any) {
 	state := "live"
@@ -277,22 +272,8 @@ func (s *Server) logFailure(ctx context.Context, message string, err error, attr
 	case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
 		state = "cancelled"
 	}
-	for _, cause := range loggedCauses {
-		if errors.Is(err, cause) {
-			attrs = append(attrs, "cause", cause.Error())
-			break
-		}
-	}
-	var stored *store.Error
-	var driver interface{ Code() int } // of the database driver, for the private state
-	switch {
-	case errors.As(err, &stored):
-		attrs = append(attrs, "sqlite_code", stored.Code)
-	case errors.As(err, &driver):
-		attrs = append(attrs, "sqlite_code", driver.Code())
-	}
 	s.logger.Error(message, append([]any{"request_id", requestID(ctx),
-		"error_type", fmt.Sprintf("%T", err), "context", state}, attrs...)...)
+		"error_type", fmt.Sprintf("%T", err), "context", state}, append(attrs, s.failureCause(err)...)...)...)
 }
 
 func keepCause(w http.ResponseWriter, err error) {

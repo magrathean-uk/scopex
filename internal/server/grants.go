@@ -924,7 +924,7 @@ func (s *Server) approve(r *http.Request, a actor, input signingRequest) (approv
 			return result, err
 		}
 		if c.challenge != sig.PurposeGrant.Challenge(digest) {
-			return result, errForbidden
+			return result, errCeremonyExpired
 		}
 	} else if input.Ceremony != "" {
 		return result, errInvalid

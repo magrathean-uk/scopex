@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -154,6 +155,13 @@ func dbURI(path string, q url.Values) (string, error) {
 
 func openState(ctx context.Context, path string) (*sql.DB, error) {
 	bad := errors.New("could not initialise private server state")
+	// The error of a statement can quote it, so only the SQLite code gets out.
+	refuse := func(err error) error {
+		if failure := databaseError(err); failure != nil {
+			return fmt.Errorf("could not initialise private server state: %w", failure)
+		}
+		return bad
+	}
 	uri, err := dbURI(path, url.Values{"_pragma": {"busy_timeout(5000)", "foreign_keys(1)"}})
 	if err != nil {
 		return nil, bad
@@ -167,7 +175,7 @@ func openState(ctx context.Context, path string) (*sql.DB, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		db.Close()
-		return nil, bad
+		return nil, refuse(err)
 	}
 	if err := migrateState(ctx, tx); err != nil {
 		tx.Rollback()
@@ -175,11 +183,11 @@ func openState(ctx context.Context, path string) (*sql.DB, error) {
 		if errors.Is(err, errNewerState) {
 			return nil, err
 		}
-		return nil, bad
+		return nil, refuse(err)
 	}
 	if err := tx.Commit(); err != nil {
 		db.Close()
-		return nil, bad
+		return nil, refuse(err)
 	}
 	return db, nil
 }

@@ -170,7 +170,7 @@ func letter(b bundle.Bundle, serverURL, verifyURL string) [][]letterLine {
 		e := b.Keys[i].Enrolment.Entry
 		role := "role title: " + notRecorded
 		if e.RoleTitle != "" {
-			role = e.RoleTitle
+			role = "role title as stated by the signer: " + e.RoleTitle
 		}
 		status := ""
 		if revocation := b.Keys[i].Revocation; revocation != nil {

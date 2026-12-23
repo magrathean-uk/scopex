@@ -57,6 +57,7 @@ func migrateAccounts(ctx context.Context, tx *sql.Tx) error {
 		{"server_policies", "changed", "INTEGER NOT NULL DEFAULT 0"},
 		{"server_policies", "changed_by", "TEXT NOT NULL DEFAULT ''"},
 		{"server_policies", "confirmed_by", "TEXT NOT NULL DEFAULT ''"},
+		{"server_presenters", "creator", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		var present int
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info(?) WHERE name=?`,

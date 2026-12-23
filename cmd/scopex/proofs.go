@@ -319,7 +319,8 @@ func init() {
 	addHelp(map[string]cmdHelp{
 		"tester sign-up": {
 			summary: "Write the request that creates a tester account on scopexd. It proves that you hold the private key, " +
-				"which stays here. The signature is good for this server and this nonce only. A nonce lasts five minutes and works once.",
+				"which stays here. The signature is good for this server and this nonce only. A nonce lasts five minutes and works once. " +
+				"To create the account over the network, use 'scopex tester signup'.",
 			output: "Final outcome: 'sign-up written' on standard output. The file given with -out holds the JSON body for POST /v1/testers.",
 		},
 		"tester prove": {

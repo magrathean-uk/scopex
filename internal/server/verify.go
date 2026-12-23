@@ -362,7 +362,7 @@ func (s *Server) verifyRoutes() {
 	s.mux.HandleFunc("DELETE /v1/grants/{grant}/presenters", withoutBody(s.ownerRoute(true, s.revokePresenter)))
 	s.mux.HandleFunc("DELETE /v1/grants/{grant}/presenters/{token_id}", withoutBody(s.ownerRoute(true, s.revokePresenter)))
 	s.mux.HandleFunc("GET /v1/verify/nonce", s.testerNonce)
-	s.mux.HandleFunc("POST /v1/verify", s.verifyGrant)
+	s.mux.HandleFunc("POST /v1/verify", s.whileSigning(s.verifyGrant))
 }
 
 // presenterSchema holds the tokens that allow verification of one grant.

@@ -226,8 +226,8 @@ func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	org := stableID("org", name, id.Issuer, id.Tenant)
 	a := actor{org: org, principal: stableID("principal", org, id.Subject), admin: id.Admin}
-	if !s.accountRate.Allow(a.id(), now) {
-		w.Header().Set("Retry-After", "60")
+	if ok, wait := s.accountRate.AllowWait(a.id(), now); !ok {
+		retryAfter(w, wait)
 		s.signInProblem(w, r, http.StatusTooManyRequests, "rate_limited")
 		return
 	}
@@ -453,12 +453,14 @@ func (s *Server) newTesterToken(w http.ResponseWriter, r *http.Request, a actor)
 	}
 	defer unlock()
 	err = transact(r.Context(), s.state, func(tx *sql.Tx) error {
-		var err error
-		token, err = s.insertTesterToken(r.Context(), tx, a)
+		err := s.countTokenChange(r.Context(), tx, a.tester)
+		if err == nil {
+			token, err = s.insertTesterToken(r.Context(), tx, a)
+		}
 		return err
 	})
 	if err != nil {
-		failed(w, r, err)
+		failedWithDetail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, token)

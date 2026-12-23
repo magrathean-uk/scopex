@@ -30,7 +30,7 @@ cleanup() {
         kill -TERM "$fixture_pid" 2>/dev/null || true
         wait "$fixture_pid" 2>/dev/null || true
     fi
-    rm -f -- "$work"/{scopexd,scopex,fixture,fixture.log,server.log,config.json,provider.json,state.sqlite,state.sqlite-shm,state.sqlite-wal,state.sqlite.scopexd-lease,state.sqlite.scopexd-lease-journal,state.sqlite.head,keys,headers,body,alice.jar,amir.jar,log.key,log.pub,tester.key,tester.pub,alice.key,alice.pub,amir.key,amir.pub,grant.json,readback.json,bundle.json,alice.sig,amir.sig,nonce.json,proof.json,signup-nonce.json,signup.json,old.note,new.note,consistency.json,intent.json,revoke.json,witness,witness.seed,witness.pub,witness.sqlite,witness.sqlite-shm,witness.sqlite-wal,witness.log,calendar.json,calendar.log,anchor.progress,anchoring.json,signed-status.json}
+    rm -f -- "$work"/{scopexd,scopex,fixture,fixture.log,server.log,config.json,provider.json,state.sqlite,state.sqlite-shm,state.sqlite-wal,state.sqlite.scopexd-lease,state.sqlite.scopexd-lease-journal,state.sqlite.head,keys,headers,body,alice.jar,amir.jar,log.key,log.pub,tester.key,tester.pub,alice.key,alice.pub,amir.key,amir.pub,grant.json,readback.json,bundle.json,alice.sig,amir.sig,nonce.json,proof.json,signup-nonce.json,signup.json,alice-options.json,alice-enrolment.json,amir-options.json,amir-enrolment.json,token,letter.pdf,letter-bundle.json,online-draft.json,old.note,new.note,consistency.json,intent.json,revoke.json,witness,witness.seed,witness.pub,witness.sqlite,witness.sqlite-shm,witness.sqlite-wal,witness.log,calendar.json,calendar.log,anchor.progress,anchoring.json,signed-status.json}
     rmdir -- "$work"
 }
 trap cleanup EXIT
@@ -176,8 +176,12 @@ for signer in alice amir; do
     request 200 session http://localhost/v1/session -b "$work/$signer.jar"
     csrf="$(jq -er .csrf_token "$work/body")"
     org="$(jq -er .org_id "$work/body")"
-    body="$(jq -n --arg key "$(cat "$work/$signer.pub")" '{public_key:$key}')"
-    acall 201 add-key "$signer" /v1/org/keys/ed25519 "$csrf" "${json[@]}" --data-binary "$body"
+    # The holder of the key signs the server's challenge before the key is public.
+    acall 200 key-options "$signer" /v1/org/keys/ed25519/options "$csrf" -X POST
+    cp "$work/body" "$work/$signer-options.json"
+    "$cli" key prove --key "$work/$signer.key" --options "$work/$signer-options.json" --org "$org" \
+        --origin http://localhost --out "$work/$signer-enrolment.json" >/dev/null
+    acall 201 add-key "$signer" /v1/org/keys/ed25519 "$csrf" "${json[@]}" --data-binary "@$work/$signer-enrolment.json"
     key_id="$(jq -er '.key_id | select(startswith("key-"))' "$work/body")"
     jq -e '.assurance == "idp-admin" and .alg == "ed25519"' "$work/body" >/dev/null
     if [[ "$signer" == alice ]]; then
@@ -271,19 +275,12 @@ done
 jq -e '(.cosignatures | length) > 0' "$work/body" >/dev/null
 tcall 200 anchored-bundle "/v1/grants/$grant_id/bundle"
 jq -e '(.cosignatures | length) > 0' "$work/body" >/dev/null
-stamped=
 for ((attempt=0; attempt<100; attempt++)); do
-    [[ -z "$stamped" ]] || break
-    for ((size=0; size<=after; size++)); do
-        request 200 timestamp "http://localhost/v1/log/checkpoints/$size/anchoring"
-        if jq -e 'has("timestamp_proof")' "$work/body" >/dev/null; then
-            stamped=1
-            break
-        fi
-    done
-    [[ -n "$stamped" ]] || sleep 0.1
+    code="$("${http[@]}" -o "$work/body" -w '%{http_code}' http://localhost/v1/log/checkpoints/timestamped)"
+    [[ "$code" == 200 ]] && break
+    sleep 0.1
 done
-[[ -n "$stamped" ]]
+[[ "$code" == 200 ]] && jq -e 'has("timestamp_proof")' "$work/body" >/dev/null
 
 request 200 tester-nonce http://localhost/v1/verify/nonce
 cp "$work/body" "$work/nonce.json"
@@ -295,6 +292,10 @@ request 200 online-verification http://localhost/v1/verify "${json[@]}" --data-b
 jq -e '.status=="valid" and .tester_bound' "$work/body" >/dev/null
 request 200 replay-proof http://localhost/v1/verify "${json[@]}" --data-binary "$bound"
 jq -e '.status=="invalid" and (.reason_codes | index("tester_proof_invalid"))' "$work/body" >/dev/null
+
+# The same steps with the tester commands.
+(umask 077; printf '%s\n' "$tester_token" >"$work/token")
+"$cli" --json tester status --server "http://$address" --token-file "$work/token" --grant-id "$grant_id" | jq -e '.status=="issued"' >/dev/null
 
 tcall 201 presenter "/v1/grants/$grant_id/presenters" -X POST
 presenter_token="$(jq -er .token "$work/body")"
@@ -309,18 +310,19 @@ acall 200 revoke-intent alice "$revoke/options" "$alice_csrf" "${json[@]}" --dat
 cp "$work/body" "$work/intent.json"
 "$cli" grant sign-revocation --grant "$work/grant.json" --key "$work/alice.key" --key-id "$alice_key" \
     --options "$work/intent.json" --out "$work/revoke.json" >/dev/null
-acall 204 revoke-grant alice "$revoke" "$alice_csrf" "${json[@]}" --data-binary "@$work/revoke.json"
+acall 200 revoke-grant alice "$revoke" "$alice_csrf" "${json[@]}" --data-binary "@$work/revoke.json"
+jq -e '.v==2 and (.revocations | any(.entry.type=="grant.revoke"))' "$work/body" >/dev/null
 request 200 online-revoked http://localhost/v1/verify "${json[@]}" --data-binary "$present"
 jq -e '.status=="revoked" and (.reason_codes | index("grant_revoked"))' "$work/body" >/dev/null
 # Convert padded standard base64 to unpadded base64url for the digest route.
 digest="$(jq -er '.grant_entry.entry.grant_digest | gsub("\\+";"-") | gsub("/";"_") | rtrimstr("=")' "$work/bundle.json")"
-request 200 public-revocation "http://localhost/v1/log/orgs/$org_id/grants/$digest/revocation"
-jq -e '.revoked_at != null' "$work/body" >/dev/null
+request 400 unsigned-revocation "http://localhost/v1/log/orgs/$org_id/grants/$digest/revocation"
 request 200 signed-revocation "http://localhost/v1/log/orgs/$org_id/grants/$digest/revocation?from=$after"
 jq -e '.v==2 and (.revocations | any(.entry.type=="grant.revoke")) and (.checkpoint | startswith("scopex-e2e\n"))' "$work/body" >/dev/null
-acall 204 revoke-key alice "/v1/org/keys/$alice_key/revoke" "$alice_csrf" -X POST
-request 200 public-key-revocation "http://localhost/v1/log/orgs/$org_id/keys/$alice_key/revocation"
-jq -e '.revoked_at != null' "$work/body" >/dev/null
+acall 200 revoke-key alice "/v1/org/keys/$alice_key/revoke" "$alice_csrf" -X POST
+jq -e '.entry.type=="key.revoke" and (.proof.hashes|length)>0 and (.checkpoint|startswith("scopex-e2e\n"))' "$work/body" >/dev/null
+request 200 signed-key-revocation "http://localhost/v1/log/orgs/$org_id/keys/$alice_key/revocation?from=$after&grant=$digest"
+jq -e '.revocations | any(.entry.type=="key.revoke")' "$work/body" >/dev/null
 
 stop_daemon
 

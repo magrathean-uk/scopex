@@ -240,15 +240,7 @@ func (f *httpFixture) addSigner(c cookieHeader, private ed25519.PrivateKey, dns 
 // enrol asks for a raw key with the proof that its holder takes part.
 func (f *httpFixture) enrol(c cookieHeader, private ed25519.PrivateKey, dns string) *httptest.ResponseRecorder {
 	f.t.Helper()
-	options := decodeValue[struct {
-		Ceremony  string `json:"ceremony_id"`
-		Challenge []byte `json:"challenge"`
-	}](f.t, expect(f.t, f.org(c, http.MethodPost, "/v1/org/keys/ed25519/options", nil), http.StatusOK))
-	public := private.Public().(ed25519.PublicKey)
-	return f.org(c, http.MethodPost, "/v1/org/keys/ed25519", map[string]any{
-		"ceremony_id": options.Ceremony, "public_key": []byte(public), "dns_domain": dns,
-		"signature": ed25519.Sign(private, sig.EnrolmentMessage(fakeOrigin, c.org, options.Challenge, public)),
-	})
+	return f.org(c, http.MethodPost, "/v1/org/keys/ed25519", f.rawKeyRequest(c, private, dns))
 }
 
 func generateSigner(t *testing.T) ed25519.PrivateKey {

@@ -74,6 +74,7 @@ type Server struct {
 
 	anchoring *anchoring
 	accounts  *accountState
+	gate      requestGate
 	clock     func() time.Time
 
 	background     sync.WaitGroup
@@ -82,7 +83,6 @@ type Server struct {
 	storage      writeHealth
 	witnessAhead atomic.Int64 // size of a larger tree that a witness reports, or 0
 	auditFailed  atomic.Bool
-	lowSpace     atomic.Bool // set by maintain
 
 	writes    sync.Mutex
 	domainsMu sync.RWMutex
@@ -229,8 +229,8 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 		problem(w, r, http.StatusServiceUnavailable, "not_ready")
 		return
 	}
-	if s.lowSpace.Load() {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warnings": []string{"low_disk_space"}})
+	if warnings := s.storageWarnings(); warnings != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warnings": warnings})
 		return
 	}
 	s.health(w, r)

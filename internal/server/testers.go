@@ -41,25 +41,6 @@ CREATE INDEX IF NOT EXISTS server_invitations_by_org ON server_invitations(org, 
 
 var errQuota = errors.New("quota exceeded")
 
-// migrateDrafts adds the creation time used for the 14 day draft expiry.
-func migrateDrafts(ctx context.Context, tx *sql.Tx) error {
-	var present int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('server_drafts') WHERE name='created'`).Scan(&present); err != nil {
-		return err
-	}
-	if present == 0 {
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE server_drafts ADD COLUMN created INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE server_drafts SET created=CAST(strftime('%s','now') AS INTEGER)`); err != nil {
-			return err
-		}
-	}
-	_, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS server_drafts_by_tester ON server_drafts(tester, published, created);
-		CREATE INDEX IF NOT EXISTS server_drafts_open ON server_drafts(created, expires) WHERE published=0`)
-	return err
-}
-
 // sweepDrafts deletes unpublished drafts older than 14 days or past their
 // window, with their partial approvals, and expired invitations. It first marks
 // the grants that are in the log as published, so it never deletes one of them.
@@ -193,12 +174,12 @@ func (s *Server) createInvitation(w http.ResponseWriter, r *http.Request, a acto
 	digest := authz.Digest(code)
 	expires := s.now().Add(invitationTTL).Truncate(time.Second)
 	err = transact(ctx, s.state, func(tx *sql.Tx) error {
-		if err := s.sweepDrafts(ctx, tx); err != nil {
+		if err := s.sweepFromRequest(ctx, tx); err != nil {
 			return err
 		}
 		result, err := tx.ExecContext(ctx, `INSERT INTO server_invitations(digest,org,expires,created_by)
-			SELECT ?,?,?,? WHERE (SELECT count(*) FROM server_invitations WHERE org=?)<?`,
-			digest[:], a.org, expires.Unix(), a.principal, a.org, maxInvitationsOrg)
+			SELECT ?,?,?,? WHERE (SELECT count(*) FROM server_invitations WHERE org=? AND expires>?)<?`,
+			digest[:], a.org, expires.Unix(), a.principal, a.org, s.now().Unix(), maxInvitationsOrg)
 		if err := affected(result, err); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return errQuota

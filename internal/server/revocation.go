@@ -87,11 +87,11 @@ func (s *Server) statusForGrant(w http.ResponseWriter, r *http.Request, org stri
 	}
 	var signers []string
 	err = s.log.View(r.Context(), func(view store.Reader) error {
-		issued, err := view.GrantByDigest(org, digest)
+		issue, _, err := view.GrantStatus(org, digest)
 		if err != nil {
 			return err
 		}
-		signers = issued.Entry.SignerKeyIDs
+		signers = issue.Entry.SignerKeyIDs
 		return nil
 	})
 	if err != nil {

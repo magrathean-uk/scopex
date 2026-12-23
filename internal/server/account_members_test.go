@@ -208,15 +208,15 @@ func TestNoChangeAfterAccessEnded(t *testing.T) {
 		"POST /v1/org/testers":               map[string]any{"fingerprint": digest},
 		"POST /v1/tester/invitations":        map[string]string{"invitation_code": authz.Token()},
 		"POST /v1/org/keys/ed25519":          map[string]any{"public_key": []byte(generateSigner(t).Public().(ed25519.PublicKey))},
+		"POST /v1/org/keys/webauthn":         map[string]string{"ceremony_id": authz.Token()},
 		"POST /v1/org/drafts":                draftData(t, "", tester.TesterID),
 		"POST /v1/tester/drafts":             draftData(t, alice.org, ""),
 		"POST /v1/org/drafts/{grant}/sign":   signature,
 		"POST /v1/org/grants/{grant}/revoke": signature,
 	}
-	// These store nothing. The first takes a ceremony before it goes on like
-	// the enrolment of a raw key.
+	// These store nothing.
 	exempt := map[string]bool{
-		"POST /v1/org/keys/webauthn":                 true,
+		"POST /v1/org/keys/ed25519/options":          true,
 		"POST /v1/org/keys/webauthn/options":         true,
 		"POST /v1/org/drafts/{grant}/sign/options":   true,
 		"POST /v1/org/grants/{grant}/revoke/options": true,
