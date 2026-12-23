@@ -61,7 +61,7 @@ scopex monitor follow --server https://scopex.example \
 
 Use `--org-id` for a known organisation ID. The domain form discovers the organisation from its proved registration leaf. The monitor reads every public index up to the signed size, including leaves for other organisations, so a filtered feed cannot quietly omit an event. Expect two public reads per new leaf. Use `--once` to check the latest checkpoint and exit, or set `--interval` to adjust the default one-minute polling interval.
 
-The monitor prints each verified `key.add`, `key.revoke`, `grant.issue` and `grant.revoke`. Use `--json` for one JSON object per event or `--webhook` to POST those objects instead. A webhook retry uses the same `Idempotency-Key` for the same log origin and leaf index. Delivery can repeat if the process stops after delivery and before persisting the cursor.
+The monitor prints each verified `key.add`, `key.revoke`, `grant.issue` and `grant.revoke`. Use `--json` for one JSON object per event or `--webhook` to POST those objects instead. A webhook retry uses the same `Idempotency-Key` for the same log origin and leaf index. Delivery can repeat if the process stops after delivery and before persisting the cursor. Grant events carry the grant digest only. A signed-in member of the organisation can look up its grant ID, which revocation needs, with `GET /v1/org/grants?digest=<digest>`.
 
 Give each monitor its own persistent state file. It atomically records the signed checkpoint and scan position and checks continuity on restart. It exits non-zero with `INCONSISTENT LOG` if a checkpoint rolls back, forks or fails verification, or if a purported leaf fails inclusion. Preserve that state when comparing the view with another monitor or witness.
 
