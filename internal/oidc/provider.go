@@ -259,6 +259,7 @@ func (p *Provider) organisation(ctx context.Context, c claims, access, scope str
 		result.Tenant = field[string](c, "tid")
 		result.Subject = field[string](c, "oid")
 		upn := field[string](c, "upn")
+		name := upn
 		idp := field[string](c, "idp")
 		if !tenantUUID.MatchString(result.Subject) {
 			return Identity{}, tokenInvalid("subject")
@@ -268,15 +269,17 @@ func (p *Provider) organisation(ctx context.Context, c claims, access, scope str
 			idp != "https://sts.windows.net/"+result.Tenant+"/") {
 			return Identity{}, notEligible("guest_account")
 		}
-		if upn == "" {
-			upn = field[string](c, "preferred_username")
+		if name == "" {
+			name = field[string](c, "preferred_username")
 		}
-		result.Domain = emailDomain(upn)
-		if result.Domain == "" || strings.Contains(strings.ToLower(upn), "#ext#") {
+		result.Domain = emailDomain(name)
+		if result.Domain == "" || strings.Contains(strings.ToLower(name), "#ext#") {
 			return Identity{}, notEligible("domain")
 		}
-		// EDOV attests the email domain. Bind that domain to the UPN before use.
-		verified := attestedTrue(c, "xms_edov") && emailDomain(email) == result.Domain
+		// EDOV attests the email domain, but not that this tenant holds it: a guest
+		// has a verified address elsewhere, and preferred_username can repeat it.
+		// Only a UPN is always in a domain of the tenant.
+		verified := upn != "" && attestedTrue(c, "xms_edov") && emailDomain(email) == result.Domain
 		if access != "" && p.entra != nil && (p.config.EntraGraph || graphScope(scope)) {
 			listed, available, err := p.entra.VerifiedDomains(ctx, access, result.Tenant)
 			if err != nil {

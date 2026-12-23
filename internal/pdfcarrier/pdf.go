@@ -54,8 +54,7 @@ func Build(ctx context.Context, wire []byte, verifyURL string) ([]byte, error) {
 }
 
 // BuildWithServer is Build for a letter whose printed command also asks a
-// server whether the grant was revoked. Without a verification URL the letter
-// names the server's own page.
+// server whether the grant was revoked.
 func BuildWithServer(ctx context.Context, wire []byte, serverURL, verifyURL string) ([]byte, error) {
 	if len(wire) == 0 || len(wire) > MaxBundleBytes {
 		return nil, errors.New("bundle must be between 1 byte and 2 MiB")
@@ -67,9 +66,6 @@ func BuildWithServer(ctx context.Context, wire []byte, serverURL, verifyURL stri
 		}
 		u.Path = ""
 		serverURL = u.String()
-		if verifyURL == "" {
-			verifyURL = serverURL + "/verify"
-		}
 	}
 	if verifyURL != "" {
 		u, ok := printableURL(verifyURL, maxVerifyURL)

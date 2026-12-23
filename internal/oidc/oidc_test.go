@@ -316,6 +316,42 @@ func TestEntraDomainAndAssurance(t *testing.T) {
 	}
 }
 
+// A guest's token can carry a verified address in a domain of another tenant.
+// The address alone must not name the organisation.
+func TestEntraDomainBelongsToTheTenant(t *testing.T) {
+	for _, test := range []struct {
+		name, upn string
+		listed    []string // the domains that Graph lists for the tenant, nil if it was not asked
+		ok        bool
+	}{
+		{name: "no UPN, no list"},
+		{name: "no UPN, domain of another tenant", listed: []string{"tenant.example"}},
+		{name: "no UPN, domain listed", listed: []string{"business.example"}, ok: true},
+		{name: "UPN of a guest", upn: "a_business.example#EXT#@tenant.example"},
+		{name: "UPN of a guest without the hash", upn: "a_business.example_EXT_@tenant.example"},
+		{name: "UPN in the domain", upn: "a@business.example", ok: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			values := map[string]any{"iss": strings.ReplaceAll(entraIssuer, "{tenantid}", testTenant), "tid": testTenant, "oid": testObject,
+				"preferred_username": "a@business.example", "email": "a@business.example", "xms_edov": true}
+			if test.upn != "" {
+				values["upn"] = test.upn
+			}
+			p := Provider{config: Config{Kind: "entra", EntraGraph: true}, entra: graphCheck(
+				func(context.Context, string, string) ([]string, bool, error) {
+					return test.listed, test.listed != nil, nil
+				})}
+			id, err := p.organisation(t.Context(), toClaims(t, values), "access", "")
+			if test.ok && (err != nil || id.Domain != "business.example") {
+				t.Fatalf("domain %q, error %v", id.Domain, err)
+			}
+			if !test.ok && !failedAt(err, AccountNotEligible, "domain_verification", 0) && !failedAt(err, AccountNotEligible, "guest_account", 0) {
+				t.Fatalf("domain %q, error %v, want a refusal", id.Domain, err)
+			}
+		})
+	}
+}
+
 func TestAuthorizationURLForEachProvider(t *testing.T) {
 	const local = "http://127.0.0.1:9"
 	for _, test := range []struct {

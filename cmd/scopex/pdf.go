@@ -43,7 +43,7 @@ func (c *command) pdfBuild(ctx context.Context, args []string) (int, error) {
 	input := f.String("bundle", "", "Input bundle JSON `file`, or give BUNDLE first.")
 	out := f.String("out", "", newFile("PDF"))
 	serverURL := f.String("server-url", "", "HTTPS origin `URL` of the scopexd server. The letter prints it in its command, so that a reader can check revocation. Default: none, and the letter then says that it cannot be confirmed offline.")
-	verifyURL := f.String("verify-url", "", "HTTPS `URL` of the page to check the letter on. Default: /verify on the -server-url, or none.")
+	verifyURL := f.String("verify-url", "", "HTTPS `URL` of the page to check the letter on. Default: none, and the letter then names no page.")
 	logPublicKey := f.String("log-public-key", "", descLogPublic+" Checks the bundle before the letter is built. Default: none, so nothing is verified.")
 	origin := f.String("origin", "", descPinnedOrig)
 	rpID := f.String("rp-id", "", descRP)

@@ -322,7 +322,9 @@ func (c *Config) readSecret(setting, path string, limit int64) ([]byte, error) {
 // user but its owner. Two places may also let the group read it, because there
 // the service that supplies the secret decides who is in the group: the folder
 // in $CREDENTIALS_DIRECTORY, where systemd grants access with an ACL that shows
-// up as mode 0440, and the folder in secret_files_dir.
+// up as mode 0440, and the folder in secret_files_dir. The file must then
+// belong to root or to the user scopexd runs as, because any other owner could
+// replace the secret.
 func readSetting(setting, path, secretDir string, limit int64, private bool) ([]byte, error) {
 	f, groupMayRead, err := openSetting(path, secretDir)
 	if err != nil {
@@ -337,6 +339,9 @@ func readSetting(setting, path, secretDir string, limit int64, private bool) ([]
 		mode := info.Mode().Perm()
 		if groupMayRead && mode&0o037 != 0 {
 			return nil, fmt.Errorf("%s: the file is open to all users or its group can change it; use mode 0400 or 0440", setting)
+		}
+		if groupMayRead && !trustedOwner(info) {
+			return nil, fmt.Errorf("%s: the file belongs to another user; it must belong to root or to the user scopexd runs as", setting)
 		}
 		if !groupMayRead && mode&0o077 != 0 {
 			return nil, fmt.Errorf("%s: the file is open to other users or its group; use mode 0400, "+

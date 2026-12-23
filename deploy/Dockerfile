@@ -1,6 +1,6 @@
 # Build from the repository root:
 #   docker build -f deploy/Dockerfile --build-arg VERSION="$(git rev-parse HEAD)" -t scopexd .
-ARG GO_IMAGE=golang:1.27.5
+ARG GO_IMAGE=golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
 ARG TARGETOS=linux
 ARG TARGETARCH

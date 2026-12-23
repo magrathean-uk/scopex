@@ -220,7 +220,8 @@ func isAttachmentName(doc *model.Context, o types.Object) bool {
 
 // Also reject alternate attachment locations, including file annotations and
 // file specs outside the catalogue name tree. Walk direct containers only;
-// the xref table supplies each indirect object once.
+// the xref table supplies each indirect object once. No object is left out for
+// its role, because a page can also use the one that the trailer names as Info.
 func singleAttachment(ctx context.Context, doc *model.Context) bool {
 	var specs, streams int
 	var scan func(types.Object, bool, int) bool
@@ -259,7 +260,7 @@ func singleAttachment(ctx context.Context, doc *model.Context) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		if entry == nil || entry.Free || entry.Generation == nil || (doc.Info != nil && id == doc.Info.ObjectNumber.Value()) {
+		if entry == nil || entry.Free || entry.Generation == nil {
 			continue
 		}
 		ref := types.NewIndirectRef(id, *entry.Generation)

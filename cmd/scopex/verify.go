@@ -251,7 +251,14 @@ func (v *verifyFlags) policy(ctx context.Context, wire []byte) (verify.Policy, *
 	if signer != nil {
 		// A revocation that no checkpoint covers cannot be shown. Say so here,
 		// or the verdict would only call the revocation unverified.
+		// An older copy of the database can lack a revocation without showing it,
+		// so it is refused as for a write. This check comes first: it reads its
+		// record before the snapshot of the log exists, so a log that scopexd
+		// continues meanwhile is never taken for an older one.
 		err := db.View(ctx, func(r store.Reader) error {
+			if err := logsign.HighWaterFor(*v.db).Check(r, signer.Origin()); err != nil {
+				return err
+			}
 			_, err := signer.CheckHead(r)
 			return err
 		})

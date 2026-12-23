@@ -116,6 +116,48 @@ func TestVerifyAsksTheServer(t *testing.T) {
 	}
 }
 
+// The log key must not sign "not revoked" from a copy of the database that is
+// older than the record beside it, because a revocation may be missing there.
+func TestVerifyRefusesAnOlderDatabase(t *testing.T) {
+	w := newWorkspace(t)
+	db := w.path("log.sqlite")
+	old := w.read("log.sqlite")
+	check := func(want int, result string) (stderr string) {
+		t.Helper()
+		for _, input := range [][]string{
+			{"bundle", "verify", "-bundle", w.path("bundle.json")}, {"pdf", "verify", w.path("letter.pdf")},
+		} {
+			out, errOut := w.run(want, append(input, "-target", testTarget, "-log-public-key", w.path("log.pub"),
+				"-db", db, "-log-key", w.path("log.key"))...)
+			if out != result {
+				t.Errorf("%s: stdout %q, want %q; stderr %q", input[0], out, result, errOut)
+			}
+			stderr = errOut
+		}
+		return stderr
+	}
+	check(0, "valid\n")
+	g, err := loadGrant(w.path("grant.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.run(0, "grant", "revoke", "-db", db, "-grant-id", g.GrantID, "-key-id", "key-1", "-key", w.path("signer.key"))
+	w.run(0, "log", "checkpoint", "-db", db, "-log-key", w.path("log.key"), "-origin", testOrigin, "-out", w.path("new.note"))
+	check(1, "revoked\n")
+
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Remove(db + suffix); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(db, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if errOut := check(2, ""); !strings.Contains(errOut, "restore the newest database") {
+		t.Errorf("older database: stderr %q", errOut)
+	}
+}
+
 func TestVerifyWitnessFlags(t *testing.T) {
 	w := newWorkspace(t)
 	const name = "witness.example.test"
@@ -202,7 +244,8 @@ func TestPDFBuildChecksTheBundle(t *testing.T) {
 		t.Errorf("--json: stdout %q, stderr %q", stdout, stderr)
 	}
 	pdf, err := os.ReadFile(out)
-	if err != nil || !bytes.Contains(pdf, fmt.Appendf(nil, "%x", "https://scopex.example.test/verify")) {
-		t.Errorf("the letter does not name the page of the server: %v", err)
+	if err != nil || !bytes.Contains(pdf, fmt.Appendf(nil, "%x", "https://scopex.example.test")) ||
+		bytes.Contains(pdf, fmt.Appendf(nil, "%x", "Verify URL")) {
+		t.Errorf("the letter must name the server and no page to check it on: %v", err)
 	}
 }

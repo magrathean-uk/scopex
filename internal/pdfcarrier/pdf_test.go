@@ -122,10 +122,45 @@ func replaceAttachment(t *testing.T, doc *model.Context, tree types.Dict, wire [
 	spec["EF"] = types.Dict{"F": *ref, "UF": *ref}
 }
 
+// annotate puts a second way to the attachment on the first page.
+func annotate(t *testing.T, doc *model.Context, catalog, tree types.Dict) *types.IndirectRef {
+	t.Helper()
+	pages, err := doc.DereferenceDict(catalog["Pages"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := doc.DereferenceDict(pages["Kids"].(types.Array)[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap := types.StreamDict{
+		Dict: types.Dict{"Type": types.Name("XObject"), "Subtype": types.Name("Form"),
+			"BBox": types.Array{types.Integer(0), types.Integer(0), types.Integer(20), types.Integer(20)}},
+		Content: []byte("0 0 20 20 re S"),
+	}
+	if err := ap.Encode(); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := doc.IndRefForNewObject(ap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	annotation, err := doc.IndRefForNewObject(types.Dict{
+		"Type": types.Name("Annot"), "Subtype": types.Name("FileAttachment"), "FS": tree["Names"].(types.Array)[1],
+		"Rect": types.Array{types.Integer(40), types.Integer(40), types.Integer(60), types.Integer(60)},
+		"AP":   types.Dict{"N": *ref},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page["Annots"] = types.Array{*annotation}
+	return annotation
+}
+
 func TestHostileCarriers(t *testing.T) {
 	_, pdf, _ := fixture(t)
 	reasons := map[string]error{
-		"missing": errAttachment, "two attachments": errAttachment, "file annotation": errAttachment,
+		"missing": errAttachment, "two attachments": errAttachment, "file annotation": errAttachment, "file annotation as Info": errAttachment,
 		"object limit": errPDF, "wrong attachment name": errAttachment,
 		"oversized after decompression": errBundleSize, "three pages": errPages,
 	}
@@ -147,31 +182,10 @@ func TestHostileCarriers(t *testing.T) {
 			tree["Names"] = append(tree["Names"].(types.Array), name, *file)
 		},
 		"file annotation": func(doc *model.Context, catalog, tree types.Dict) {
-			pages, err := doc.DereferenceDict(catalog["Pages"])
-			if err != nil {
-				t.Fatal(err)
-			}
-			page, err := doc.DereferenceDict(pages["Kids"].(types.Array)[0])
-			if err != nil {
-				t.Fatal(err)
-			}
-			ap := types.StreamDict{
-				Dict: types.Dict{"Type": types.Name("XObject"), "Subtype": types.Name("Form"),
-					"BBox": types.Array{types.Integer(0), types.Integer(0), types.Integer(20), types.Integer(20)}},
-				Content: []byte("0 0 20 20 re S"),
-			}
-			if err := ap.Encode(); err != nil {
-				t.Fatal(err)
-			}
-			ref, err := doc.IndRefForNewObject(ap)
-			if err != nil {
-				t.Fatal(err)
-			}
-			page["Annots"] = types.Array{types.Dict{
-				"Type": types.Name("Annot"), "Subtype": types.Name("FileAttachment"), "FS": tree["Names"].(types.Array)[1],
-				"Rect": types.Array{types.Integer(40), types.Integer(40), types.Integer(60), types.Integer(60)},
-				"AP":   types.Dict{"N": *ref},
-			}}
+			annotate(t, doc, catalog, tree)
+		},
+		"file annotation as Info": func(doc *model.Context, catalog, tree types.Dict) {
+			doc.Info = annotate(t, doc, catalog, tree)
 		},
 		"object limit": func(doc *model.Context, catalog, _ types.Dict) {
 			refs := make(types.Array, 0, maxObjects)
@@ -374,15 +388,15 @@ func TestBuildAddresses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !shown(pdf, "https://scopex.example.test/verify") {
-		t.Error("the letter does not name the page of the server")
+	if !shown(pdf, "https://scopex.example.test") || shown(pdf, "Verify URL") {
+		t.Error("the letter must name the server and no page to check it on")
 	}
 	pdf, err = BuildWithServer(t.Context(), wire, "https://scopex.example.test", "https://check.example.test/letter")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !shown(pdf, "https://check.example.test/letter") || shown(pdf, "https://scopex.example.test/verify") {
-		t.Error("the given verification page does not replace that of the server")
+	if !shown(pdf, "https://check.example.test/letter") {
+		t.Error("the letter does not name the given verification page")
 	}
 	for _, server := range []string{"http://scopex.example.test", "https://scopex.example.test/path", "https://user@scopex.example.test",
 		"https://scopex.example.test?q", "scopex.example.test", "https://" + strings.Repeat("s", maxServerURL)} {
