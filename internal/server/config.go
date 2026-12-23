@@ -90,9 +90,12 @@ func LoadConfig(path string) (Config, error) {
 		cfg.TrustedProxies = strings.FieldsFunc(value, func(r rune) bool { return r == ',' })
 	}
 	if value, exists := os.LookupEnv("SCOPEXD_PROVIDERS"); exists {
-		if canon.Decode([]byte(value), &cfg.Providers) != nil {
+		// Decoding into the file's map would merge with it instead of replacing it.
+		var providers map[string]oidc.Config
+		if value != "" && canon.Decode([]byte(value), &providers) != nil {
 			return Config{}, errors.New("invalid providers environment value")
 		}
+		cfg.Providers = providers
 	}
 	cfg.Providers = mergeProviderEnv(cfg.Providers)
 	return cfg, nil

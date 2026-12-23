@@ -317,7 +317,9 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 				v.warn(KeyRevokedAfterIssuance)
 			}
 		}
-		if checked.grant != nil && !checked.grant.Entry.RevokedAt.After(at) {
+		// The status checkpoint is at most maxFutureSkew ahead of at, so a later
+		// revocation time only means this clock is behind the log.
+		if checked.grant != nil {
 			return v.with(Revoked, GrantRevoked)
 		}
 	case legacyRevocations && policy.Revocations != nil:
