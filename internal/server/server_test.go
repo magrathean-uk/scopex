@@ -38,7 +38,41 @@ type httpFixture struct {
 	config Config
 	opts   Options
 	idp    *fakeIdP
-	logs   *bytes.Buffer
+	logs   *logBuffer
+}
+
+// logBuffer can be read while the background work of a server writes to it.
+type logBuffer struct {
+	mu   sync.Mutex
+	data bytes.Buffer
+}
+
+func (b *logBuffer) Write(line []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.data.Write(line)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.data.String()
+}
+
+func (b *logBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data.Reset()
+}
+
+// eventually waits for the background work of a server.
+func eventually(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(15 * time.Second); !done(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("waited in vain for %s", what)
+		}
+	}
 }
 
 func newServer(t *testing.T, update func(*Config), opts Options) *httpFixture {
@@ -61,8 +95,11 @@ func newServer(t *testing.T, update func(*Config), opts Options) *httpFixture {
 	if update != nil {
 		update(&cfg)
 	}
-	logs := &bytes.Buffer{}
+	logs := &logBuffer{}
 	opts.Logger = slog.New(slog.NewJSONHandler(logs, nil))
+	if opts.Resolver == nil {
+		opts.Resolver = fakeResolver{} // No test asks the real DNS.
+	}
 	first := cfg
 	first.InitLog = true
 	app, err := New(t.Context(), first, opts)
@@ -76,6 +113,10 @@ func newServer(t *testing.T, update func(*Config), opts Options) *httpFixture {
 				t.Error(err)
 			}
 		}
+	})
+	// Tests change the stored log, so the audit of the start has to be over.
+	eventually(t, "the audit of a new log", func() bool {
+		return strings.Contains(logs.String(), "the stored log matches its signed head")
 	})
 	return f
 }
@@ -193,9 +234,13 @@ func (f *httpFixture) signup(name string) (testerHeader, ed25519.PrivateKey) {
 
 func (f *httpFixture) addSigner(c cookieHeader, private ed25519.PrivateKey, dns string) listedKey {
 	f.t.Helper()
-	public := private.Public().(ed25519.PublicKey)
-	w := f.org(c, http.MethodPost, "/v1/org/keys/ed25519", map[string]any{"public_key": []byte(public), "dns_domain": dns})
-	return decodeValue[listedKey](f.t, expect(f.t, w, http.StatusCreated))
+	return decodeValue[listedKey](f.t, expect(f.t, f.enrol(c, private, dns), http.StatusCreated))
+}
+
+// enrol asks for a raw key with the proof that its holder takes part.
+func (f *httpFixture) enrol(c cookieHeader, private ed25519.PrivateKey, dns string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	return f.org(c, http.MethodPost, "/v1/org/keys/ed25519", f.rawKeyRequest(c, private, dns))
 }
 
 func generateSigner(t *testing.T) ed25519.PrivateKey {
@@ -334,7 +379,7 @@ func TestTwoSignersPublicationAndRevocation(t *testing.T) {
 		t.Fatal("a partial approval published a checkpoint")
 	}
 
-	// Concurrent retries of the final approval must commit one leaf.
+	// Concurrent retries of the final approval commit one leaf, and both get it.
 	sign := signedGrant(t, bPrivate, bKey.KeyID, raw)
 	var requests sync.WaitGroup
 	requests.Add(2)
@@ -346,11 +391,10 @@ func TestTwoSignersPublicationAndRevocation(t *testing.T) {
 		}()
 	}
 	requests.Wait()
-	if responses[0].Code == http.StatusConflict {
-		responses[0], responses[1] = responses[1], responses[0]
-	}
 	rawBundle := expect(t, responses[0], http.StatusOK)
-	expect(t, responses[1], http.StatusConflict)
+	if !bytes.Equal(expect(t, responses[1], http.StatusOK), rawBundle) {
+		t.Fatal("a repeated final approval got another bundle")
+	}
 	b, err := bundle.Decode(rawBundle)
 	if err != nil {
 		t.Fatal(err)
@@ -392,7 +436,7 @@ func TestTwoSignersPublicationAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expect(t, f.org(alice, http.MethodPost, revokeURI, signingRequest{Signature: envelope, Ceremony: options.CeremonyID}), http.StatusNoContent)
+	expect(t, f.org(alice, http.MethodPost, revokeURI, signingRequest{Signature: envelope, Ceremony: options.CeremonyID}), http.StatusOK)
 	assertVerdict(t, f, jsontext.Value(rawBundle), nil, verify.Revoked, false)
 	got := decodeValue[verify.Verdict](t, expect(t, f.call(http.MethodPost, "/v1/verify", presenterBody, nil, nil), http.StatusOK))
 	if got.Status != verify.Revoked {
@@ -487,7 +531,7 @@ func TestOrganisationListsIssuedGrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expect(t, f.org(x.org, http.MethodPost, uri, signingRequest{Signature: envelope, Ceremony: options.CeremonyID}), http.StatusNoContent)
+	expect(t, f.org(x.org, http.MethodPost, uri, signingRequest{Signature: envelope, Ceremony: options.CeremonyID}), http.StatusOK)
 	all = list(x.org, "")
 	if len(all.Grants) != 2 || all.Grants[0].RevokedAt == nil || !all.Grants[0].RevokedAt.Equal(options.RevokedAt) ||
 		all.Grants[1].RevokedAt != nil {
@@ -597,8 +641,7 @@ func TestDNSAssuranceAndRateAndSizeLimits(t *testing.T) {
 	if plain.Assurance != tlog.IDPMember {
 		t.Fatal(plain.Assurance)
 	}
-	expect(t, f.org(member, http.MethodPost, "/v1/org/keys/ed25519",
-		map[string]any{"public_key": []byte(pub), "dns_domain": "another.example.test"}), http.StatusNotFound)
+	expect(t, f.enrol(member, priv, "another.example.test"), http.StatusNotFound)
 	expect(t, f.call(http.MethodPost, "/v1/testers", bytes.Repeat([]byte("0"), 1025), nil, nil), http.StatusRequestEntityTooLarge)
 	req := httptest.NewRequest(http.MethodPost, fakeOrigin+"/v1/testers",
 		io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("0"), 1025))))
@@ -621,7 +664,7 @@ func TestPerIPAndPerAccountLimits(t *testing.T) {
 		if i == 2 {
 			want = http.StatusTooManyRequests
 		}
-		expect(t, f.call(http.MethodGet, "/healthz", nil,
+		expect(t, f.call(http.MethodGet, "/v1/log/checkpoints/latest", nil,
 			map[string]string{"X-Real-IP": fmt.Sprintf("192.0.2.%d", i+1)}, nil), want)
 	}
 	g := newServer(t, func(c *Config) { c.AccountPerMinute = 1 }, Options{})

@@ -62,6 +62,14 @@ type Checkpoint struct {
 	Extras tlog.Extras
 }
 
+// RowCounts says how much the tables hold, for a comparison with the leaves.
+type RowCounts struct {
+	// Records counts the rows that show an entry of each type.
+	Records map[tlog.EntryType]int64
+	// Hashes is the position after the last tree hash.
+	Hashes int64
+}
+
 // Reader exposes the log and its private projections to the trusted service.
 // Each Record has been compared with the stored hash of its leaf. Whether that
 // hash is part of a signed tree shows only in an inclusion proof, which a Writer
@@ -86,6 +94,11 @@ type Reader interface {
 	OrgLeaves(orgID string, from, to int64, limit int) ([]int64, error)
 	LatestCheckpoint() (Checkpoint, error)
 	Checkpoint(size int64) (Checkpoint, error)
+	// NextCheckpoint returns the first saved checkpoint with a serial number
+	// after the given one, and its number. After the last it is ErrNotFound.
+	NextCheckpoint(serial int64) (Checkpoint, int64, error)
+	// RowCounts leaves out the records of the leaves from size on.
+	RowCounts(size int64) (RowCounts, error)
 }
 
 // Writer appends public entries and updates private projections together.

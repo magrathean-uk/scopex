@@ -245,7 +245,7 @@ func TestPDFBuildChecksTheBundle(t *testing.T) {
 	}
 	pdf, err := os.ReadFile(out)
 	if err != nil || !bytes.Contains(pdf, fmt.Appendf(nil, "%x", "https://scopex.example.test")) ||
-		bytes.Contains(pdf, fmt.Appendf(nil, "%x", "Verify URL")) {
-		t.Errorf("the letter must name the server and no page to check it on: %v", err)
+		!bytes.Contains(pdf, fmt.Appendf(nil, "%x", "https://scopex.example.test/verify")) {
+		t.Errorf("the letter must name the server and its page to check the letter on: %v", err)
 	}
 }

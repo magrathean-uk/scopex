@@ -24,6 +24,7 @@ const (
 	MaxPDFBytes    = 4 << 20
 	maxServerURL   = 100
 	maxVerifyURL   = 190
+	verifyPage     = "/verify"
 	maxPages       = 2
 	maxObjects     = 128
 	maxDepth       = 24
@@ -54,7 +55,8 @@ func Build(ctx context.Context, wire []byte, verifyURL string) ([]byte, error) {
 }
 
 // BuildWithServer is Build for a letter whose printed command also asks a
-// server whether the grant was revoked.
+// server whether the grant was revoked. Without a verification URL of its own
+// the letter then names the page that every scopexd serves at /verify.
 func BuildWithServer(ctx context.Context, wire []byte, serverURL, verifyURL string) ([]byte, error) {
 	if len(wire) == 0 || len(wire) > MaxBundleBytes {
 		return nil, errors.New("bundle must be between 1 byte and 2 MiB")
@@ -66,6 +68,9 @@ func BuildWithServer(ctx context.Context, wire []byte, serverURL, verifyURL stri
 		}
 		u.Path = ""
 		serverURL = u.String()
+		if verifyURL == "" {
+			verifyURL = serverURL + verifyPage
+		}
 	}
 	if verifyURL != "" {
 		u, ok := printableURL(verifyURL, maxVerifyURL)

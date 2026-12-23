@@ -2,19 +2,21 @@ package main
 
 import (
 	"bytes"
-	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
 
-	"github.com/pdfcpu/pdfcpu/pkg/api"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
+	"github.com/magrathean-uk/scopex/internal/bundle"
+	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/sig"
 )
 
 // mutations returns near-valid variants of a canonical bundle: each is one small,
 // plausible tampering. They give the fuzzer starting points just across the
-// accept/reject boundary of the decoder and the verifier.
+// accept/reject boundary of the decoder and the verifier. The answer that each
+// one has to get is in harness/harness_test.go.
 func mutations(wire []byte) map[string][]byte {
 	out := map[string][]byte{}
 	replaceFirst := func(name string, re string, edit func([]byte) []byte) {
@@ -28,6 +30,9 @@ func mutations(wire []byte) map[string][]byte {
 		m = append(m, wire[loc[1]:]...)
 		out[name] = m
 	}
+	replaceWith := func(name, re, text string) {
+		replaceFirst(name, re, func([]byte) []byte { return []byte(text) })
+	}
 	flip := func(b []byte) []byte {
 		b = bytes.Clone(b)
 		i := len(b) / 2
@@ -39,26 +44,56 @@ func mutations(wire []byte) map[string][]byte {
 		return b
 	}
 	replaceFirst("sig-flipped", `"sig":"[A-Za-z0-9+/=]+"`, flip)
-	replaceFirst("notes-edited", `"notes":"[^"]*"`, func([]byte) []byte { return []byte(`"notes":"edited"`) })
-	replaceFirst("version-2", `"v":1`, func([]byte) []byte { return []byte(`"v":2`) })
-	replaceFirst("checkpoint-flipped", `"checkpoint":"[^"]+"`, flip)
+	replaceWith("notes-edited", `"notes":"[^"]*"`, `"notes":"edited"`)
+	replaceWith("version-2", `"v":1`, `"v":2`)
+	replaceFirst("checkpoint-flipped", `log\.example\.test/scopex [A-Za-z0-9+/=]+`, flip) // the log's signature
+	replaceWith("checkpoint-redated", `scopex-timestamp 2026-12-05T12:00:00Z`, `scopex-timestamp 2026-12-05T12:01:00Z`)
 	replaceFirst("window-widened", `"not_after":"20[0-9]{2}`, func(b []byte) []byte {
 		return append(bytes.Clone(b[:len(b)-4]), "2099"...)
 	})
+	replaceWith("window-extended", `"not_after":"2026-12`, `"not_after":"2027-01`)
 	replaceFirst("tester-key-flipped", `"public_key":"[A-Za-z0-9+/=]+"`, flip)
-	replaceFirst("domain-widened", `"domain":"\*\.example\.test"`, func([]byte) []byte { return []byte(`"domain":"*.test"`) })
-	replaceFirst("org-id-changed", `"org_id":"example-org"`, func([]byte) []byte { return []byte(`"org_id":"example-orh"`) })
-	replaceFirst("activity-added", `"activities":\["recon"\]`, func([]byte) []byte { return []byte(`"activities":["dos","recon"]`) })
-	replaceFirst("signature-key-id", `"key_id":"signer-1"`, func([]byte) []byte { return []byte(`"key_id":"signer-9"`) })
+	replaceWith("domain-widened", `"domain":"\*\.example\.test"`, `"domain":"*.test"`)
+	replaceWith("exclusion-removed", `"exclusions":\[\{[^\]]*\]`, `"exclusions":[]`)
+	replaceWith("org-id-changed", `"org_id":"example-org"`, `"org_id":"example-orh"`)
+	replaceWith("activity-added", `"activities":\["recon"\]`, `"activities":["dos","recon"]`)
+	replaceWith("signature-key-id", `"key_id":"signer-1"`, `"key_id":"signer-9"`)
 	replaceFirst("proof-index", `"index":[0-9]+`, func(b []byte) []byte {
 		n, _ := strconv.Atoi(string(b[len(`"index":`):]))
 		return []byte(fmt.Sprintf(`"index":%d`, n+1))
 	})
+	// The signatures do not cover these, only the inclusion proofs do.
+	replaceWith("org-level-raised", `"level":"tenant","method":"oidc-tenant"`, `"level":"qualified","method":"eseal"`)
+	replaceWith("issue-signers-edited", `"signer_key_ids":\["signer-1"\]`, `"signer_key_ids":["signer-1","signer-2"]`)
+	replaceWith("key-revocation-redated", `"revoked_at":"2026-12-05T11:55:00Z"`, `"revoked_at":"2026-12-05T11:59:00Z"`)
+	// The enrolment and the revocation of a key have to agree, so both are raised.
+	if member := []byte(`"assurance":"idp-member"`); bytes.Contains(wire, member) {
+		out["assurance-raised"] = bytes.ReplaceAll(wire, member, []byte(`"assurance":"idp-admin"`))
+	}
+	// Nothing in a bundle proves that a key was not revoked, so leaving this out must stay harmless.
+	replaceWith("key-revocation-removed", `,"revocation":\{"entry":\{[^}]*\},"proof":\{[^}]*\}\}`, "")
 	out["trailing-newline"] = append(bytes.Clone(wire), '\n')
 	out["duplicate-v"] = append(bytes.Clone(wire[:len(wire)-1]), []byte(`,"v":1}`)...)
 	out["unknown-member"] = append(bytes.Clone(wire[:len(wire)-1]), []byte(`,"x":1}`)...)
 	out["truncated"] = bytes.Clone(wire[:len(wire)/2])
 	return out
+}
+
+// resigned replaces the signature of the golden bundle by one that the genuine
+// key made over the genuine digest, but not for a grant.
+func resigned(golden []byte, purpose sig.Purpose) ([]byte, error) {
+	return tampered(golden, func(b *bundle.Bundle, digest canon.Digest) {
+		b.Signatures[0].Signature = ed25519.Sign(seedKey(2), purpose.Message(digest))
+	})
+}
+
+func tampered(wire []byte, change func(*bundle.Bundle, canon.Digest)) ([]byte, error) {
+	b, digest, err := bundle.DecodeWithDigest(wire)
+	if err != nil {
+		return nil, err
+	}
+	change(&b, digest)
+	return b.Canonical()
 }
 
 func prettify(wire []byte) []byte {
@@ -70,48 +105,12 @@ func prettify(wire []byte) []byte {
 }
 
 // pdfEdgeCases builds carriers that stress the structure checks of the extractor.
-func pdfEdgeCases(pdf []byte) map[string][]byte {
-	out := map[string][]byte{
-		"startxref-only": []byte("%PDF-1.7\nstartxref\n9\n%%EOF"),
-		"empty-xref":     []byte("%PDF-2.0\nxref\n0 1\n0000000000 65535 f \ntrailer<</Size 1/Root 1 0 R>>\nstartxref\n9\n%%EOF"),
-		"header-only":    []byte("%PDF-2.0\n"),
+func pdfEdgeCases(c carrier) map[string][]byte {
+	return map[string][]byte{
+		"startxref-only":     []byte("%PDF-1.7\nstartxref\n9\n%%EOF"),
+		"empty-xref":         []byte("%PDF-2.0\nxref\n0 1\n0000000000 65535 f \ntrailer<</Size 1/Root 1 0 R>>\nstartxref\n9\n%%EOF"),
+		"header-only":        []byte("%PDF-2.0\n"),
+		"objstm-xrefstm":     c.streams(),
+		"incremental-update": c.updated(),
 	}
-	for name, v := range pdfVariants(pdf) {
-		out[name] = v
-	}
-	return out
-}
-
-// pdfVariants are derived from a finished carrier: xref and object streams written by
-// the same library, and an incremental update appended by hand.
-func pdfVariants(pdf []byte) map[string][]byte {
-	out := map[string][]byte{}
-	conf := model.NewDefaultConfiguration()
-	conf.WriteXRefStream, conf.WriteObjectStream = true, true
-	if ctx, err := api.ReadContext(context.Background(), bytes.NewReader(pdf), conf); err == nil {
-		var buf bytes.Buffer
-		if err := api.WriteContext(context.Background(), ctx, &buf); err == nil {
-			out["objstm-xrefstm"] = buf.Bytes()
-		}
-	}
-	// Incremental update: a new, unused object and a second cross-reference section chained by /Prev.
-	if m := regexp.MustCompile(`startxref\s+([0-9]+)\s+%%EOF\s*$`).FindSubmatch(pdf); m != nil {
-		prev := string(m[1])
-		size := regexp.MustCompile(`/Size ([0-9]+)`).FindSubmatch(pdf)
-		root := regexp.MustCompile(`/Root ([0-9]+ [0-9]+ R)`).FindSubmatch(pdf)
-		if size != nil && root != nil {
-			n, _ := strconv.Atoi(string(size[1]))
-			update := bytes.Clone(pdf)
-			if update[len(update)-1] != '\n' {
-				update = append(update, '\n')
-			}
-			objOffset := len(update)
-			update = append(update, []byte(fmt.Sprintf("%d 0 obj\n<</Note (incremental update)>>\nendobj\n", n))...)
-			xrefOffset := len(update)
-			update = append(update, []byte(fmt.Sprintf("xref\n%d 1\n%010d 00000 n \ntrailer\n<</Size %d/Root %s/Prev %s>>\nstartxref\n%d\n%%%%EOF\n",
-				n, objOffset, n+1, root[1], prev, xrefOffset))...)
-			out["incremental-update"] = update
-		}
-	}
-	return out
 }

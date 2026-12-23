@@ -30,6 +30,7 @@ type registrationOption struct {
 	UserHandle []byte       `json:"user_handle"`
 	UserName   string       `json:"user_name"`
 	Timeout    int64        `json:"timeout_ms"`
+	Exclude    [][]byte     `json:"exclude_credentials"`
 }
 
 type registrationResponse struct {
@@ -136,18 +137,23 @@ func TestPasskeyRegistrationSigningAndRevocation(t *testing.T) {
 		{0x41, fakeOrigin, "localhost"}, {0x45, "https://other.test", "localhost"}, {0x45, fakeOrigin, "other.test"},
 	} {
 		opt := optionsForRegistration()
+		// The ceremony is used up, whatever was wrong with the answer.
 		badResponse := registration(t, opt, private, id, bad.flags, bad.origin, bad.rp)
 		expect(t, f.org(signer, http.MethodPost, regPath, badResponse), http.StatusBadRequest)
 		goodResponse := registration(t, opt, private, id, 0x45, fakeOrigin, "localhost")
-		expect(t, f.org(signer, http.MethodPost, regPath, goodResponse), http.StatusForbidden)
+		expectCode(t, f.org(signer, http.MethodPost, regPath, goodResponse), http.StatusConflict, "ceremony_expired")
 	}
+	otherChallenge := optionsForRegistration()
+	otherChallenge.Challenge = canon.Sum([]byte("another challenge"))
+	expect(t, f.org(signer, http.MethodPost, regPath,
+		registration(t, otherChallenge, private, id, 0x45, fakeOrigin, "localhost")), http.StatusBadRequest)
 	r := registration(t, optionsForRegistration(), private, id, 0x45, fakeOrigin, "localhost")
-	expect(t, f.org(secondSession, http.MethodPost, regPath, r), http.StatusForbidden)
+	expectCode(t, f.org(secondSession, http.MethodPost, regPath, r), http.StatusConflict, "ceremony_expired")
 	pub := decodeValue[listedKey](t, expect(t, f.org(signer, http.MethodPost, regPath, r), http.StatusCreated))
 	if pub.Algorithm != sig.WebAuthn || pub.Assurance != tlog.IDPAdmin {
 		t.Fatal("passkey status differs from authenticated administrator")
 	}
-	expect(t, f.org(signer, http.MethodPost, regPath, r), http.StatusForbidden)
+	expectCode(t, f.org(signer, http.MethodPost, regPath, r), http.StatusConflict, "ceremony_expired")
 
 	tester, _ := f.signup("passkey tester")
 	f.invite(signer, tester)
@@ -164,9 +170,10 @@ func TestPasskeyRegistrationSigningAndRevocation(t *testing.T) {
 	}
 	noUV := passkeyAssertion(t, opt, private, pub.KeyID, 0x01, false)
 	expect(t, f.org(signer, http.MethodPost, signPath, noUV), http.StatusBadRequest)
-	expect(t, f.org(signer, http.MethodPost, signPath, passkeyAssertion(t, opt, private, pub.KeyID, 0x05, false)), http.StatusForbidden)
+	expectCode(t, f.org(signer, http.MethodPost, signPath, passkeyAssertion(t, opt, private, pub.KeyID, 0x05, false)),
+		http.StatusConflict, "ceremony_expired")
 	good := passkeyAssertion(t, optionsFor(signPath), private, pub.KeyID, 0x05, false)
-	expect(t, f.org(secondSession, http.MethodPost, signPath, good), http.StatusForbidden)
+	expectCode(t, f.org(secondSession, http.MethodPost, signPath, good), http.StatusConflict, "ceremony_expired")
 	response := expect(t, f.org(signer, http.MethodPost, signPath, good), http.StatusOK)
 	b, err := bundle.Decode(response)
 	if err != nil {
@@ -175,24 +182,32 @@ func TestPasskeyRegistrationSigningAndRevocation(t *testing.T) {
 	if err := sig.Verify(b.Signatures[0], b.Keys[0].Enrolment.Entry.PublicKey, sig.PurposeGrant, canon.Sum(raw), f.app.webPolicy); err != nil {
 		t.Fatal("published browser signature must be canonical and verify")
 	}
-	expect(t, f.org(signer, http.MethodPost, signPath, good), http.StatusConflict)
+	// A signer who lost the answer sends the approval again and gets the bundle.
+	expect(t, f.org(signer, http.MethodPost, signPath, good), http.StatusOK)
 
 	revokePath := "/v1/org/grants/" + g.GrantID + "/revoke"
 	revoke := optionsFor(revokePath)
+	// The page works out the same value from the grant under review.
+	digest, err := tlog.RevocationDigest(signer.org, canon.Sum(raw), revoke.RevokedAt)
+	if err != nil || revoke.Challenge != sig.PurposeRevocation.Challenge(digest) {
+		t.Fatalf("challenge does not cover the purpose and the revocation: %v", err)
+	}
 	expect(t, f.org(signer, http.MethodPost, revokePath, passkeyAssertion(t, revoke, private, pub.KeyID, 0x05, true)), http.StatusBadRequest)
 	revoke = optionsFor(revokePath)
-	expect(t, f.org(signer, http.MethodPost, revokePath, passkeyAssertion(t, revoke, private, pub.KeyID, 0x05, false)), http.StatusNoContent)
+	expect(t, f.org(signer, http.MethodPost, revokePath, passkeyAssertion(t, revoke, private, pub.KeyID, 0x05, false)), http.StatusOK)
 }
 
 // The page must learn that the sign-in is too old before the authenticator
-// stores a passkey, and say what to do.
+// stores a passkey, and say what to do. A raw key is refused as early.
 func TestOldSignInIsRefusedBeforeThePasskeyIsMade(t *testing.T) {
 	f := newServer(t, nil, Options{})
 	start := time.Now().UTC().Truncate(time.Second)
 	f.setClock(start)
 	alice := f.signInAs("alice")
 	f.setClock(start.Add(recentSignInAge + time.Second))
-	expectCode(t, f.org(alice, http.MethodPost, "/v1/org/keys/webauthn/options", nil), http.StatusForbidden, "recent_sign_in_required")
+	for _, kind := range []string{"webauthn", "ed25519"} {
+		expectCode(t, f.org(alice, http.MethodPost, "/v1/org/keys/"+kind+"/options", nil), http.StatusForbidden, "recent_sign_in_required")
+	}
 	page := string(expect(t, f.call(http.MethodGet, "/ceremony.js", nil, nil, nil), http.StatusOK))
 	for _, code := range []string{"recent_sign_in_required", "account_blocked"} {
 		if !strings.Contains(page, "\n  "+code+": ") {

@@ -226,8 +226,8 @@ func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	org := stableID("org", name, id.Issuer, id.Tenant)
 	a := actor{org: org, principal: stableID("principal", org, id.Subject), admin: id.Admin}
-	if !s.accountRate.Allow(a.id(), now) {
-		w.Header().Set("Retry-After", "60")
+	if ok, wait := s.accountRate.AllowWait(a.id(), now); !ok {
+		retryAfter(w, wait)
 		s.signInProblem(w, r, http.StatusTooManyRequests, "rate_limited")
 		return
 	}
@@ -358,10 +358,6 @@ func (s *Server) signupNonce(w http.ResponseWriter, r *http.Request) {
 // back the one they have and ends its other tokens. The public key stands in
 // every grant, so it proves nothing: the private key has to sign.
 func (s *Server) signup(w http.ResponseWriter, r *http.Request) {
-	if !s.signupRate.Allow(clientKey(s.clientIP(r)), s.now()) {
-		rateLimited(w, r)
-		return
-	}
 	var input signupRequest
 	if !readJSON(w, r, &input) {
 		return
@@ -375,6 +371,11 @@ func (s *Server) signup(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(input.Nonce) != len(authz.Hash{}) {
 		failed(w, r, errKeyProof)
+		return
+	}
+	// A body that cannot succeed does not use up one of the few sign-ups.
+	if ok, wait := s.signupRate.AllowWait(clientKey(s.clientIP(r)), s.now()); !ok {
+		rateLimited(w, r, wait)
 		return
 	}
 	_, live := s.accounts.signupNonces.Take(authz.Hash(input.Nonce), s.now(), func(struct{}) bool { return true })
@@ -452,12 +453,14 @@ func (s *Server) newTesterToken(w http.ResponseWriter, r *http.Request, a actor)
 	}
 	defer unlock()
 	err = transact(r.Context(), s.state, func(tx *sql.Tx) error {
-		var err error
-		token, err = s.insertTesterToken(r.Context(), tx, a)
+		err := s.countTokenChange(r.Context(), tx, a.tester)
+		if err == nil {
+			token, err = s.insertTesterToken(r.Context(), tx, a)
+		}
 		return err
 	})
 	if err != nil {
-		failed(w, r, err)
+		failedWithDetail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, token)

@@ -216,7 +216,7 @@ func (t *transaction) SaveCheckpoint(signed []byte, extras tlog.Extras) (err err
 	if err != nil {
 		return err
 	}
-	_, err = loadCheckpoint(t.row("SELECT signed, extras FROM checkpoints WHERE signed = ?", signed))
+	_, err = loadCheckpoint(t.row("SELECT size, signed, extras FROM checkpoints WHERE signed = ?", signed))
 	switch {
 	case err == nil:
 		return t.exec("UPDATE checkpoints SET extras = ? WHERE signed = ?", encoded, signed)

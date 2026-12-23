@@ -63,7 +63,7 @@ func (f *httpFixture) finishRevocation(c cookieHeader, private ed25519.PrivateKe
 		f.t.Fatal(err)
 	}
 	expect(f.t, f.org(c, http.MethodPost, "/v1/org/grants/"+grantID+"/revoke",
-		signingRequest{Signature: envelope, Ceremony: options.CeremonyID}), http.StatusNoContent)
+		signingRequest{Signature: envelope, Ceremony: options.CeremonyID}), http.StatusOK)
 }
 
 // A grant that reached the log stays readable and revocable when recording its
@@ -96,7 +96,9 @@ func TestUnrecordedPublicationIsReconciled(t *testing.T) {
 			expect(t, f.org(alice, http.MethodGet, "/v1/grants/"+id, nil), http.StatusOK)
 
 			if way == "sweep" {
-				expect(t, f.org(alice, http.MethodPost, "/v1/org/testers/invitations", nil), http.StatusCreated)
+				if err := f.app.sweep(t.Context()); err != nil {
+					t.Fatal(err)
+				}
 			} else {
 				app := f.app
 				f.app = nil
@@ -269,7 +271,7 @@ func TestRevokedKeyIsNoSigner(t *testing.T) {
 	member := f.login("member")
 	key := f.addSigner(member, generateSigner(t), "")
 	expect(t, f.org(member, http.MethodPost, "/v1/org/testers/invitations", nil), http.StatusCreated)
-	expect(t, f.org(member, http.MethodPost, "/v1/org/keys/"+key.KeyID+"/revoke", nil), http.StatusNoContent)
+	expect(t, f.org(member, http.MethodPost, "/v1/org/keys/"+key.KeyID+"/revoke", nil), http.StatusOK)
 	fingerprint := canon.Sum([]byte("synthetic tester key"))
 	expect(t, f.org(member, http.MethodPost, "/v1/org/testers/invitations", nil), http.StatusForbidden)
 	expect(t, f.org(member, http.MethodPost, "/v1/org/testers", map[string]any{"fingerprint": fingerprint[:]}), http.StatusForbidden)
@@ -330,13 +332,10 @@ func TestInitialEntraDomainIsNotRegistered(t *testing.T) {
 	evidence := []byte("synthetic evidence")
 	entry := tlog.Entry{Type: tlog.OrgRegister, OrgID: stableID("org", "fake", f.idp.server.URL, "team-c"),
 		Domains: []string{"example.onmicrosoft.com"}, Method: tlog.OIDCTenant, Level: tlog.Tenant, EvidenceDigest: canon.Sum(evidence)}
-	if err := f.app.log.Update(t.Context(), func(w store.Writer) error {
-		if _, err := w.RegisterOrg(entry, evidence); err != nil {
-			return err
-		}
-		_, err := f.app.publish(w)
+	if err := f.app.appendLog(t.Context(), func(w store.Writer) error {
+		_, err := w.RegisterOrg(entry, evidence)
 		return err
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.login("cloud-only"); got.org != entry.OrgID {
@@ -388,8 +387,8 @@ func TestDNSProofAtEnrolment(t *testing.T) {
 		}, status: http.StatusCreated},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			public := generateSigner(t).Public().(ed25519.PublicKey)
-			fingerprint := canon.Sum(public)
+			private := generateSigner(t)
+			fingerprint := canon.Sum(private.Public().(ed25519.PublicKey))
 			records, failure = nil, test.failure
 			if test.record != nil {
 				records = test.record(base64.StdEncoding.EncodeToString(fingerprint[:]))
@@ -399,7 +398,7 @@ func TestDNSProofAtEnrolment(t *testing.T) {
 				domain = "one.example.test"
 			}
 			before := f.head()
-			w := f.org(member, http.MethodPost, "/v1/org/keys/ed25519", map[string]any{"public_key": []byte(public), "dns_domain": domain})
+			w := f.enrol(member, private, domain)
 			if test.status == http.StatusCreated {
 				if key := decodeValue[listedKey](t, expect(t, w, test.status)); key.Assurance != tlog.SignerDomainControl {
 					t.Fatal(key.Assurance)
@@ -451,8 +450,7 @@ func TestColleaguesKeyIsRefused(t *testing.T) {
 	before := f.head()
 	expect(t, f.org(amir, http.MethodPost, path, signedGrant(t, second, secondKey.KeyID, raw)), http.StatusNotFound)
 	expect(t, f.org(member, http.MethodPost, "/v1/org/keys/"+secondKey.KeyID+"/revoke", nil), http.StatusNotFound)
-	expect(t, f.org(amir, http.MethodPost, "/v1/org/keys/ed25519",
-		map[string]any{"public_key": []byte(second.Public().(ed25519.PublicKey))}), http.StatusConflict)
+	expectCode(t, f.enrol(amir, second, ""), http.StatusConflict, "conflict")
 	if f.head().Checkpoint != before.Checkpoint {
 		t.Fatal("a colleague's key published a checkpoint")
 	}

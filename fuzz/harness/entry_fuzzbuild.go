@@ -10,5 +10,6 @@ import "testing"
 // not a go-fuzz-headers framed blob.
 
 func FuzzBundleDecodeVerify(f *testing.F) { ensureSignalStacks(); BundleDecodeVerify(f.Data) }
+func FuzzScopeMatch(f *testing.F)         { ensureSignalStacks(); ScopeMatch(f.Data) }
 func FuzzPDFCarrierExtract(f *testing.F)  { ensureSignalStacks(); PDFCarrierExtract(f.Data) }
 func FuzzExtract(f *testing.F)            { ensureSignalStacks(); Extract(f.Data) }

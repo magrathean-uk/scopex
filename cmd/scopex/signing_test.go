@@ -239,7 +239,7 @@ func TestProofsForAServer(t *testing.T) {
 	options := w.json("options", map[string]any{"ceremony_id": "ceremony", "challenge": nonce[:]})
 	tester, signer := w.publicKey("tester.pub"), w.publicKey("signer.pub")
 	prove := []string{"tester", "prove", "-nonce", served, "-grant", w.path("grant.json"), "-target", testTarget}
-	signUp := []string{"tester", "sign-up", "-nonce", served, "-key", w.path("tester.key"), "-name", "Example Tester"}
+	signUp := []string{"tester", "signup-request", "-nonce", served, "-key", w.path("tester.key"), "-name", "Example Tester"}
 	enrol := []string{"key", "prove", "-options", options, "-key", w.path("signer.key"), "-org", "demo"}
 
 	w.run(0, append(prove, "-key", w.path("tester.key"), "-audience", testServer, "-out", w.path("proof"))...)

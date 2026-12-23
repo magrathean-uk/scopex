@@ -247,7 +247,7 @@ func selectCheckpoint(ctx context.Context, s store.Store, config AnchorConfig) (
 		return anchorProgress{}, cp, err
 	}
 	now := config.now()
-	var resume, abandoned bool
+	var resume, abandoned, missing bool
 	err = s.View(ctx, func(r store.Reader) error {
 		if state != nil && !state.Started.IsZero() && now.Sub(state.Started) >= abandonAfter {
 			abandoned = true
@@ -261,6 +261,7 @@ func selectCheckpoint(ctx context.Context, s store.Store, config AnchorConfig) (
 			case err != nil && !errors.Is(err, store.ErrNotFound):
 				return err
 			}
+			missing = err != nil
 			// The core can publish a different signed note at the same size.
 			// The store's size lookup can no longer address the superseded note.
 		}
@@ -278,6 +279,9 @@ func selectCheckpoint(ctx context.Context, s store.Store, config AnchorConfig) (
 	if abandoned && next.Digest != state.Digest {
 		config.report(fmt.Errorf("no Bitcoin timestamp for the checkpoint of size %d after %d days; continuing with the latest checkpoint, size %d",
 			state.Size, int(abandonAfter/(24*time.Hour)), next.Size))
+	}
+	if missing {
+		config.report(fmt.Errorf("the log has no checkpoint of size %d, for which a Bitcoin timestamp is in progress; the database may be an older copy", state.Size))
 	}
 	return next, cp, config.save(next)
 }

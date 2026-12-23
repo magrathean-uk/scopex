@@ -56,7 +56,7 @@ type Credential struct {
 }
 
 // Register checks browser and authenticator binding and returns the credential
-// with a validated COSE key.
+// with a validated COSE key. An Ed25519 key needs a self attestation.
 func Register(input Response, challenge [32]byte, policy sig.WebAuthnPolicy) (Credential, error) {
 	if challenge == ([32]byte{}) || policy.RPID == "" || len(input.ID) == 0 || len(input.ID) > 1023 ||
 		len(input.Attestation) == 0 || len(input.Attestation) > 8192 || len(input.ClientData) > 4096 {
@@ -126,7 +126,9 @@ func Register(input Response, challenge [32]byte, policy sig.WebAuthnPolicy) (Cr
 	}
 	switch attestation.Format {
 	case "none":
-		if len(attestation.Statement) != 0 {
+		// Nothing here proves the key. An Ed25519 key has the same identity as a
+		// raw key, whose holder would be kept out if somebody else enrolled it.
+		if len(attestation.Statement) != 0 || cose[3] == int64(-8) {
 			return Credential{}, ErrRegistration
 		}
 	case "packed":

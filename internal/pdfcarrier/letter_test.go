@@ -285,7 +285,7 @@ func TestLetterStatesLimitsOfTheCheck(t *testing.T) {
 	}
 	changed := flat(b)
 	for _, want := range []string{
-		"--rp-id ID --allowed-origin ORIGIN", "signer-1 (idp-admin), key revoked 2026-12-05T11:45:00Z, Security",
+		"--rp-id ID --allowed-origin ORIGIN", "signer-1 (idp-admin), key revoked 2026-12-05T11:45:00Z, role title as stated by the signer: Security",
 		"09:00 to 17:00 every day, including weekends (Europe/London)",
 	} {
 		if !strings.Contains(changed, want) {

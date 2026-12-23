@@ -8,10 +8,12 @@ import (
 	"encoding/binary"
 	"encoding/json/jsontext"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -103,7 +105,7 @@ func TestSignedRevocationStatusVerifiesWithCore(t *testing.T) {
 
 	// Retire the signing key after issuance: the proved key.revoke leaf
 	// reaches the verifier, which reports it.
-	expect(t, f.org(x.org, http.MethodPost, "/v1/org/keys/"+x.key.KeyID+"/revoke", nil), http.StatusNoContent)
+	expect(t, f.org(x.org, http.MethodPost, "/v1/org/keys/"+x.key.KeyID+"/revoke", nil), http.StatusOK)
 	got = verify.Verify(ctx, x.bundle, "portal.one.example.test", time.Now().UTC(), f.offlinePolicy(f.httpRevocations()), nil)
 	if got.Status != verify.ValidWithWarnings || !slices.Contains(got.Reasons, verify.KeyRevokedAfterIssuance) {
 		t.Fatalf("key revocation not proved: %s %v", got.Status, got.Reasons)
@@ -118,7 +120,7 @@ func TestSignedRevocationStatusVerifiesWithCore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expect(t, f.org(x.org, http.MethodPost, uri, signingRequest{Signature: envelope, Ceremony: options.CeremonyID}), http.StatusNoContent)
+	expect(t, f.org(x.org, http.MethodPost, uri, signingRequest{Signature: envelope, Ceremony: options.CeremonyID}), http.StatusOK)
 	got = verify.Verify(ctx, x.bundle, "portal.one.example.test", time.Now().UTC(), f.offlinePolicy(f.httpRevocations()), nil)
 	if got.Status != verify.Revoked {
 		t.Fatalf("grant revocation not proved: %s %v", got.Status, got.Reasons)
@@ -174,10 +176,12 @@ func TestDraftBreadthAndAssertedTargets(t *testing.T) {
 		var want verify.Verdict
 		if err := f.app.log.View(t.Context(), func(view store.Reader) error {
 			now := time.Now().UTC()
-			want = verify.VerifyBytes(t.Context(), rawBundle, target, now, f.offlinePolicy(verify.RevocationStatusFunc(
+			policy := f.offlinePolicy(verify.RevocationStatusFunc(
 				func(_ context.Context, q verify.RevocationQuery) (verify.RevocationStatus, error) {
 					return evidence.Status(view, q, f.app.signer, now)
-				})), nil)
+				}))
+			policy.KeyIdentity = verify.DNSIdentity{Resolver: f.app.resolver}
+			want = verify.VerifyBytes(t.Context(), rawBundle, target, now, policy, nil)
 			return nil
 		}); err != nil {
 			t.Fatal(err)
@@ -219,7 +223,7 @@ func TestAnonymousFloodDoesNotBlockSignInOrRevocation(t *testing.T) {
 		t.Fatalf("nonce table holds %d entries for four clients", n)
 	}
 	x := issueOne(t, f)
-	expect(t, f.org(x.org, http.MethodPost, "/v1/org/keys/"+x.key.KeyID+"/revoke", nil), http.StatusNoContent)
+	expect(t, f.org(x.org, http.MethodPost, "/v1/org/keys/"+x.key.KeyID+"/revoke", nil), http.StatusOK)
 	nonce := expect(t, f.call(http.MethodGet, "/v1/verify/nonce", nil, nil, nil), http.StatusOK)
 	if len(nonce) == 0 {
 		t.Fatal("real client got no nonce")
@@ -232,14 +236,14 @@ func TestIPv6RateLimitBySlash64(t *testing.T) {
 	f := newServer(t, func(c *Config) { c.IPPerMinute = 10 }, Options{})
 	limited := 0
 	for i := range 100 {
-		if f.callFrom(fmt.Sprintf("[2001:db8:7::%x]:1", i+1), http.MethodGet, "/healthz").Code == http.StatusTooManyRequests {
+		if f.callFrom(fmt.Sprintf("[2001:db8:7::%x]:1", i+1), http.MethodGet, "/v1/log/checkpoints/latest").Code == http.StatusTooManyRequests {
 			limited++
 		}
 	}
 	if limited != 90 {
 		t.Fatalf("one /64 made %d requests past a limit of 10", 100-limited)
 	}
-	expect(t, f.callFrom("[2001:db8:8::1]:1", http.MethodGet, "/healthz"), http.StatusOK)
+	expect(t, f.callFrom("[2001:db8:8::1]:1", http.MethodGet, "/v1/log/checkpoints/latest"), http.StatusOK)
 }
 
 // F3: the login cookie is sealed, bound to the provider and state, expires and
@@ -320,8 +324,9 @@ func TestTesterAllowListCapsAndExpiry(t *testing.T) {
 	}
 	expect(t, f.tester(tester, http.MethodPost, "/v1/tester/drafts", draft), http.StatusTooManyRequests)
 
-	// Age the drafts past 14 days: they disappear from the queue and the
-	// next write deletes them, freeing the cap.
+	// Age the drafts past 14 days: they disappear from the queue and free the
+	// cap. A request deletes them, but looks for them once a minute at most.
+	f.setClock(time.Now().Add(2 * time.Minute))
 	if _, err := f.app.state.ExecContext(t.Context(), `UPDATE server_drafts SET created=created-?`,
 		int64((draftLifetime + time.Hour).Seconds())); err != nil {
 		t.Fatal(err)
@@ -431,25 +436,14 @@ func TestAnchoringAttachesCosignaturesAndTimestamp(t *testing.T) {
 	late.mu.Unlock()
 
 	x := issueOne(t, f)
-	deadline := time.Now().Add(15 * time.Second)
-	var evidence anchoringResponse
-	for {
-		head := f.head()
-		evidence = decodeValue[anchoringResponse](t, expect(t, f.call(http.MethodGet,
-			fmt.Sprintf("/v1/log/checkpoints/%d/anchoring", head.Size), nil, nil, nil), http.StatusOK))
-		stamped := false
-		for size := int64(0); size <= head.Size && !stamped; size++ {
-			cp := decodeValue[anchoringResponse](t, expect(t, f.call(http.MethodGet,
-				fmt.Sprintf("/v1/log/checkpoints/%d/anchoring", size), nil, nil, nil), http.StatusOK))
-			stamped = len(cp.TimestampProof) > 0
-		}
-		if len(evidence.Cosignatures) > 0 && stamped {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("anchoring evidence missing: cosignatures=%d stamped=%t\n%s", len(evidence.Cosignatures), stamped, f.logs.String())
-		}
-		time.Sleep(50 * time.Millisecond)
+	eventually(t, "a cosignature on the newest checkpoint", func() bool {
+		return len(f.evidence(strconv.FormatInt(f.head().Size, 10)+"/anchoring").Cosignatures) > 0
+	})
+	eventually(t, "a timestamped checkpoint", func() bool {
+		return f.call(http.MethodGet, "/v1/log/checkpoints/timestamped", nil, nil, nil).Code == http.StatusOK
+	})
+	if len(f.evidence("timestamped").TimestampProof) == 0 {
+		t.Fatal("the timestamped checkpoint has no proof")
 	}
 	raw := expect(t, f.tester(x.tester, http.MethodGet, "/v1/grants/"+x.grant.GrantID+"/bundle", nil), http.StatusOK)
 	b, err := bundle.Decode(raw)
@@ -461,10 +455,27 @@ func TestAnchoringAttachesCosignaturesAndTimestamp(t *testing.T) {
 	}
 }
 
-// Anchoring failures never block issuance or revocation.
+func (f *httpFixture) evidence(path string) anchoringResponse {
+	f.t.Helper()
+	return decodeValue[anchoringResponse](f.t,
+		expect(f.t, f.call(http.MethodGet, "/v1/log/checkpoints/"+path, nil, nil, nil), http.StatusOK))
+}
+
+// A witness or calendar that accepts a request and never answers does not hold
+// up issuance or revocation.
 func TestAnchoringFailuresDoNotBlockWrites(t *testing.T) {
-	dead := httptest.NewServer(http.NotFoundHandler())
-	dead.Close()
+	asked := make(chan struct{}, 1)
+	silent := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body) // Only then is the end of the connection noticed.
+		if strings.HasSuffix(r.URL.Path, "/add-checkpoint") {
+			select {
+			case asked <- struct{}{}:
+			default:
+			}
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(silent.Close)
 	seed := make([]byte, 32)
 	signer, err := cosign.NewSigner("witness.example.test", "ed25519", seed)
 	if err != nil {
@@ -472,13 +483,23 @@ func TestAnchoringFailuresDoNotBlockWrites(t *testing.T) {
 	}
 	f := newServer(t, func(c *Config) {
 		c.Anchoring = &AnchoringConfig{
-			Witnesses: []WitnessConfig{{URL: dead.URL, Key: signer.VerifierKey()}},
-			Calendars: []string{dead.URL}, BitcoinExplorer: dead.URL, IntervalSeconds: 1,
+			Witnesses: []WitnessConfig{{URL: silent.URL, Key: signer.VerifierKey()}},
+			Calendars: []string{silent.URL}, BitcoinExplorer: silent.URL, IntervalSeconds: 1,
 			ProgressFile: filepath.Join(t.TempDir(), "anchor.progress"),
 		}
 	}, Options{})
+	select {
+	case <-asked:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the witness was not asked")
+	}
+	started := time.Now()
 	x := issueOne(t, f)
-	expect(t, f.org(x.org, http.MethodPost, "/v1/org/keys/"+x.key.KeyID+"/revoke", nil), http.StatusNoContent)
+	expect(t, f.org(x.org, http.MethodPost, "/v1/org/keys/"+x.key.KeyID+"/revoke", nil), http.StatusOK)
+	// The server gives a witness 30 seconds. This bound leaves room for a slow machine.
+	if took := time.Since(started); took > cosignTimeout/3 {
+		t.Fatalf("issuing and revoking took %s while a witness did not answer", took)
+	}
 }
 
 // Item 6: sessions survive a restart, stored only as hashes, so an
@@ -500,7 +521,7 @@ func TestSessionsSurviveRestart(t *testing.T) {
 		[]byte(x.org.cookie.Value), x.org.cookie.Value).Scan(&stored); err != nil || stored != 0 {
 		t.Fatalf("session secret stored in clear: %d %v", stored, err)
 	}
-	expect(t, f.org(x.org, http.MethodPost, "/v1/org/keys/"+x.key.KeyID+"/revoke", nil), http.StatusNoContent)
+	expect(t, f.org(x.org, http.MethodPost, "/v1/org/keys/"+x.key.KeyID+"/revoke", nil), http.StatusOK)
 	expect(t, f.org(x.org, http.MethodPost, "/v1/logout", nil), http.StatusNoContent)
 	expect(t, f.call(http.MethodGet, "/v1/session", nil, nil, x.org.cookie), http.StatusUnauthorized)
 }

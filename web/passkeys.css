@@ -10,7 +10,7 @@ fieldset { min-width: 0; border: 1px solid; border-radius: .25rem; padding: .75r
 legend { padding: 0 .4rem; font-style: italic; }
 label { display: block; margin: .75rem 0 .25rem; font-weight: 600; }
 input, select { display: block; max-width: 100%; box-sizing: border-box; font: inherit; }
-#dns-domain { width: 40ch; }
+#target { width: 44ch; }
 #grant-id { width: 28ch; font-family: ui-monospace, monospace; }
 #key { width: 44ch; }
 .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: .75rem 0; }

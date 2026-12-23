@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -27,8 +29,12 @@ func (s *Server) revocationStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRevocationQuery+1))
-	if err != nil || len(raw) > maxRevocationQuery {
+	if err != nil {
 		failed(w, r, errInvalid)
+		return
+	}
+	if len(raw) > maxRevocationQuery {
+		problem(w, r, http.StatusRequestEntityTooLarge, "request_too_large")
 		return
 	}
 	q, err := verify.DecodeRevocationQuery(raw)
@@ -39,10 +45,8 @@ func (s *Server) revocationStatus(w http.ResponseWriter, r *http.Request) {
 	s.signedStatus(w, r, q)
 }
 
-// grantRevocation serves the signed status for one grant and its signers when
-// the caller names its tree size (?from=N). Without it the legacy unsigned
-// answer is kept for older scopex-mcp builds; verifiers treat it as
-// revocation_unverified.
+// grantRevocation serves the signed status for one grant and its signers. The
+// caller names its tree size (?from=N), without which nothing could be proved.
 func (s *Server) grantRevocation(w http.ResponseWriter, r *http.Request) {
 	org := r.PathValue("org")
 	digest, ok := pathDigest(r.PathValue("digest"))
@@ -51,36 +55,20 @@ func (s *Server) grantRevocation(w http.ResponseWriter, r *http.Request) {
 		failed(w, r, errInvalid)
 		return
 	}
-	if q.Has("from") {
-		s.statusForGrant(w, r, org, digest, q.Get("from"), "")
-		return
-	}
-	s.liveStatus(w, r, func(reader snapshotRevocations) (timeValue, error) {
-		return reader.GrantRevokedAt(r.Context(), org, digest)
-	})
+	s.statusForGrant(w, r, org, digest, q.Get("from"), "")
 }
 
 // keyRevocation serves the signed status for a key in the context of a grant it
-// signed (?from=N&grant=<digest>), or the legacy unsigned answer.
+// signed (?from=N&grant=<digest>).
 func (s *Server) keyRevocation(w http.ResponseWriter, r *http.Request) {
 	org, key := r.PathValue("org"), r.PathValue("key")
 	q, err := query(r, "from", "grant")
-	if err != nil || !grant.ValidID(org) || !grant.ValidID(key) || q.Has("from") != q.Has("grant") {
+	digest, ok := pathDigest(q.Get("grant"))
+	if !ok || err != nil || !grant.ValidID(org) || !grant.ValidID(key) {
 		failed(w, r, errInvalid)
 		return
 	}
-	if q.Has("from") {
-		digest, ok := pathDigest(q.Get("grant"))
-		if !ok {
-			failed(w, r, errInvalid)
-			return
-		}
-		s.statusForGrant(w, r, org, digest, q.Get("from"), key)
-		return
-	}
-	s.liveStatus(w, r, func(reader snapshotRevocations) (timeValue, error) {
-		return reader.KeyRevokedAt(r.Context(), org, key)
-	})
+	s.statusForGrant(w, r, org, digest, q.Get("from"), key)
 }
 
 func pathDigest(raw string) (canon.Digest, bool) {
@@ -99,11 +87,11 @@ func (s *Server) statusForGrant(w http.ResponseWriter, r *http.Request, org stri
 	}
 	var signers []string
 	err = s.log.View(r.Context(), func(view store.Reader) error {
-		issued, err := view.GrantByDigest(org, digest)
+		issue, _, err := view.GrantStatus(org, digest)
 		if err != nil {
 			return err
 		}
-		signers = issued.Entry.SignerKeyIDs
+		signers = issue.Entry.SignerKeyIDs
 		return nil
 	})
 	if err != nil {
@@ -125,12 +113,7 @@ func (s *Server) statusForGrant(w http.ResponseWriter, r *http.Request, org stri
 }
 
 func (s *Server) signedStatus(w http.ResponseWriter, r *http.Request, q verify.RevocationQuery) {
-	var status verify.RevocationStatus
-	err := s.log.View(r.Context(), func(view store.Reader) error {
-		var err error
-		status, err = evidence.Status(view, q, s.signer, s.now())
-		return err
-	})
+	status, err := s.lookupStatus(r.Context(), q)
 	if errors.Is(err, evidence.ErrRevocationQuery) {
 		// Mismatched signers, a tree size before the issuance leaf or beyond
 		// the head: the query does not describe a logged grant.
@@ -140,6 +123,31 @@ func (s *Server) signedStatus(w http.ResponseWriter, r *http.Request, q verify.R
 		failed(w, r, err)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, status)
+}
+
+// lookupStatus makes every signed status that the server gives out, except the one
+// in the answer to a write, in a short snapshot of its own. It signs nothing while
+// the log may not be signed or is behind its own record, whoever asks. An error is
+// store.ErrNotFound only if the log does not hold the grant.
+func (s *Server) lookupStatus(ctx context.Context, q verify.RevocationQuery) (verify.RevocationStatus, error) {
+	var status verify.RevocationStatus
+	err := s.viewRecorded(ctx, func(view store.Reader) error {
+		if err := s.maySign(); err != nil {
+			return err
+		}
+		if err := s.highWater.Check(view, s.signer.Origin()); err != nil {
+			return logFault{err}
+		}
+		if _, _, err := view.GrantStatus(q.OrgID, q.GrantDigest); err != nil {
+			return err
+		}
+		var err error
+		status, err = evidence.Status(view, q, s.signer, s.now())
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("%w: the log holds the grant but not all that belongs to it", store.ErrInconsistent)
+		}
+		return err
+	})
+	return status, err
 }

@@ -17,9 +17,10 @@ import (
 var allCommands = []string{
 	"keygen signer", "keygen tester", "keygen log", "org add", "key add", "key revoke",
 	"key fingerprint", "key prove", "grant new", "grant show", "grant sign", "grant issue",
-	"grant revoke", "grant sign-revocation", "tester sign-up", "tester prove", "bundle verify",
+	"grant revoke", "grant sign-revocation", "tester signup-request", "tester prove", "bundle verify",
 	"log checkpoint", "log prove", "log verify-consistency", "log verify-inclusion", "pdf build", "pdf extract",
 	"pdf verify", "monitor follow", "anchor witness", "anchor timestamp", "anchor verify",
+	"tester signup", "tester join", "tester draft", "tester status", "tester letter", "log audit", "demo",
 }
 
 func runCLI(args ...string) (code int, stdout, stderr string) {
@@ -36,7 +37,14 @@ func TestCommandTableAndUsage(t *testing.T) {
 	}
 	var listed []string
 	for _, line := range strings.Split(usage, "\n") {
-		if words := strings.Fields(line); strings.HasPrefix(line, "  ") && len(words) == 2 {
+		words := strings.Fields(line)
+		if !strings.HasPrefix(line, "  ") {
+			continue
+		}
+		if len(words) == 1 {
+			listed = append(listed, words[0])
+		}
+		if len(words) == 2 {
 			for _, verb := range strings.Split(words[1], "|") {
 				listed = append(listed, words[0]+" "+verb)
 			}
@@ -134,6 +142,13 @@ func TestHelpKeyPhrases(t *testing.T) {
 		"grant sign-revocation":  {"-options", "'scopex grant revoke -signature'"},
 		"log verify-inclusion":   {"valid or invalid"},
 		"log verify-consistency": {"valid or invalid"},
+		"log audit":              {"valid or invalid", "Nothing is changed"},
+		"tester signup":          {"never printed", "all its earlier tokens end", "'scopex tester signup-request'"},
+		"tester join":            {"Default: standard input", "never belongs on the command line"},
+		"tester draft":           {"Returned value:", "Run the same command again"},
+		"tester status":          {"pending, issued, revoked or expired"},
+		"tester letter":          {"'letter built'", "Required."},
+		"demo":                   {"asks no server", "authorises nothing"},
 	}
 	for name, phrases := range cases {
 		_, out, _ := runCLI(append(strings.Fields(name), "-h")...)

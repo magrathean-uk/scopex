@@ -68,12 +68,12 @@ done
 # Every request names another client address. The limit still counts them as one.
 limited=
 for ((attempt=1; attempt<=40; attempt++)); do
-    code="$("${proxied[@]}" -o /dev/null -w '%{http_code}' -H "X-Real-IP: 198.51.100.$attempt" https://scopex.example.test/healthz)"
+    code="$("${proxied[@]}" -o /dev/null -w '%{http_code}' -H "X-Real-IP: 198.51.100.$attempt" https://scopex.example.test/v1/providers)"
     [[ "$code" == 429 ]] && { limited=1; break; }
 done
 [[ -n "$limited" ]] || fail 'A client could choose its own rate limit through the proxy.'
 # Another client keeps its own share, so the proxy's address is not what counts.
-[[ "$("${proxied[@]}" --interface 127.0.0.2 -o /dev/null -w '%{http_code}' https://scopex.example.test/healthz)" == 200 ]] ||
+[[ "$("${proxied[@]}" --interface 127.0.0.2 -o /dev/null -w '%{http_code}' https://scopex.example.test/v1/providers)" == 200 ]] ||
     fail 'All clients share one rate limit behind the proxy.'
 docker exec "$name-proxy" grep -q ' /healthz ' /var/log/nginx/scopexd.access.log || fail 'The proxy did not log the requests.'
 if docker exec "$name-proxy" grep -rq query-marker /var/log/nginx/; then

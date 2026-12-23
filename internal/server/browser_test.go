@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -8,6 +9,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/magrathean-uk/scopex/internal/grant"
+	"github.com/magrathean-uk/scopex/internal/verify"
+	"github.com/magrathean-uk/scopex/web"
 )
 
 var (
@@ -59,5 +64,42 @@ func TestBrowserPagesMatchSecurityPolicy(t *testing.T) {
 	expect(t, sheet, http.StatusOK)
 	if got := sheet.Header().Get("Content-Type"); got != "text/css; charset=utf-8" {
 		t.Errorf("style sheet has content type %q", got)
+	}
+}
+
+// The page treats an answer with a status, a reason or a version that it does
+// not know as undecided, so it must know all of the verifier's.
+func TestVerifyPageKnowsTheVerdict(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	// Whoever receives a letter has no account.
+	page := string(expect(t, f.call(http.MethodGet, "/verify", nil, nil, nil), http.StatusOK))
+	script := string(expect(t, f.call(http.MethodGet, "/verify.js", nil, nil, nil), http.StatusOK))
+	if want := fmt.Sprintf("const verdictVersion = %d;", verify.VerdictVersion); !strings.Contains(script, want) {
+		t.Errorf("the page lacks %q", want)
+	}
+	for _, reason := range verify.Reasons() {
+		if !strings.Contains(script, "\n  "+string(reason)+": ") {
+			t.Errorf("the page has no words for reason %s", reason)
+		}
+	}
+	for _, status := range []verify.Status{
+		verify.Valid, verify.ValidWithWarnings, verify.Invalid, verify.Expired, verify.NotYetValid, verify.Revoked,
+		verify.TargetNotInScope, verify.TargetPartiallyExcluded, verify.Unverifiable, verify.ActivityNotAuthorised, verify.TesterNotBound,
+	} {
+		if !strings.Contains(script, fmt.Sprintf("\n  %q: ", status)) {
+			t.Errorf("the page has no words for status %s", status)
+		}
+	}
+	shared, err := web.Assets.ReadFile("ceremony.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, activity := range grant.Activities() {
+		if !strings.Contains(page, fmt.Sprintf("<option value=%q>", activity)) {
+			t.Errorf("the page does not offer activity %s", activity)
+		}
+		if !strings.Contains(string(shared), fmt.Sprintf("[%q, ", activity)) {
+			t.Errorf("the pages have no words for activity %s", activity)
+		}
 	}
 }

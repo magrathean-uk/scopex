@@ -1,6 +1,7 @@
 // Command gen writes the fuzz harness inputs: the universe of validly signed
-// bundles (fuzz/oracle/universe) and the seed corpora (fuzz/seeds). Everything
-// is synthetic and deterministic: fixed throwaway keys, fixed times.
+// bundles (fuzz/oracle/universe), bundles from a dishonest log (fuzz/dishonest)
+// and the seed corpora (fuzz/seeds). Everything is synthetic and deterministic:
+// fixed throwaway keys, fixed times.
 //
 //	(cd fuzz && go run ./gen ..)            (from the repository root)
 package main
@@ -8,19 +9,26 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"encoding/base64"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/mod/sumdb/note"
 
 	"github.com/magrathean-uk/scopex/fuzz/fixture"
+	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/evidence"
 	"github.com/magrathean-uk/scopex/internal/grant"
-	"github.com/magrathean-uk/scopex/internal/pdfcarrier"
 	"github.com/magrathean-uk/scopex/internal/sig"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
@@ -32,9 +40,79 @@ func seedKey(b byte) ed25519.PrivateKey {
 
 type signer struct {
 	id        string
-	key       ed25519.PrivateKey
+	key       ed25519.PrivateKey // nil for a passkey
 	assurance tlog.SignerAssurance
 	revokeAt  time.Duration // offset from issue; noRevocation for none
+	// site is where a passkey made the assertion, and whether it verified its user. It is empty for a raw key.
+	site sig.WebAuthnPolicy
+}
+
+func (s signer) isPasskey() bool { return s.site.RPID != "" }
+
+// enrolment returns the log entry that adds the key.
+func (s signer) enrolment(orgID string, at time.Time) tlog.Entry {
+	e := tlog.Entry{Type: tlog.KeyAdd, OrgID: orgID, KeyID: s.id,
+		Assurance: s.assurance, RoleTitle: "Security", AddedAt: at}
+	if s.isPasskey() {
+		e.Alg, e.PublicKey = sig.WebAuthn, passkeyCOSE()
+	} else {
+		e.Alg, e.PublicKey = sig.Ed25519, s.key[32:]
+	}
+	return e
+}
+
+func (s signer) sign(digest canon.Digest) (sig.Envelope, error) {
+	if s.isPasskey() {
+		return passkeyAssertion(s.id, s.site, digest)
+	}
+	return sig.Sign(s.id, s.key, sig.PurposeGrant, digest)
+}
+
+// passkeyKey is the throwaway P-256 key of the one passkey.
+func passkeyKey() *ecdsa.PrivateKey {
+	key, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), bytes.Repeat([]byte{6}, 32))
+	if err != nil {
+		panic(err)
+	}
+	return key
+}
+
+// passkeyCOSE returns the public key as the deterministic COSE_Key {1: 2, 3: -7, -1: 1, -2: x, -3: y}.
+func passkeyCOSE() []byte {
+	point, err := passkeyKey().PublicKey.Bytes()
+	if err != nil {
+		panic(err)
+	}
+	cose := []byte{0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20}
+	cose = append(cose, point[1:33]...)
+	cose = append(cose, 0x22, 0x58, 0x20)
+	return append(cose, point[33:]...)
+}
+
+// passkeyAssertion does what a browser and an authenticator do for a grant.
+// Each change edits the client data and the flags before the passkey signs them.
+func passkeyAssertion(keyID string, site sig.WebAuthnPolicy, digest canon.Digest, changes ...func(client []byte, flags *byte) []byte) (sig.Envelope, error) {
+	challenge := sig.PurposeGrant.Challenge(digest)
+	client := fmt.Appendf(nil, `{"type":"webauthn.get","challenge":"%s","origin":"%s","crossOrigin":false}`,
+		base64.RawURLEncoding.EncodeToString(challenge[:]), site.Origins[0])
+	flags := byte(0x01) // user present
+	if site.RequireUserVerification {
+		flags |= 0x04
+	}
+	for _, change := range changes {
+		client = change(client, &flags)
+	}
+	rp := canon.Sum([]byte(site.RPID))
+	data := append(rp[:], flags, 0, 0, 0, 0)
+	clientHash := canon.Sum(client)
+	signed := canon.Sum(append(bytes.Clone(data), clientHash[:]...))
+	// Without a random source the signature is deterministic (RFC 6979).
+	der, err := passkeyKey().Sign(nil, signed[:], crypto.SHA256)
+	if err != nil {
+		return sig.Envelope{}, err
+	}
+	der, err = sig.CanonicalES256Signature(der)
+	return sig.Envelope{KeyID: keyID, Alg: sig.WebAuthn, Signature: der, AuthenticatorData: data, ClientDataJSON: client}, err
 }
 
 const noRevocation = time.Duration(1<<63 - 1)
@@ -57,9 +135,18 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	admin := signer{"signer-1", seedKey(2), tlog.IDPAdmin, noRevocation}
-	member := signer{"signer-2", seedKey(5), tlog.IDPMember, noRevocation}
-	revokedMember := signer{"signer-1", seedKey(2), tlog.IDPMember, 25 * time.Minute}
+	admin := signer{id: "signer-1", key: seedKey(2), assurance: tlog.IDPAdmin, revokeAt: noRevocation}
+	member := signer{id: "signer-2", key: seedKey(5), assurance: tlog.IDPMember, revokeAt: noRevocation}
+	revokedMember := signer{id: "signer-1", key: seedKey(2), assurance: tlog.IDPMember, revokeAt: 25 * time.Minute}
+	owner := signer{id: "signer-1", key: seedKey(2), assurance: tlog.SignerDomainControl, revokeAt: noRevocation}
+	passkeyAt := func(name string, site sig.WebAuthnPolicy) variant {
+		s := signer{id: "signer-1", assurance: tlog.IDPAdmin, revokeAt: noRevocation, site: site}
+		return variant{name, []signer{s}, false, func(g *grant.Grant) {
+			g.GrantID = "UUUUUUUUUUUUUUUUUUUUUUUUUU"
+			g.Exclusions = append(g.Exclusions,
+				grant.Exclusion{Type: grant.URL, Scheme: "https", Host: "app.example.test", PathPrefix: "/api/admin"})
+		}}
+	}
 	variants := []variant{
 		{"golden", []signer{admin}, true, nil},
 		{"member-revoked-after", []signer{revokedMember}, true, func(g *grant.Grant) {
@@ -68,6 +155,9 @@ func main() {
 		{"two-signers", []signer{admin, member}, false, func(g *grant.Grant) {
 			g.GrantID = "IIIIIIIIIIIIIIIIIIIIIIIIII"
 			g.Activities = []grant.Activity{grant.Recon, grant.VulnScan}
+		}},
+		{"domain-control", []signer{owner}, false, func(g *grant.Grant) {
+			g.GrantID = "YYYYYYYYYYYYYYYYYYYYYYYYYY"
 		}},
 		{"urls-hours", []signer{admin}, false, func(g *grant.Grant) {
 			g.GrantID = "MMMMMMMMMMMMMMMMMMMMMMMMMM"
@@ -95,62 +185,161 @@ func main() {
 			g.Activities = []grant.Activity{grant.Recon, grant.DoS}
 			g.Constraints = grant.Constraints{Flags: []grant.ConstraintFlag{}}
 		}},
+		passkeyAt("passkey", fixture.WebAuthn),
 	}
 
 	universe := filepath.Join(root, "fuzz", "oracle", "universe")
 	must(os.RemoveAll(universe))
 	must(os.MkdirAll(universe, 0o755))
-	var wires [][]byte
+	wires := map[string][]byte{}
 	for _, v := range variants {
 		wire := build(v)
-		wires = append(wires, wire)
+		wires[v.name] = wire
 		must(os.WriteFile(filepath.Join(universe, v.name+".json"), wire, 0o644))
 	}
 	golden, err := os.ReadFile(filepath.Join(root, "testdata", "golden", "bundle.json"))
 	must(err)
-	if !bytes.Equal(golden, wires[0]) {
+	if !bytes.Equal(golden, wires["golden"]) {
 		must(fmt.Errorf("generated golden bundle differs from testdata/golden/bundle.json: update the generator"))
 	}
 
-	// Bundle seeds: every universe bundle, near-valid mutations of one, a few schema probes.
+	// Bundle seeds: every universe bundle, near-valid mutations of some, a few schema probes.
 	seeds := filepath.Join(root, "fuzz", "seeds")
-	bundleSeeds := map[string][]byte{}
-	for i, v := range variants {
-		bundleSeeds[v.name] = wires[i]
-	}
+	bundleSeeds := maps.Clone(wires)
 	for name, mut := range mutations(golden) {
 		bundleSeeds["mut-"+name] = mut
 	}
-	for name, mut := range mutations(wires[3]) {
+	for name, mut := range mutations(wires["urls-hours"]) {
 		bundleSeeds["mut-urls-"+name] = mut
+	}
+	for bundleName, names := range map[string][]string{
+		"member-revoked-after": {"assurance-raised", "key-revocation-redated", "key-revocation-removed"},
+		"two-signers":          {"assurance-raised"},
+		"passkey":              {"notes-edited", "sig-flipped"},
+	} {
+		muts := mutations(wires[bundleName])
+		for _, name := range names {
+			if muts[name] == nil {
+				must(fmt.Errorf("mutation %s does not apply to %s", name, bundleName))
+			}
+			bundleSeeds["mut-"+bundleName+"-"+name] = muts[name]
+		}
+	}
+	bundleSeeds["mut-sig-for-revocation"], err = resigned(golden, sig.PurposeRevocation)
+	must(err)
+	bundleSeeds["mut-sig-bare-digest"], err = resigned(golden, sig.PurposeLegacy)
+	must(err)
+	// Both pass every policy check on an assertion, so only the signature itself refuses them.
+	bundleSeeds["mut-passkey-sign-count"], err = tampered(wires["passkey"], func(b *bundle.Bundle, _ canon.Digest) {
+		b.Signatures[0].AuthenticatorData[36]++
+	})
+	must(err)
+	bundleSeeds["mut-passkey-client-data"], err = tampered(wires["passkey"], func(b *bundle.Bundle, _ canon.Digest) {
+		b.Signatures[0].ClientDataJSON = bytes.Replace(b.Signatures[0].ClientDataJSON, []byte("{"), []byte(`{"other":1,`), 1)
+	})
+	must(err)
+	bundleSeeds["mut-two-signers-second-sig-flipped"], err = tampered(wires["two-signers"], func(b *bundle.Bundle, _ canon.Digest) {
+		b.Signatures[1].Signature[0] ^= 1
+	})
+	must(err)
+	logKey, _, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{4}, 32)), fixture.LogOrigin)
+	must(err)
+	dishonest := map[string][]byte{}
+	for name, change := range dishonestLogs {
+		dishonest[name], err = relogged(wires["two-signers"], logKey, change)
+		must(err)
+	}
+	// These are no seeds. The log key really signed them, so one that a fuzzer makes valid again, by leaving out
+	// a revocation for example, is not the forgery that the oracle would report.
+	writeSeeds(must, filepath.Join(root, "fuzz", "dishonest"), dishonest)
+	// The passkey really signed these, but where the policy does not accept it: a signer lured to another site,
+	// or an authenticator that did not verify its user.
+	for name, change := range map[string]func(*sig.WebAuthnPolicy){
+		"passkey-other-origin":    func(p *sig.WebAuthnPolicy) { p.Origins = []string{"https://scopex.other.test"} },
+		"passkey-other-rp":        func(p *sig.WebAuthnPolicy) { p.RPID = "scopex.other.test" },
+		"passkey-unverified-user": func(p *sig.WebAuthnPolicy) { p.RequireUserVerification = false },
+	} {
+		site := fixture.WebAuthn
+		change(&site)
+		bundleSeeds[name] = build(passkeyAt(name, site))
+	}
+	// It signed these at the right site, but not as an assertion that a present user made there.
+	inClient := func(old, new string) func([]byte, *byte) []byte {
+		return func(client []byte, _ *byte) []byte { return bytes.Replace(client, []byte(old), []byte(new), 1) }
+	}
+	for name, change := range map[string]func([]byte, *byte) []byte{
+		"passkey-registration": inClient("webauthn.get", "webauthn.create"),
+		"passkey-cross-origin": inClient(`"crossOrigin":false`, `"crossOrigin":true`),
+		"passkey-top-origin":   inClient(`"crossOrigin":false`, `"crossOrigin":false,"topOrigin":"https://scopex.other.test"`),
+		"passkey-absent-user":  func(client []byte, flags *byte) []byte { *flags &^= 0x01; return client },
+		// Backed up, although the passkey says that it cannot be.
+		"passkey-backup-state": func(client []byte, flags *byte) []byte { *flags |= 0x10; return client },
+	} {
+		var signErr error
+		bundleSeeds[name], err = tampered(wires["passkey"], func(b *bundle.Bundle, digest canon.Digest) {
+			b.Signatures[0], signErr = passkeyAssertion("signer-1", fixture.WebAuthn, digest, change)
+		})
+		must(errors.Join(signErr, err))
 	}
 	bundleSeeds["empty-object"] = []byte(`{}`)
 	bundleSeeds["version-only"] = []byte(`{"v":1}`)
 	bundleSeeds["pretty-golden"] = prettify(golden)
 	writeSeeds(must, filepath.Join(seeds, "bundle_decode_verify"), bundleSeeds)
 
-	// PDF seeds: carriers written by the repo's own writer, plus structural damage and hand-made edge cases.
-	pdfSeeds := map[string][]byte{}
-	for i, v := range variants {
-		pdf, err := pdfcarrier.Build(context.Background(), wires[i], "https://scopex.example.test/verify")
-		must(err)
-		pdfSeeds[v.name] = pdf
-		if i == 0 {
-			pdfSeeds["golden-no-url"], err = pdfcarrier.Build(context.Background(), wires[i], "")
-			must(err)
-			pdfSeeds["golden-truncated"] = pdf[:len(pdf)*2/3]
-			pdfSeeds["golden-tail"] = append(bytes.Clone(pdf), []byte("\n%%scopex-trailing\n")...)
-			pdfSeeds["golden-junk-prefix"] = append([]byte("junk\n"), pdf...)
-		}
+	// Scope seeds: target selector, exclusion selector and query, one on each line.
+	scopeSeeds := map[string][]byte{}
+	for name, lines := range map[string][3]string{
+		"domain-allowed":          {"*.example.test", "excluded.example.test", "https://ok.example.test/api"},
+		"domain-excluded":         {"*.example.test", "excluded.example.test", "EXCLUDED.example.test."},
+		"domain-deeper":           {"*.example.test", "excluded.example.test", "a.b.example.test"},
+		"domain-unicode":          {"*.example.test", "bücher.example.test", "https://BÜCHER.example.test/"},
+		"domain-public-suffix":    {"*.co.uk", "excluded.example.test", "example.co.uk"},
+		"path-allowed":            {"https://app.example.test/api", "https://app.example.test/api/admin", "https://app.example.test/api/v1"},
+		"path-sibling":            {"https://app.example.test/api", "https://app.example.test/api/admin", "https://app.example.test/api/administrator"},
+		"path-outside":            {"https://app.example.test/api", "https://app.example.test/api/admin", "https://app.example.test/apis"},
+		"path-excluded":           {"https://app.example.test/api", "https://app.example.test/api/admin", "https://app.example.test/api/ADMIN./x"},
+		"path-excluded-dots":      {"app.example.test", "https://app.example.test/admin", "https://app.example.test/public/%2e%2e/admin"},
+		"path-excluded-port":      {"app.example.test", "https://app.example.test/admin", "http://app.example.test:8080/admin"},
+		"path-excluded-host":      {"app.example.test", "https://app.example.test/admin", "app.example.test"},
+		"path-excluded-fullwidth": {"app.example.test", "https://app.example.test/admin", "https://app.example.test/%EF%BD%81dmin"},
+		"address-allowed":         {"192.0.2.0/24", "192.0.2.128/25", "192.0.2.5"},
+		"address-excluded":        {"192.0.2.0/24", "192.0.2.128/25", "http://[::ffff:192.0.2.200]:8080/"},
+		"address-v6":              {"2001:db8::/48", "2001:db8:0:1::/64", "2001:db8:0:2::1"},
+		"account-allowed":         {"cloud-account:aws:123456789012", "cloud-account:aws:210987654321", "cloud-account:AWS:123456789012"},
+		"app-excluded":            {"app:ios:test.example.app", "app:ios:test.example.app", "app:ios:test.example.app"},
+	} {
+		scopeSeeds[name] = []byte(strings.Join(lines[:], "\n"))
 	}
-	for name, mut := range mutations(wires[1]) {
+	writeSeeds(must, filepath.Join(seeds, "scope_match"), scopeSeeds)
+
+	// PDF seeds: carriers written by the repo's own writer, plus structural damage and hand-made edge cases.
+	const verifyURL = "https://scopex.example.test/verify"
+	pdfSeeds := map[string][]byte{}
+	for name, wire := range wires {
+		c, err := newCarrier(wire, verifyURL)
+		must(err)
+		pdfSeeds[name] = c.table()
+	}
+	plain, err := newCarrier(golden, "")
+	must(err)
+	pdfSeeds["golden-no-url"] = plain.table()
+	pdf := pdfSeeds["golden"]
+	pdfSeeds["golden-truncated"] = pdf[:len(pdf)*2/3]
+	pdfSeeds["golden-tail"] = append(bytes.Clone(pdf), []byte("\n%%scopex-trailing\n")...)
+	pdfSeeds["golden-junk-prefix"] = append([]byte("junk\n"), pdf...)
+	for name, mut := range mutations(wires["member-revoked-after"]) {
 		// Carry a bundle the verifier rejects: Build refuses undecodable input, so only
 		// mutations that still decode become carriers.
-		if pdf, err := pdfcarrier.Build(context.Background(), mut, ""); err == nil {
-			pdfSeeds["carrying-"+name] = pdf
+		if _, err := bundle.Decode(mut); err != nil {
+			continue
 		}
+		c, err := newCarrier(mut, "")
+		must(err)
+		pdfSeeds["carrying-"+name] = c.table()
 	}
-	for name, pdf := range pdfEdgeCases(pdfSeeds["golden"]) {
+	withURL, err := newCarrier(golden, verifyURL)
+	must(err)
+	for name, pdf := range pdfEdgeCases(withURL) {
 		pdfSeeds["edge-"+name] = pdf
 	}
 	writeSeeds(must, filepath.Join(seeds, "pdfcarrier_extract"), pdfSeeds)
@@ -213,18 +402,16 @@ func build(v variant) []byte {
 		}
 		var sigs []sig.Envelope
 		for _, s := range v.signers {
-			key := tlog.Entry{Type: tlog.KeyAdd, OrgID: org.OrgID, KeyID: s.id, PublicKey: s.key[32:],
-				Alg: sig.Ed25519, Assurance: s.assurance, RoleTitle: "Security", AddedAt: fixtureTime.Add(-time.Hour)}
-			if _, err := w.AddKey(key); err != nil {
+			if _, err := w.AddKey(s.enrolment(org.OrgID, fixtureTime.Add(-time.Hour))); err != nil {
 				return err
 			}
-			e, err := sig.Sign(s.id, s.key, sig.PurposeGrant, digest)
+			e, err := s.sign(digest)
 			if err != nil {
 				return err
 			}
 			sigs = append(sigs, e)
 		}
-		if _, err := w.IssueGrant(g, sigs, sig.WebAuthnPolicy{}); err != nil {
+		if _, err := w.IssueGrant(g, sigs, v.signers[0].site); err != nil {
 			return err
 		}
 		if v.revoke {
@@ -245,9 +432,8 @@ func build(v variant) []byte {
 		}
 		for _, s := range v.signers {
 			if s.revokeAt != noRevocation {
-				key := tlog.Entry{Type: tlog.KeyRevoke, OrgID: org.OrgID, KeyID: s.id, PublicKey: s.key[32:],
-					Alg: sig.Ed25519, Assurance: s.assurance, RoleTitle: "Security", AddedAt: fixtureTime.Add(-time.Hour),
-					RevokedAt: g.IssuedAt.Add(s.revokeAt)}
+				key := s.enrolment(org.OrgID, fixtureTime.Add(-time.Hour))
+				key.Type, key.RevokedAt = tlog.KeyRevoke, g.IssuedAt.Add(s.revokeAt)
 				if _, err := w.RevokeKey(key); err != nil {
 					return err
 				}

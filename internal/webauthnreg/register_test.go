@@ -134,7 +134,6 @@ func TestRegister(t *testing.T) {
 		want   Credential
 	}{
 		{"ES256", func(*ceremony) {}, Credential{PublicKey: esCOSE}},
-		{"Ed25519", func(c *ceremony) { c.cose = edCOSE }, Credential{PublicKey: edCOSE}},
 		{"can be synced", func(c *ceremony) { c.flags = 0x4d }, Credential{PublicKey: esCOSE, BackupEligible: true}},
 		{"synced", func(c *ceremony) { c.flags = 0x5d }, Credential{PublicKey: esCOSE, BackupEligible: true, BackedUp: true}},
 		{"extension data", func(c *ceremony) { c.flags, c.extensions = 0xc5, extension }, Credential{PublicKey: esCOSE}},
@@ -178,6 +177,7 @@ func TestRegister(t *testing.T) {
 		{"missing extension data", func(c *ceremony) { c.flags = 0xc5 }},
 		{"unsupported key", func(c *ceremony) { c.cose = encoded(t, map[int]any{1: 3, 3: -257, -1: []byte{1}, -2: []byte{1}}) }},
 		{"no key", func(c *ceremony) { c.cose = nil }},
+		{"Ed25519 without a proof of the key", func(c *ceremony) { c.cose = edCOSE }},
 		{"unsupported format", func(c *ceremony) { c.object["fmt"] = "fido-u2f" }},
 		{"statement without a format", func(c *ceremony) { c.object["attStmt"] = map[string]any{"alg": -7} }},
 		{"unknown attestation member", func(c *ceremony) { c.object["epAtt"] = true }},

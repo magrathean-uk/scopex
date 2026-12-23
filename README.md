@@ -17,14 +17,17 @@
 
 ## Documentation
 
+- [Quick start](docs/QUICKSTART.md)
 - [Design and threat model](docs/DESIGN.md)
 - [Wire formats](docs/WIRE.md) and [server API](docs/API.md)
 - [Agents and the MCP server](docs/MCP.md)
 - [Witnesses, Bitcoin timestamps and monitors](docs/ANCHORING.md)
-- [Operating procedures](docs/OPERATIONS.md) for the operator of a server
+- [Operating procedures](docs/OPERATIONS.md) for the operator of a server, with backup and restore
 - [Known limitations](docs/LIMITATIONS.md)
 
 ### Getting started
+
+The [quick start](docs/QUICKSTART.md) leads from the installation to a verified grant, a refused one and a revocation, and points organisations, testers and operators to their next step.
 
 ```sh
 go install github.com/magrathean-uk/scopex/cmd/...@latest
@@ -32,12 +35,19 @@ go install github.com/magrathean-uk/scopex/cmd/...@latest
 
 `@latest` gives the newest commit on `main`, which is not a release. To pin a build, name a release or a full commit instead: `@2026.12.0` or `@<commit>`. `scopex version` shows which build is installed, as does `-version` for `scopexd`, `scopex-mcp` and `scopex-witness`.
 
+To see how it works, make a sample grant with synthetic keys. The command asks no server and prints three checks to try:
+
+```sh
+scopex demo --out sample
+```
+
 To build and test from a checkout:
 
 ```sh
 CGO_ENABLED=0 go build -o bin/ ./cmd/...
 go test ./...
 (cd fuzz && go test ./...)     # fuzz seeds through every oracle
+node --test web/test/*.test.js # browser pages, needs Node 20 or newer
 bash scripts/e2e.sh            # CLI flow
 bash scripts/e2e-server.sh     # server with a fake identity provider
 bash scripts/e2e-pdf-mcp.sh    # PDF carrier and MCP
@@ -46,8 +56,8 @@ bash scripts/e2e-anchor.sh     # witness, timestamps, monitor
 
 ## Features
 
-- `scopex`: the CLI for keys, grants, bundles, PDFs, log proofs, the monitor and anchoring. It runs the whole flow locally against a SQLite file.
-- `scopexd`: a multi-tenant server with organisation sign-in through Google Workspace or Microsoft Entra, signer keys, tester accounts, grant drafting and signing, revocation, a public log API and a verify API.
+- `scopex`: the CLI for keys, grants, bundles, PDFs, log proofs, the monitor and anchoring. It runs the whole flow locally against a SQLite file, and takes a tester through a `scopexd` server from the sign-up to the letter.
+- `scopexd`: a multi-tenant server with organisation sign-in through Google Workspace or Microsoft Entra, signer keys, tester accounts, grant drafting and signing, revocation, a public log API, a verify API, and a page on which anyone can check a letter.
 - `scopex-mcp`: an MCP server for AI agents with `verify_authorisation`, `check_target` and `grant_summary`.
 - `scopex-witness`: an independent witness that cosigns log checkpoints.
 

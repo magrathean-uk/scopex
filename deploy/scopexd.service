@@ -1,6 +1,7 @@
 [Unit]
 Description=Scopex authorisation and transparency server
-After=network.target
+Wants=time-sync.target
+After=network.target time-sync.target
 
 [Service]
 Type=simple

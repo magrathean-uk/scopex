@@ -388,15 +388,18 @@ func TestBuildAddresses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !shown(pdf, "https://scopex.example.test") || shown(pdf, "Verify URL") {
-		t.Error("the letter must name the server and no page to check it on")
+	if !shown(pdf, "https://scopex.example.test") || !shown(pdf, "https://scopex.example.test/verify") {
+		t.Error("the letter must name the server and its page to check the letter on")
 	}
 	pdf, err = BuildWithServer(t.Context(), wire, "https://scopex.example.test", "https://check.example.test/letter")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !shown(pdf, "https://check.example.test/letter") {
-		t.Error("the letter does not name the given verification page")
+	if !shown(pdf, "https://check.example.test/letter") || shown(pdf, "https://scopex.example.test/verify") {
+		t.Error("the letter must name the given verification page only")
+	}
+	if pdf, err = BuildWithServer(t.Context(), wire, "", ""); err != nil || shown(pdf, "Verify URL") {
+		t.Errorf("without a server the letter must name no page: %v", err)
 	}
 	for _, server := range []string{"http://scopex.example.test", "https://scopex.example.test/path", "https://user@scopex.example.test",
 		"https://scopex.example.test?q", "scopex.example.test", "https://" + strings.Repeat("s", maxServerURL)} {

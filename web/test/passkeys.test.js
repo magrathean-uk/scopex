@@ -1,0 +1,309 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const {createHash} = require("node:crypto");
+const {load} = require("./page.js");
+
+const id = "A".repeat(26);
+const keyID = "key-one";
+const sha256 = (...parts) => {
+  const hash = createHash("sha256");
+  for (const part of parts) hash.update(part);
+  return hash.digest();
+};
+const base64 = (value) => Buffer.from(value).toString("base64");
+
+const proved = {basis: "org-domain", type: "domain", domain: "*.example.test", port: 0};
+const asserted = {basis: "asserted", type: "cidr", cidr: "192.0.2.0/24", port: 0};
+const grantText = (change = {}) => JSON.stringify({
+  activities: ["recon"], constraints: {flags: ["no-dos"]}, contact: "soc@example.test", exclusions: [],
+  grant_id: id, issued_at: "2026-12-05T11:30:00.5Z", not_after: "2026-12-12T12:00:00Z", not_before: "2026-12-05T12:00:00Z",
+  notes: "", targets: [proved, asserted], tester: {name: "Tester \u202egnp", public_key: base64(Buffer.alloc(32, 7))}, v: 2,
+  ...change
+});
+const challenge = (text) => base64(sha256("scopex grant v2\0", sha256(text)));
+const revokedAt = "2026-12-06T12:00:00.123456789Z";
+const revocationChallenge = (text, org = "org") => base64(sha256("scopex grant revocation v2\0",
+  sha256(`{"grant_digest":"${base64(sha256(text))}","org_id":"${org}","revoked_at":"${revokedAt}","type":"grant.revoke"}`)));
+
+const credential = {
+  rawId: Buffer.from("credential"),
+  response: {
+    signature: Buffer.from("signature"), authenticatorData: Buffer.from("data"),
+    clientDataJSON: Buffer.from("client"), attestationObject: Buffer.from("attestation")
+  }
+};
+const options = (extra) => [200, {
+  ceremony_id: "ceremony", challenge: base64("challenge"), rp_id: "example.test",
+  credential_id: base64("credential"), timeout_ms: 300000, ...extra
+}];
+const pending = {status: "pending", signatures_received: 0, minimum_signers: 2, approved_by_me: false};
+const passkey = {key_id: keyID, alg: "webauthn", revoked: false, added_at: "2026-12-01T08:00:00Z", storage: "synced"};
+
+const grantPath = "/v1/grants/" + id;
+const signPath = "/v1/org/drafts/" + id + "/sign";
+const revokePath = "/v1/org/grants/" + id + "/revoke";
+
+function open(change = {}) {
+  return load("passkeys.html", {
+    "GET /v1/session": [200, {org_id: "org", csrf_token: "csrf", idp_admin: true, minimum_signers: 2}],
+    "GET /v1/org/keys": [200, [passkey]],
+    "GET /v1/org/drafts": [200, {drafts: [{grant_id: id, not_after: "2026-12-12T12:00:00Z", minimum_signers: 2}], next_cursor: 1, has_more: false}],
+    "GET /v1/org/policy": [200, {minimum_signers: 2, pending: null, last_change: null}],
+    ["GET " + grantPath]: [200, grantText()],
+    ["GET " + grantPath + "/state"]: [200, pending],
+    ["POST " + signPath + "/options"]: options({challenge: challenge(grantText())}),
+    ["POST " + signPath]: [202, {status: "pending", signatures_received: 1, minimum_signers: 2}],
+    ["POST " + revokePath + "/options"]: options({revoked_at: revokedAt, challenge: revocationChallenge(grantText())}),
+    ["POST " + revokePath]: [200, {}],
+    ...change
+  }, credential);
+}
+
+async function review(change) {
+  const page = await open(change);
+  await page.enter("grant-id", id);
+  await page.click("review");
+  return page;
+}
+
+test("the passkey signs the challenge of the reviewed text", async () => {
+  const page = await review();
+  await page.click("sign");
+  assert.equal(page.prompts.length, 1);
+  assert.equal(base64(page.prompts[0].challenge), challenge(grantText()));
+  assert.equal(page.prompts[0].userVerification, "required");
+  const [sent] = page.sent("POST", signPath);
+  assert.equal(sent.headers["X-CSRF-Token"], "csrf");
+  assert.equal(JSON.parse(sent.body).signature.key_id, keyID);
+  assert.match(page.text("sign-status"), /^Partly signed/);
+});
+
+test("a challenge for anything but the reviewed text never reaches the passkey", async (t) => {
+  const digest = sha256(grantText());
+  for (const [name, wrong] of Object.entries({
+    "another grant": challenge(grantText({targets: [asserted]})),
+    "the bare digest": base64(digest),
+    "a revocation": revocationChallenge(grantText())
+  })) {
+    await t.test(name, async () => {
+      const page = await review({["POST " + signPath + "/options"]: options({challenge: wrong})});
+      await page.click("sign");
+      assert.equal(page.prompts.length, 0);
+      assert.equal(page.sent("POST", signPath).length, 0);
+      assert.match(page.text("review-status"), /nothing was signed/);
+      assert.ok(page.element("sign").disabled);
+    });
+  }
+});
+
+test("another draft chosen while the signature is prepared stops it", async () => {
+  let release;
+  const page = await review({
+    ["POST " + signPath + "/options"]: () => new Promise((resolve) => { release = () => resolve(options({challenge: challenge(grantText())})); })
+  });
+  const signing = page.click("sign");
+  while (!release) await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(page.element("drafts").children[0].children[0].disabled);
+  await page.enter("grant-id", "B".repeat(26));
+  release();
+  await signing;
+  assert.equal(page.prompts.length, 0);
+  assert.equal(page.sent("POST", signPath).length, 0);
+  assert.match(page.text("earlier-status"), new RegExp("grant " + id + ".*nothing was signed"));
+  assert.equal(page.element("drafts").children[0].children[0].disabled, false);
+});
+
+test("a challenge for anything but the revocation of the reviewed grant never reaches the passkey", async (t) => {
+  // The value that tlog.RevocationDigest and sig.PurposeRevocation give.
+  assert.equal(revocationChallenge("synthetic grant"), "Bu+kr+1yvB2PzBzM43l16ZeUJ3EcM9vRr6DpxI8tqi4=");
+  for (const [name, wrong] of Object.entries({
+    "the approval of a grant": {challenge: challenge(grantText())},
+    "another grant": {challenge: revocationChallenge(grantText({targets: [asserted]}))},
+    "another organisation": {challenge: revocationChallenge(grantText(), "other")},
+    "another time": {revoked_at: "2026-12-06T12:00:00Z"}
+  })) {
+    await t.test(name, async () => {
+      const page = await review({
+        ["POST " + revokePath + "/options"]: options({revoked_at: revokedAt, challenge: revocationChallenge(grantText()), ...wrong})
+      });
+      await page.click("prepare-revoke");
+      assert.ok(page.element("revoke").disabled);
+      assert.match(page.text("revoke-status"), /nothing was revoked/);
+    });
+  }
+  const page = await review();
+  await page.click("prepare-revoke");
+  await page.click("revoke");
+  assert.equal(base64(page.prompts[0].challenge), revocationChallenge(grantText()));
+});
+
+test("a new grant ID clears the review", async () => {
+  const page = await review();
+  assert.equal(page.element("grant-box").hidden, false);
+  await page.click("prepare-revoke");
+  await page.enter("grant-id", "B".repeat(26));
+  for (const box of ["grant-box", "asserted-warning", "bundle-box"]) assert.ok(page.element(box).hidden, box);
+  for (const part of ["targets", "exclusions", "tester", "terms", "fingerprint", "grant", "grant-state"]) assert.equal(page.text(part), "", part);
+  for (const button of ["sign", "prepare-revoke", "revoke"]) assert.ok(page.element(button).disabled, button);
+});
+
+test("an asserted target shows its label and the warning", async () => {
+  let page = await review();
+  assert.deepEqual(page.lines("targets"), ["*.example.test", "Asserted: 192.0.2.0/24"]);
+  assert.equal(page.element("asserted-warning").hidden, false);
+  page = await review({["GET " + grantPath]: [200, grantText({targets: [proved]})]});
+  assert.deepEqual(page.lines("targets"), ["*.example.test"]);
+  assert.ok(page.element("asserted-warning").hidden);
+});
+
+test("hidden characters in a grant are shown as codes", async () => {
+  const page = await review();
+  for (const part of ["tester", "grant"]) {
+    assert.ok(page.text(part).includes("\\u{202E}"), part);
+    assert.ok(!page.text(part).includes("\u202e"), part);
+  }
+});
+
+test("a prepared revocation is dropped when its time has passed", async (t) => {
+  await t.test("while the page is open", async () => {
+    const page = await review();
+    await page.click("prepare-revoke");
+    page.advance(299999);
+    assert.equal(page.element("revoke").disabled, false);
+    page.advance(1);
+    assert.ok(page.element("revoke").disabled);
+    assert.match(page.text("revoke-status"), /has expired.*was not revoked/);
+  });
+  await t.test("after the computer slept through the timer", async () => {
+    const page = await review();
+    await page.click("prepare-revoke");
+    page.now += 300000;
+    await page.click("revoke");
+    assert.equal(page.prompts.length, 0);
+    assert.match(page.text("revoke-status"), /has expired.*was not revoked/);
+  });
+  await t.test("the prompt ends with the preparation", async () => {
+    const page = await review();
+    await page.click("prepare-revoke");
+    page.advance(200000);
+    await page.click("revoke");
+    assert.equal(page.prompts[0].timeout, 100000);
+    assert.equal(page.text("revoke-status"), "Grant revoked.");
+  });
+});
+
+test("after a lost answer the page says what the server recorded", async (t) => {
+  const cases = [
+    {name: "approval recorded", action: "sign", state: [200, {...pending, signatures_received: 1, approved_by_me: true}], want: /1 of 2 received. Yours is recorded\.$/},
+    {name: "approval missing", action: "sign", state: [200, pending], want: /Yours is not recorded.*sign again/},
+    {name: "grant issued", action: "sign", state: [200, {status: "issued"}], want: /State: issued/},
+    {name: "revocation recorded", action: "revoke", state: [200, {status: "revoked", revoked_at: "2026-12-06T12:00:00Z"}], want: /State: revoked on 2026-12-06 12:00:00 UTC\.$/},
+    {name: "revocation missing", action: "revoke", state: [200, {status: "issued"}], want: /is not recorded.*Prepare it again/},
+    {name: "state unknown too", action: "revoke", state: new Error("offline"), want: /^The result is unknown/}
+  ];
+  for (const {name, action, state, want} of cases) {
+    for (const [how, lost] of [["no connection", new Error("offline")], ["server error", [500, {error: "internal_error"}]]]) {
+      await t.test(name + ", " + how, async () => {
+        const page = await review({["POST " + signPath]: lost, ["POST " + revokePath]: lost});
+        if (action === "revoke") await page.click("prepare-revoke");
+        page.routes["GET " + grantPath + "/state"] = state;
+        await page.click(action);
+        assert.match(page.text(action + "-status"), want);
+      });
+    }
+  }
+});
+
+test("the review shows the state and offers the bundle of an issued grant only", async () => {
+  let page = await review();
+  assert.match(page.text("grant-state"), /0 of 2 received/);
+  assert.ok(page.element("bundle-box").hidden);
+  page = await review({["GET " + grantPath + "/state"]: [200, {status: "issued"}]});
+  assert.equal(page.element("bundle-box").hidden, false);
+  assert.equal(page.element("bundle-link").href, grantPath + "/bundle");
+  assert.ok(page.element("sign").disabled);
+  page = await review({["GET " + grantPath + "/state"]: [200, {status: "revoked", revoked_at: "2026-12-06T10:00:00Z"}]});
+  assert.ok(page.element("bundle-box").hidden);
+  assert.ok(page.element("prepare-revoke").disabled);
+  page = await review({["GET " + grantPath + "/state"]: [200, {status: "expired", issued_at: null}]});
+  assert.match(page.text("grant-state"), /never issued/);
+  assert.ok(page.element("sign").disabled);
+});
+
+test("a key that is newer than the draft can revoke but not sign", async (t) => {
+  for (const [added, newer] of [["2026-12-05T11:30:00Z", false], ["2026-12-05T11:30:00.5Z", false], ["2026-12-05T11:30:00.500000001Z", true], ["2026-12-06T08:00:00Z", true]]) {
+    await t.test(added, async () => {
+      const page = await review({"GET /v1/org/keys": [200, [{...passkey, added_at: added}]]});
+      assert.equal(page.element("sign").disabled, newer);
+      assert.equal(page.text("key-status") !== "", newer);
+      assert.equal(page.element("prepare-revoke").disabled, false);
+    });
+  }
+});
+
+test("registration", async (t) => {
+  const path = "/v1/org/keys/webauthn";
+  await t.test("excludes the passkeys that are enrolled", async () => {
+    const page = await open({
+      ["POST " + path + "/options"]: options({user_handle: base64("user"), user_name: "name", exclude_credentials: [base64("held")]}),
+      ["POST " + path]: [201, {...passkey, storage: "device-bound"}]
+    });
+    await page.click("register");
+    assert.equal(base64(page.prompts[0].excludeCredentials[0].id), base64("held"));
+    assert.equal(page.prompts[0].pubKeyCredParams.map((kind) => kind.alg).join(), "-7");
+    assert.equal("dns_domain" in JSON.parse(page.sent("POST", path)[0].body), false);
+    assert.match(page.text("register-status"), /registered \(device-bound\)/);
+    assert.match(page.lines("key")[0], /, synced$/);
+  });
+  await t.test("creates nothing when the sign-in is too old", async () => {
+    const page = await open({["POST " + path + "/options"]: [403, {error: "recent_sign_in_required"}]});
+    await page.click("register");
+    assert.equal(page.prompts.length, 0);
+    assert.match(page.text("register-status"), /sign-in is too old/);
+  });
+});
+
+test("a pending draft fills in the grant ID", async () => {
+  const page = await open();
+  await page.element("drafts").children[0].children[0].fire("click");
+  assert.equal(page.element("grant-id").value, id);
+  assert.equal(page.sent("GET", grantPath).length, 0);
+});
+
+test("an invitation code is shown once and leaves with the session", async () => {
+  const page = await open({
+    "POST /v1/org/testers/invitations": [201, {invitation_id: "i", invitation_code: "secret-code", expires_at: "2026-12-13T12:00:00Z"}],
+    "POST /v1/logout": [204, ""]
+  });
+  await page.click("invite");
+  assert.equal(page.text("invitation-code"), "secret-code");
+  await page.click("sign-out");
+  assert.equal(page.text("invitation-code"), "");
+});
+
+test("signer policy", async (t) => {
+  const request = {minimum_signers: 1, requested_by: "first@example.test", requested_at: "2026-12-06T11:00:00Z", expires_at: "2026-12-07T11:00:00Z"};
+  await t.test("a second administrator sees the request and confirms it", async () => {
+    const page = await open({
+      "GET /v1/org/policy": [200, {minimum_signers: 2, pending: request, last_change: null}],
+      "PUT /v1/org/policy": [204, ""]
+    });
+    assert.match(page.text("policy"), /first@example\.test asked/);
+    page.routes["GET /v1/org/policy"] = [200, {minimum_signers: 1, pending: null, last_change: null}];
+    await page.click("policy-one");
+    assert.deepEqual(JSON.parse(page.sent("PUT", "/v1/org/policy")[0].body), {minimum_signers: 1});
+    assert.equal(page.text("policy-status"), "Saved.");
+  });
+  await t.test("the first request changes nothing yet", async () => {
+    const page = await open({"PUT /v1/org/policy": [202, {status: "pending"}]});
+    await page.click("policy-one");
+    assert.match(page.text("policy-status"), /^Requested/);
+  });
+  await t.test("a member sees the rule without the buttons", async () => {
+    const page = await open({"GET /v1/session": [200, {org_id: "org", csrf_token: "csrf", idp_admin: false, minimum_signers: 2}]});
+    assert.ok(page.element("policy-actions").hidden);
+    assert.deepEqual(page.lines("policy"), ["Each grant needs two signers."]);
+  });
+});

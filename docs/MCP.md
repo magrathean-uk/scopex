@@ -10,6 +10,8 @@ go build -o bin/ ./cmd/scopex ./cmd/scopex-mcp
 
 Obtain the signed-note public key and expected origin from the log operator through a trusted channel. Use a dedicated root containing the grant files the agent may read. Keep private keys and tokens outside that directory. The default origin for grants issued by the local CLI is `scopex-local`.
 
+To try an agent without a server or a real grant, run `scopex demo --out sample`. The new folder holds synthetic keys, a grant for `example.test`, its letter and a ready `mcpServers` block, and its `README.txt` names three targets with the answer to expect. The block accepts a grant whose revocation nobody checked and a checkpoint of up to 30 days, because there is no server to ask. Never copy these two settings into a real configuration. [QUICKSTART.md](QUICKSTART.md) makes a small log and a grant step by step.
+
 ### Stdio
 
 Add the following to a client that accepts an `mcpServers` JSON configuration. Set the paths to the binary, file root and trusted key on the machine that launches the server.
@@ -173,6 +175,6 @@ scopex --json pdf verify letter.pdf --target https://api.example.test/v1/health 
   --log-public-key scopex-log.pub --origin scopex.example.test --server-url https://scopex.example.test
 ```
 
-`pdf build --log-public-key` verifies the bundle first and writes no PDF if it is not authentic. Without that key nothing is verified, and the command says so. `--server-url` prints the server in the letter's command, so that the reader can check revocation. `--verify-url` prints the address of a page to check the letter on; without it the letter names no page. Without `--server-url` the letter says that it cannot be confirmed offline.
+`pdf build --log-public-key` verifies the bundle first and writes no PDF if it is not authentic. Without that key nothing is verified, and the command says so. `--server-url` prints the server in the letter's command, so that the reader can check revocation. The letter then also names the page `/verify` of that server, where a reader without this program can check it. `--verify-url` names another page. Without both the letter names no page. Without `--server-url` the letter says that it cannot be confirmed offline.
 
 The carrier has one or two pages and a single named attachment. Large lists show an omission notice with the remaining count. The attachment contains the full bundle. The file cap is 4 MiB and the decoded attachment cap is 2 MiB. Extraction accepts uncompressed and single-Flate attachments within its page and object limits. The SHA-256 digest in the PDF metadata is for inventory. The letter prints Latin, Greek and Cyrillic text and shows any other character as its code, such as `U+4E2D`. It prints each target with the basis a verifier applies (`org-domain` or `asserted, claimed not proven`) and, under Verification, the decision rule and the meaning of the non-valid statuses. `pdf verify` takes the same verification flags as `bundle verify`. It gives up on a PDF after 5 seconds and refuses one whose cross-reference data needs a repair.

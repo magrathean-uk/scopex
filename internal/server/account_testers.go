@@ -68,7 +68,12 @@ func (s *Server) revokeOtherTokens(w http.ResponseWriter, r *http.Request, a act
 	}
 	defer unlock()
 	err = transact(ctx, s.state, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM server_tokens WHERE tester=? AND digest<>?`, a.tester, current[:]); err != nil {
+		result, err := tx.ExecContext(ctx, `DELETE FROM server_tokens WHERE tester=? AND digest<>?`, a.tester, current[:])
+		if err != nil {
+			return err
+		}
+		// Without a change there is nothing to record, or the audit could be filled.
+		if n, err := result.RowsAffected(); err != nil || n == 0 {
 			return err
 		}
 		return s.audit(ctx, tx, a, "tester.token.revoke-others", a.tester)

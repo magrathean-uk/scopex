@@ -43,7 +43,7 @@ func (c *command) pdfBuild(ctx context.Context, args []string) (int, error) {
 	input := f.String("bundle", "", "Input bundle JSON `file`, or give BUNDLE first.")
 	out := f.String("out", "", newFile("PDF"))
 	serverURL := f.String("server-url", "", "HTTPS origin `URL` of the scopexd server. The letter prints it in its command, so that a reader can check revocation. Default: none, and the letter then says that it cannot be confirmed offline.")
-	verifyURL := f.String("verify-url", "", "HTTPS `URL` of the page to check the letter on. Default: none, and the letter then names no page.")
+	verifyURL := f.String("verify-url", "", "HTTPS `URL` of the page to check the letter on. Default: the page /verify of -server-url, or none without that flag.")
 	logPublicKey := f.String("log-public-key", "", descLogPublic+" Checks the bundle before the letter is built. Default: none, so nothing is verified.")
 	origin := f.String("origin", "", descPinnedOrig)
 	rpID := f.String("rp-id", "", descRP)
@@ -77,13 +77,13 @@ func (c *command) pdfBuild(ctx context.Context, args []string) (int, error) {
 		if err != nil {
 			return 2, err
 		}
-		ended, err := authenticateBundle(ctx, wire, verify.Policy{LogOrigin: name, LogVerifierKey: key,
+		verdict, err := authenticateBundle(ctx, wire, verify.Policy{LogOrigin: name, LogVerifierKey: key,
 			WebAuthn: sig.WebAuthnPolicy{RPID: *rpID, Origins: origins, RequireUserVerification: *userVerification}})
 		if err != nil {
 			return 2, err
 		}
 		note = "bundle verified: its signatures and log proofs are good, revocation was not checked"
-		if ended {
+		if verdict.Status == verify.Expired {
 			note += "; the window of the grant has already ended"
 		}
 	}
@@ -103,7 +103,7 @@ func (c *command) pdfBuild(ctx context.Context, args []string) (int, error) {
 // authenticateBundle refuses a bundle that the verifier does not find authentic.
 // It names no target, because the verifier looks at the target only once the
 // grant is proved. Text from the grant in the verdict shows that it got there.
-func authenticateBundle(ctx context.Context, wire []byte, policy verify.Policy) (ended bool, err error) {
+func authenticateBundle(ctx context.Context, wire []byte, policy verify.Policy) (verify.Verdict, error) {
 	verdict := verify.VerifyBytes(ctx, wire, "", time.Now(), policy, nil)
 	if verdict.Status == verify.Invalid || verdict.Untrusted == nil {
 		codes := make([]string, 0, len(verdict.Reasons))
@@ -114,10 +114,10 @@ func authenticateBundle(ctx context.Context, wire []byte, policy verify.Policy) 
 		if slices.Contains(verdict.Reasons, verify.PolicyInvalid) {
 			hint = "; a passkey signature needs --rp-id and --allowed-origin"
 		}
-		return false, fmt.Errorf("no PDF written, the bundle does not verify: %s (reason codes: %s)%s",
+		return verdict, fmt.Errorf("no PDF written, the bundle does not verify: %s (reason codes: %s)%s",
 			verdict.Status, strings.Join(codes, ", "), hint)
 	}
-	return verdict.Status == verify.Expired, nil
+	return verdict, nil
 }
 
 func (c *command) pdfExtract(ctx context.Context, args []string) (int, error) {
@@ -179,7 +179,8 @@ func init() {
 			summary: "Build a PDF that carries a bundle. BUNDLE, if given, must come first and replaces -bundle. " +
 				"With -log-public-key the bundle is verified first and a bundle that does not verify is refused. " +
 				"Without it nothing is verified. The letter prints Latin, Greek and Cyrillic text. Any other " +
-				"character, for example Japanese or Arabic, is printed as its code, such as U+4E2D; the attached bundle keeps the original.",
+				"character, for example Japanese or Arabic, is printed as its code, such as U+4E2D; the attached bundle keeps the original. " +
+				"With -server-url the letter also names the page of that server on which a reader without this program can check it.",
 			output: "Final outcome: 'PDF built' on standard output. The PDF is written to -out. " +
 				"Standard error says whether the bundle was verified. If the bundle does not verify, no PDF is written, " +
 				"the exit status is 2 and standard error gives the reason codes.\n" +
