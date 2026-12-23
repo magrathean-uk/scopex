@@ -17,7 +17,7 @@ import (
 var allCommands = []string{
 	"keygen signer", "keygen tester", "keygen log", "org add", "key add", "key revoke",
 	"key fingerprint", "key prove", "grant new", "grant show", "grant sign", "grant issue",
-	"grant revoke", "grant sign-revocation", "tester sign-up", "tester prove", "bundle verify",
+	"grant revoke", "grant sign-revocation", "tester signup-request", "tester prove", "bundle verify",
 	"log checkpoint", "log prove", "log verify-consistency", "log verify-inclusion", "pdf build", "pdf extract",
 	"pdf verify", "monitor follow", "anchor witness", "anchor timestamp", "anchor verify",
 	"tester signup", "tester join", "tester draft", "tester status", "tester letter", "log audit", "demo",
@@ -143,7 +143,7 @@ func TestHelpKeyPhrases(t *testing.T) {
 		"log verify-inclusion":   {"valid or invalid"},
 		"log verify-consistency": {"valid or invalid"},
 		"log audit":              {"valid or invalid", "Nothing is changed"},
-		"tester signup":          {"never printed", "all its earlier tokens end", "'scopex tester sign-up'"},
+		"tester signup":          {"never printed", "all its earlier tokens end", "'scopex tester signup-request'"},
 		"tester join":            {"Default: standard input", "never belongs on the command line"},
 		"tester draft":           {"Returned value:", "Run the same command again"},
 		"tester status":          {"pending, issued, revoked or expired"},

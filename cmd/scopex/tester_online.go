@@ -785,7 +785,7 @@ func init() {
 		"tester signup": {
 			summary: "Create a tester account on a scopexd server and save its token. It asks the server for a nonce and proves with it that you hold the private key. " +
 				"If the key already has an account, you get that one back and all its earlier tokens end. " +
-				"To write the request without a connection, use 'scopex tester sign-up'.",
+				"To write the request without a connection, use 'scopex tester signup-request'.",
 			output: "Final outcome: 'tester account ready' on standard output, then the tester ID, the fingerprint of your key and the end of the token. " +
 				"An organisation can allow you by the fingerprint, or give you an invitation code for 'scopex tester join'.\n" +
 				"The token is written to -token-file with owner-only permissions and is never printed. scopex-mcp takes the same file as --server-token-file.\n" +

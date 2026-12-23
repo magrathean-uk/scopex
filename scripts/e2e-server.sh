@@ -109,6 +109,11 @@ start_daemon() {
     # curl honours Secure cookies for localhost. Route the localhost test origin to
     # the ephemeral listener without changing either the cookie origin or DNS.
     http=(curl --silent --show-error --noproxy '*' --max-time 8 --connect-to "localhost:80:$address")
+    # Nothing is signed until the witness has answered.
+    for ((attempt=0; attempt<200; attempt++)); do
+        [[ "$("${http[@]}" -o /dev/null -w '%{http_code}' http://localhost/readyz)" == 200 ]] && break
+        sleep 0.1
+    done
 }
 stop_daemon() {
     kill -TERM "$daemon_pid"
@@ -201,7 +206,7 @@ jq -e --arg org "$org_id" '.entry.org_id==$org and .entry.evidence_digest and (.
 grep -qi '^cache-control: public,' "$work/headers"
 request 200 signup-nonce http://localhost/v1/testers/nonce
 cp "$work/body" "$work/signup-nonce.json"
-"$cli" tester sign-up --key "$work/tester.key" --nonce "$work/signup-nonce.json" --origin http://localhost \
+"$cli" tester signup-request --key "$work/tester.key" --nonce "$work/signup-nonce.json" --origin http://localhost \
     --name 'Synthetic Tester' --out "$work/signup.json" >/dev/null
 request 201 tester http://localhost/v1/testers "${json[@]}" --data-binary "@$work/signup.json"
 tester_token="$(jq -er .token "$work/body")"

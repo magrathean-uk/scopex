@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -439,18 +438,12 @@ func (dailyLimitError) Error() string { return errQuota.Error() }
 
 func (dailyLimitError) Is(target error) bool { return target == errQuota }
 
-// failedWithDetail is failed for the errors that say more than their code: the
-// field of a draft that is wrong, or when a daily limit ends.
+// failedWithDetail is failed for a request with a draft: it also says which field
+// is wrong.
 func failedWithDetail(w http.ResponseWriter, r *http.Request, err error) {
 	if field, ok := errors.AsType[*grant.FieldError](err); ok {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_draft", "request_id": requestID(r.Context()),
 			"field": field.Field, "index": field.Index, "reason": field.Reason})
-		return
-	}
-	if limit, ok := errors.AsType[dailyLimitError](err); ok {
-		seconds := max(1, int64((limit.wait+time.Second-1)/time.Second))
-		w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
-		problem(w, r, http.StatusTooManyRequests, "quota_exceeded")
 		return
 	}
 	failed(w, r, err)

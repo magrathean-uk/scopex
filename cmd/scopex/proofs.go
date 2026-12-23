@@ -268,7 +268,7 @@ func (c *command) testerProve(_ context.Context, args []string) (int, error) {
 }
 
 func (c *command) testerSignUp(_ context.Context, args []string) (int, error) {
-	f := flags("tester sign-up")
+	f := flags("tester signup-request")
 	keyPath := f.String("key", "", descTesterKey)
 	noncePath := f.String("nonce", "", "The server's nonce `file`, as scopexd serves it at /v1/testers/nonce. Required.")
 	origin := f.String("origin", "", descServer)
@@ -317,7 +317,7 @@ const descTesterKey = "Private Ed25519 tester key `file`. Required."
 
 func init() {
 	addHelp(map[string]cmdHelp{
-		"tester sign-up": {
+		"tester signup-request": {
 			summary: "Write the request that creates a tester account on scopexd. It proves that you hold the private key, " +
 				"which stays here. The signature is good for this server and this nonce only. A nonce lasts five minutes and works once. " +
 				"To create the account over the network, use 'scopex tester signup'.",

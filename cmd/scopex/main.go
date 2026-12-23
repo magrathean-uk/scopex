@@ -29,7 +29,7 @@ const usage = `usage: scopex [--json] <command>
   key add|revoke|fingerprint|prove
   grant new|show|sign|issue|revoke|sign-revocation
   tester signup|join|draft|status|letter
-  tester sign-up|prove
+  tester signup-request|prove
   bundle verify
   log checkpoint|prove|verify-consistency|verify-inclusion|audit
   pdf build|extract|verify
@@ -72,7 +72,7 @@ func (c *command) commands() map[string]handler {
 		"grant new": c.grantNew, "grant show": c.grantShow, "grant sign": c.grantSign,
 		"grant issue": c.grantIssue, "grant revoke": c.grantRevoke,
 		"grant sign-revocation": c.grantSignRevocation,
-		"tester sign-up":        c.testerSignUp, "tester prove": c.testerProve,
+		"tester signup-request": c.testerSignUp, "tester prove": c.testerProve,
 		"bundle verify": c.bundleVerify, "log checkpoint": c.logCheckpoint,
 		"log prove": c.logProve, "log verify-consistency": c.logVerifyConsistency,
 		"log verify-inclusion": c.logVerifyInclusion, "log audit": c.logAudit,
