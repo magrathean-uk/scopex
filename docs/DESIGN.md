@@ -14,11 +14,12 @@ Parties: the **organisation** (owns targets), its **signers** (people entitled t
 
 Trust goal: the operator cannot change a grant that a signer made and cannot use a signer's key, which is never sent to it. What the operator can still do has to be detected or refused by others:
 
-- It can enrol a key of its own for an organisation and sign with it. The key is visible in the log to a monitor, and a verifier that requires DNS-backed keys (`--dns-check` with `--require-independent-identity`) refuses the grant.
-- It serves the signing page and the revocation challenge, so it can mislead a signer about what is being signed.
-- It can try to hide entries or rewrite the log. Monitors, witnesses and timestamps make that detectable.
+- Forging: it can enrol a key of its own for an organisation, sign a grant with it and log both. Under the default policy that grant verifies as `valid`, with `identity_operator_attested` as information only. A monitor that follows the organisation's domain reports the key and the grant. A verifier that sets both `--dns-check` and `--require-independent-identity` gives plain `valid` only when every signing key is listed in the `_scopex.<domain>` TXT record of a domain that covers the target.
+- Misleading: it serves the signing page and the revocation challenge, so it can mislead a signer about what is being signed.
+- Hiding, which means showing a verifier a log that monitors do not see: comparing checkpoints between independent readers detects it, and so do witness cosignatures checked with `scopex anchor verify`.
+- Rewriting: the consistency check against a checkpoint that a monitor or witness saved earlier detects it. A Bitcoin timestamp shows that a checkpoint existed by a given time.
 
-None of these controls is on by default, except the DNS lookup in `scopex-mcp`, which alone does not refuse a key that only the operator vouches for. [LIMITATIONS.md](LIMITATIONS.md) lists what remains.
+None of these controls is on by default, except the DNS lookup in `scopex-mcp`, which alone does not refuse an `idp-admin` key that DNS does not list. Monitors, witnesses and timestamps have to be set up, and grant verification checks neither cosignatures nor other readers' checkpoints. [LIMITATIONS.md](LIMITATIONS.md) lists what remains.
 
 ### Organisation identity (one-time, done by the organisation, not the tester)
 
