@@ -9,20 +9,24 @@ Scopex makes penetration-test authorisations that a machine can check. The organ
 - `cmd/scopex` (command line), `cmd/scopexd` (server), `cmd/scopex-mcp` (MCP server for AI agents), `cmd/scopex-witness` (cosigns log checkpoints).
 - `internal/`:
   - `canon`, `grant`, `sig`, `webauthnreg`: canonical form, grants, signatures, passkeys.
-  - `tlog`, `store`, `anchor`, `monitor`: transparency log, storage, witnesses and timestamps, log monitor.
+  - `tlog`, `store`, `logsign`, `evidence`: transparency log, storage, the only code that signs checkpoints, and the bundles and revocation status built from a stored log.
+  - `cosign`, `anchor`, `monitor`: witness cosignatures, the witness with its client and Bitcoin timestamps, log monitor.
   - `verify`, `bundle`, `pdfcarrier`: verification, and the bundle and PDF that carry a grant to it.
   - `server`, `oidc`, `authz`, `mcpserver`: HTTP service, organisation sign-in, sessions and tokens, MCP tools.
-- `web/`: the sign-in and passkey signing pages, embedded in `scopexd`.
+  - `remote`, `version`: the client that asks a server from outside, and the build that a program reports.
+- `web/`: the sign-in, registration and passkey signing pages, embedded in `scopexd`.
 - `docs/`:
   - `DESIGN.md`: design and threat model.
   - `WIRE.md`: wire formats, verdict statuses and reason codes.
   - `API.md`: running `scopexd` and its HTTP API.
   - `MCP.md`: the MCP server and the decision rule for agents.
   - `ANCHORING.md`: witnesses, Bitcoin timestamps and monitors.
+  - `OPERATIONS.md`: procedures for the operator of a server.
   - `LIMITATIONS.md`: known gaps.
-- `deploy/`: Dockerfile, systemd unit and example configuration for `scopexd`.
-- `scripts/`: the end-to-end flows.
-- `testdata/golden/`: frozen examples of the wire formats.
+- `deploy/`: Dockerfile, systemd unit, example configuration and example nginx proxy for `scopexd`. `check-image.sh` and `check-unit.sh` start them for real; the second one installs the unit, so run it on a throwaway host only.
+- `scripts/`: the end-to-end flows and the generator of `THIRD_PARTY_LICENSES`.
+- `.github/workflows/check.yml`: the checks for every pull request.
+- `testdata/golden/`: frozen examples of the wire formats. `v1/` holds the first version and never changes.
 - `fuzz/`: fuzz targets and the forgery oracle. It is a Go module of its own, so `./...` in the root does not reach it, although it imports `internal/`. See `fuzz/README.md`.
 
 ## Commands
@@ -30,8 +34,8 @@ Scopex makes penetration-test authorisations that a machine can check. The organ
 Run these from the repository root. Linux is the reference platform.
 
 ```sh
-# Lint
-test -z "$(gofmt -l .)" && go vet ./...
+# Lint; the script checks that THIRD_PARTY_LICENSES matches the linked modules
+test -z "$(gofmt -l .)" && go vet ./... && bash scripts/third-party-licenses.sh --check
 
 # Test: everything, then one test
 go test -count=1 ./...
@@ -40,14 +44,16 @@ go test ./internal/<pkg> -run <Name>
 # Fuzz module: replays the seeds through the forgery oracle, takes seconds, needs no clang
 (cd fuzz && go vet ./... && go test -count=1 ./...)
 
-# Build for Linux, Windows and macOS
-CGO_ENABLED=0 go build -o bin/ ./cmd/... && GOOS=windows CGO_ENABLED=0 go build -o bin/win/ ./cmd/... && GOOS=darwin CGO_ENABLED=0 go build -o bin/mac/ ./cmd/...
+# Build for Linux, macOS and Windows, on Intel and ARM
+for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do CGO_ENABLED=0 GOOS=${p%/*} GOARCH=${p#*/} go build -o bin/${p%/*}-${p#*/}/ ./cmd/... || exit 1; done
 
 # End to end: needs Go, bash, curl and jq
 for s in scripts/e2e.sh scripts/e2e-server.sh scripts/e2e-pdf-mcp.sh scripts/e2e-anchor.sh; do bash $s || exit 1; done
 ```
 
-`.clean-development.json` declares the same commands for automation. Its test lane includes the fuzz module.
+`.clean-development.json` declares the same commands for automation. Its test lane includes the fuzz module. `.github/workflows/check.yml` runs these lanes for every pull request and every push to `main`, together with govulncheck and the two checks in `deploy/`.
+
+After a change to `go.mod`, to the Go version or to what a command imports, run `bash scripts/third-party-licenses.sh` and commit the result.
 
 ## What must stay true
 
@@ -62,12 +68,13 @@ for s in scripts/e2e.sh scripts/e2e-server.sh scripts/e2e-pdf-mcp.sh scripts/e2e
 
 This needs approval first (see below). Then, in this order:
 
-1. Raise the version: `grant.Version`, `bundle.Version` or `verify.VerdictVersion`. Log entries have no version field, so settle in the approval how readers tell old from new. The grant and bundle decoders accept exactly one version: keep the old one readable, or grants already issued stop verifying.
-2. Rewrite the golden files with `SCOPEX_UPDATE_GOLDEN=1 go test ./internal/verify`, and check that their diff shows only the intended change.
-3. Bring `fuzz/gen` into line. It must produce the same bundle as `testdata/golden/bundle.json`.
-4. Inside `fuzz/`, run `go run ./gen ..`. It replaces `fuzz/oracle/universe/` and `fuzz/seeds/`.
-5. Replay the fuzz module with the command above. Its oracle panics if a bundle in the universe no longer authenticates.
-6. Update `docs/WIRE.md`.
+1. Copy the golden files of the present version to a folder of their own, as `testdata/golden/v1/` holds the first one, and test that they keep verifying. These copies never change.
+2. Raise the version: `grant.Version`, `bundle.Version`, `verify.VerdictVersion` or `verify.RevocationStatusVersion`. Log entries have no version field, so settle in the approval how readers tell old from new. The grant decoder reads versions 1 and 2, the bundle decoder exactly one: keep the old ones readable, or grants already issued stop verifying.
+3. Rewrite the golden files with `SCOPEX_UPDATE_GOLDEN=1 go test ./internal/verify`, and check that their diff shows only the intended change.
+4. Bring `fuzz/gen` into line. It must produce the same bundle as `testdata/golden/bundle.json`.
+5. Inside `fuzz/`, run `go run ./gen ..`. It replaces `fuzz/oracle/universe/` and `fuzz/seeds/`.
+6. Replay the fuzz module with the command above. Its oracle panics if a bundle in the universe no longer authenticates.
+7. Update `docs/WIRE.md`. `go test ./internal/verify -run WireDocument` compares its status and reason tables with the code.
 
 ## Security-critical code
 

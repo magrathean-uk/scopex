@@ -54,6 +54,8 @@ func TestSignUpNeedsProofOfTheKey(t *testing.T) {
 	if n := f.app.nonces.Len(); n != 0 {
 		t.Fatal("sign-up uses the nonces of verification")
 	}
+	hidden := f.signupChallenge().answer("Tester\u200b", private)
+	expectCode(t, f.call(http.MethodPost, "/v1/testers", hidden, nil, nil), http.StatusBadRequest, "invalid_request")
 }
 
 type tokenList struct {

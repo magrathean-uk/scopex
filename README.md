@@ -9,7 +9,7 @@
 
 - The organisation that owns a system signs a **grant** (targets, exclusions, window, activities, tester) with a passkey or an Ed25519 key.
 - The grant's digest goes into a public append-only transparency log. Targets, tester names and test windows are not published.
-- An AI agent, tool or person verifies the grant before touching the target and gets one decision: in scope for this exact target and activity, or not. An altered grant fails, and an expired or out-of-scope one is reported as such. A stolen grant is reported when the tester's key is checked, a revoked one when revocation is checked live. The visible text of the PDF is never checked, so read the grant from the verifier and not from the page.
+- An AI agent, tool or person verifies the grant before touching the target and gets one decision: in scope for this exact target and activity, or not. An altered grant fails, and an expired or out-of-scope one is reported as such. A stolen grant is reported when the tester's key is checked, a revoked one when revocation is checked live. Without that live check no result is plain `valid`. The visible text of the PDF is never checked, so read the grant from the verifier and not from the page.
 - Written in Go with no cgo. Linux first, also macOS and Windows.
 
 > [!NOTE]
@@ -21,6 +21,7 @@
 - [Wire formats](docs/WIRE.md) and [server API](docs/API.md)
 - [Agents and the MCP server](docs/MCP.md)
 - [Witnesses, Bitcoin timestamps and monitors](docs/ANCHORING.md)
+- [Operating procedures](docs/OPERATIONS.md) for the operator of a server
 - [Known limitations](docs/LIMITATIONS.md)
 
 ### Getting started
@@ -29,7 +30,7 @@
 go install github.com/magrathean-uk/scopex/cmd/...@latest
 ```
 
-`@latest` gives the newest commit on `main`. `@2026.12.0` asks for the release.
+`@latest` gives the newest commit on `main`, which is not a release. To pin a build, name a release or a full commit instead: `@2026.12.0` or `@<commit>`. `scopex version` shows which build is installed, as does `-version` for `scopexd`, `scopex-mcp` and `scopex-witness`.
 
 To build and test from a checkout:
 

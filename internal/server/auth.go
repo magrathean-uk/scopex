@@ -359,8 +359,10 @@ func (s *Server) signup(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &input) {
 		return
 	}
+	// The name goes into every draft of this account, and a new grant refuses
+	// invisible characters.
 	if strings.TrimSpace(input.Name) == "" || !grant.ValidText(input.Name, 200, false) ||
-		!sig.ValidEd25519PublicKey(input.PublicKey) {
+		strings.ContainsFunc(input.Name, grant.Disguised) || !sig.ValidEd25519PublicKey(input.PublicKey) {
 		failed(w, r, errInvalid)
 		return
 	}
