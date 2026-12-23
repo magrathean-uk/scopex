@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -38,8 +39,8 @@ type WitnessEndpoint struct {
 }
 
 type witnessRemote struct {
-	submit string
-	key    cosign.Key
+	base *url.URL
+	key  cosign.Key
 }
 
 // Cosigning is what one round of asking the witnesses gave. It can hold both
@@ -59,14 +60,26 @@ func (f WitnessFailure) Error() string { return fmt.Sprintf("witness %d: %v", f.
 func (f WitnessFailure) Unwrap() error { return f.Err }
 
 // LargerTreeError means that a witness says it has already cosigned a larger tree
-// of this log. If the log itself has no tree of that size, it was rolled back, and
-// must not sign anything until that is resolved. The size is the witness's word
-// alone: a log signature does not come with it.
+// of this log. If the log itself has no tree of that size, it was rolled back. The
+// size is the witness's word alone: only the checkpoint in the ConflictError around
+// it can prove it.
 type LargerTreeError struct{ Size int64 }
 
 func (e *LargerTreeError) Error() string {
 	return fmt.Sprintf("the witness has already seen a larger tree, of size %d", e.Size)
 }
+
+// ConflictError means that a witness did not cosign because it holds another tree
+// of this log, or says so. Checkpoint is the newest one that it holds, or nil if it
+// gave none. Nothing about it is verified: it proves a conflict only if the log's own
+// key signed it and the log does not contain its tree.
+type ConflictError struct {
+	Err        error
+	Checkpoint []byte
+}
+
+func (e *ConflictError) Error() string { return e.Err.Error() }
+func (e *ConflictError) Unwrap() error { return e.Err }
 
 // WitnessClient collects C2SP signature lines in configuration order. It does
 // not retain a remote witness's size and can recover after a client restart.
@@ -102,7 +115,7 @@ func NewWitnessClient(endpoints []WitnessEndpoint, require int, prove Consistenc
 		}
 		// The verifier key has already been validated by ParseKeys.
 		key, _ := cosign.ParseKey(witness.VerifierKey)
-		remotes = append(remotes, witnessRemote{u.JoinPath("add-checkpoint").String(), keys[key.KeyIdentity]})
+		remotes = append(remotes, witnessRemote{u, keys[key.KeyIdentity]})
 	}
 	return &WitnessClient{remotes: remotes, require: require, prove: prove}, nil
 }
@@ -190,6 +203,7 @@ func heldLine(key cosign.Key, cp cosign.Checkpoint, held [][]byte) []byte {
 
 func (w *WitnessClient) submit(ctx context.Context, cp cosign.Checkpoint, remote witnessRemote) ([]byte, error) {
 	var from int64
+	submit := remote.base.JoinPath("add-checkpoint").String()
 	// One conflict is normal after a restart. The additional attempt tolerates
 	// a concurrent publisher advancing the remote between requests.
 	for range 3 {
@@ -211,7 +225,7 @@ func (w *WitnessClient) submit(ctx context.Context, cp cosign.Checkpoint, remote
 		}
 		body = append(body, '\n')
 		body = append(body, cp.Signed...)
-		data, status, headers, err := httpRequest(ctx, http.MethodPost, remote.submit,
+		data, status, headers, err := httpRequest(ctx, http.MethodPost, submit,
 			body, "text/plain", "text/plain; charset=utf-8", cosign.MaxNote)
 		if err != nil {
 			return nil, err
@@ -236,17 +250,29 @@ func (w *WitnessClient) submit(ctx context.Context, cp cosign.Checkpoint, remote
 			size, ended := strings.CutSuffix(string(data), "\n")
 			next, err := cosign.ParseSize(size)
 			if media != witnessSizeMedia || !ended || err != nil || next <= from {
-				return nil, errors.New("witness returned an incompatible checkpoint size")
+				return nil, remote.conflict(ctx, cp.Origin, errors.New("witness returned an incompatible checkpoint size"))
 			}
 			if next > cp.Size {
-				return nil, &LargerTreeError{next}
+				return nil, remote.conflict(ctx, cp.Origin, &LargerTreeError{next})
 			}
 			from = next
+		case http.StatusUnprocessableEntity:
+			return nil, remote.conflict(ctx, cp.Origin, errors.New("the witness refused the checkpoint as inconsistent with the tree that it holds"))
 		default:
 			return nil, fmt.Errorf("witness returned HTTP %d", status)
 		}
 	}
-	return nil, errors.New("witness state changed too often")
+	return nil, remote.conflict(ctx, cp.Origin, errors.New("witness state changed too often"))
+}
+
+// conflict asks the witness for the checkpoint that it holds.
+func (r witnessRemote) conflict(ctx context.Context, origin string, cause error) error {
+	target := r.base.JoinPath(fmt.Sprintf("%x", sha256.Sum256([]byte(origin))), "checkpoint").String()
+	data, status, _, err := httpRequest(ctx, http.MethodGet, target, nil, "text/plain", "", cosign.MaxNote)
+	if err != nil || status != http.StatusOK {
+		data = nil
+	}
+	return &ConflictError{cause, data}
 }
 
 func emptyHead(origin string) tlog.Head {

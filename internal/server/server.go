@@ -81,9 +81,11 @@ type Server struct {
 	background     sync.WaitGroup
 	stopBackground context.CancelFunc
 
-	storage      writeHealth
-	witnessAhead atomic.Int64 // size of a larger tree that a witness reports, or 0
-	auditFailed  atomic.Bool
+	storage          writeHealth
+	witnessAhead     atomic.Int64 // size of a witnessed tree that the log signed and lacks, or 0
+	witnessDoubt     atomic.Bool  // a witness reports a conflict that it does not prove
+	witnessesPending atomic.Bool  // not every witness has answered since the start
+	auditFailed      atomic.Bool
 
 	writes    sync.Mutex
 	domainsMu sync.RWMutex
@@ -237,7 +239,11 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 		problem(w, r, http.StatusServiceUnavailable, "not_ready")
 		return
 	}
-	if warnings := s.storageWarnings(); warnings != nil {
+	warnings := s.storageWarnings()
+	if s.witnessDoubt.Load() {
+		warnings = append(warnings, witnessWarning)
+	}
+	if warnings != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warnings": warnings})
 		return
 	}
@@ -264,11 +270,7 @@ func (s *Server) unready(ctx context.Context) (check string, err error) {
 		}
 		return nil
 	}
-	err = s.log.View(ctx, head)
-	if errors.Is(err, logsign.ErrRolledBack) {
-		// A write that ended after this snapshot was taken is recorded already.
-		err = s.log.View(ctx, head)
-	}
+	err = s.viewRecorded(ctx, head)
 	switch {
 	case errors.Is(err, logsign.ErrHeadMismatch):
 		return "log_head_mismatch", err

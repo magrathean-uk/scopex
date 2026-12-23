@@ -126,12 +126,19 @@ func (s *Server) signedStatus(w http.ResponseWriter, r *http.Request, q verify.R
 	writeJSON(w, http.StatusOK, status)
 }
 
-// lookupStatus makes every signed status that the server gives out, in a short
-// snapshot of its own. An error is store.ErrNotFound only if the log does not
-// hold the grant.
+// lookupStatus makes every signed status that the server gives out, except the one
+// in the answer to a write, in a short snapshot of its own. It signs nothing while
+// the log may not be signed or is behind its own record, whoever asks. An error is
+// store.ErrNotFound only if the log does not hold the grant.
 func (s *Server) lookupStatus(ctx context.Context, q verify.RevocationQuery) (verify.RevocationStatus, error) {
 	var status verify.RevocationStatus
-	err := s.log.View(ctx, func(view store.Reader) error {
+	err := s.viewRecorded(ctx, func(view store.Reader) error {
+		if err := s.maySign(); err != nil {
+			return err
+		}
+		if err := s.highWater.Check(view, s.signer.Origin()); err != nil {
+			return logFault{err}
+		}
 		if _, _, err := view.GrantStatus(q.OrgID, q.GrantDigest); err != nil {
 			return err
 		}

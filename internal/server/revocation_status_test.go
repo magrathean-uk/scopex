@@ -3,12 +3,15 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
@@ -56,6 +59,57 @@ func TestRevocationStatusSeparatesClientAndServerErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(t, post(t.Context(), good), http.StatusInternalServerError)
+}
+
+// A log that went back under the running server may lack the revocation.
+func TestStatusOfALogBehindItsRecordIsRefused(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	x := issueOne(t, f)
+	q := verify.RevocationQuery{V: verify.RevocationStatusVersion, OrgID: x.org.org, GrantDigest: x.bundle.Issue.Entry.GrantDigest,
+		SignerKeyIDs: []string{x.key.KeyID}, From: x.bundle.Issue.Proof.Index + 1}
+	expect(t, f.call(http.MethodPost, "/v1/revocation-status", q, nil, nil), http.StatusOK)
+	published := tlog.Head{Origin: f.config.LogOrigin, Size: f.head().Size + 1, Time: time.Now().UTC().Truncate(time.Second)}
+	if err := f.app.highWater.Record(published); err != nil {
+		t.Fatal(err)
+	}
+	expectCode(t, f.call(http.MethodPost, "/v1/revocation-status", q, nil, nil), http.StatusInternalServerError, "internal_error")
+	expectCode(t, f.call(http.MethodPost, "/v1/verify", map[string]any{"bundle": jsontext.Value(x.raw), "target": issuedTarget}, nil, nil),
+		http.StatusInternalServerError, "internal_error")
+	f.notReady("log_rolled_back")
+}
+
+// writeDuringView lets a write end after the snapshot of the first view was taken.
+type writeDuringView struct {
+	store.Store
+	write *func()
+}
+
+func (s writeDuringView) View(ctx context.Context, fn func(store.Reader) error) error {
+	write := *s.write
+	*s.write = nil
+	return s.Store.View(ctx, func(r store.Reader) error {
+		if write != nil {
+			if _, err := r.LeafCount(); err != nil {
+				return err
+			}
+			write()
+		}
+		return fn(r)
+	})
+}
+
+func TestStatusDuringAWrite(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	x := issueOne(t, f)
+	before := f.head().Size
+	write := func() { f.addSigner(x.org, generateSigner(t), "") }
+	f.app.log = writeDuringView{f.app.log, &write}
+	q := verify.RevocationQuery{V: verify.RevocationStatusVersion, OrgID: x.org.org, GrantDigest: x.bundle.Issue.Entry.GrantDigest,
+		SignerKeyIDs: []string{x.key.KeyID}, From: x.bundle.Issue.Proof.Index + 1}
+	expect(t, f.call(http.MethodPost, "/v1/revocation-status", q, nil, nil), http.StatusOK)
+	if f.head().Size != before+1 {
+		t.Fatal("nothing was written meanwhile")
+	}
 }
 
 // Without a tree size there is nothing to prove a status against. An unsigned

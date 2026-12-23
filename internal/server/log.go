@@ -23,11 +23,14 @@ const (
 	auditReport = 10 * time.Second // between two progress lines
 	auditRetry  = time.Minute      // after an audit that could not read the database
 	writeProbe  = 10 * time.Second // between two attempts to write again
+	// probeBytes is more than a revocation writes beside the row of its grant.
+	probeBytes = 256 << 10
 )
 
 var (
-	errLogBehind  = refusal{http.StatusServiceUnavailable, "log_behind_witness"}
-	errLogDamaged = refusal{http.StatusServiceUnavailable, "log_damaged"}
+	errLogBehind        = refusal{http.StatusServiceUnavailable, "log_behind_witness"}
+	errLogDamaged       = refusal{http.StatusServiceUnavailable, "log_damaged"}
+	errWitnessesPending = refusal{http.StatusServiceUnavailable, "waiting_for_witnesses"}
 )
 
 // initialiseLog refuses a database that does not match its newest checkpoint,
@@ -140,8 +143,21 @@ func (s *Server) maySign() error {
 		return errLogBehind
 	case s.auditFailed.Load():
 		return errLogDamaged
+	case s.witnessesPending.Load():
+		return errWitnessesPending
 	}
 	return nil
+}
+
+// viewRecorded runs read in a snapshot of the log, and once more in a new one if
+// the log seems to be behind the record of its last head: a write that ended after
+// the first snapshot was taken is recorded already.
+func (s *Server) viewRecorded(ctx context.Context, read func(store.Reader) error) error {
+	err := s.log.View(ctx, read)
+	if errors.Is(err, logsign.ErrRolledBack) {
+		err = s.log.View(ctx, read)
+	}
+	return err
 }
 
 // whileSigning guards a route whose answer rests on a fresh signature.
@@ -278,7 +294,8 @@ func (w watchedStore) Update(ctx context.Context, fn func(store.Writer) error) e
 }
 
 // writeHealth holds the failure that keeps the database from being written, such
-// as a full disk, until a write succeeds again.
+// as a full disk, until the probe of writable succeeds. Any other write says little:
+// a small one can still fit where a revocation does not.
 type writeHealth struct {
 	mu     sync.Mutex
 	failed error
@@ -286,12 +303,18 @@ type writeHealth struct {
 }
 
 func (h *writeHealth) note(err error) {
-	if err != nil && !store.WriteFailure(err) {
+	if !store.WriteFailure(err) {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.failed = err
+}
+
+func (h *writeHealth) recovered() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.failed = nil
 }
 
 // failure returns what stopped the last write, and whether to try one now.
@@ -306,20 +329,39 @@ func (h *writeHealth) failure(now time.Time) (probe bool, err error) {
 }
 
 // writable reports a database that cannot be written. Nobody may send changes to
-// a server that is not ready, so it tries a write of its own from time to time:
-// saving the newest checkpoint again changes nothing.
+// a server that is not ready, so it tries writes of its own from time to time:
+// saving the newest checkpoint again changes nothing, and a scratch table takes more
+// room than the revocation of the largest grant. Its content cannot be compressed.
 func (s *Server) writable(ctx context.Context) error {
 	probe, failure := s.storage.failure(s.now())
 	if !probe {
 		return failure
 	}
-	return s.log.Update(ctx, func(w store.Writer) error {
+	// Emptying the write-ahead log first lets each attempt use the same room in it.
+	// Otherwise failing attempts would take up whatever the operator frees.
+	const empty = "PRAGMA wal_checkpoint(PASSIVE);"
+	if _, err := s.state.ExecContext(ctx, empty); err != nil {
+		return err
+	}
+	err := s.log.Update(ctx, func(w store.Writer) error {
 		cp, err := w.LatestCheckpoint()
 		if err != nil {
 			return err
 		}
 		return w.SaveCheckpoint(cp.Signed, cp.Extras)
 	})
+	if err != nil {
+		return err
+	}
+	// Emptied again, it has room for the next real write.
+	if _, err := s.state.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS server_probe (id INTEGER PRIMARY KEY, data BLOB NOT NULL) STRICT;
+		INSERT OR REPLACE INTO server_probe (id, data)
+			SELECT 1, randomblob(? + coalesce(max(length(body) + length(signatures)), 0)) FROM grants;
+		DROP TABLE server_probe;`+empty, probeBytes); err != nil {
+		return err
+	}
+	s.storage.recovered()
+	return nil
 }
 
 type checkpointResponse struct {

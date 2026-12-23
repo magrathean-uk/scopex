@@ -4,19 +4,20 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"maps"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/anchor"
 	"github.com/magrathean-uk/scopex/internal/store"
+	"github.com/magrathean-uk/scopex/internal/tlog"
 )
 
 // AnchoringConfig turns on witness cosigning and OpenTimestamps anchoring.
 // Both are off unless witnesses or calendars are listed. Failures are logged
-// and retried; they do not block issuance or revocation. The one exception is a
-// witness that has seen a larger tree: see cosignRound.
+// and retried; they do not block issuance or revocation, with two exceptions: the
+// first seconds after a start, until each witness has answered (see witnessWait), and
+// a witness that proves that the log went back (see compareWithWitnesses).
 type AnchoringConfig struct {
 	Witnesses       []WitnessConfig `json:"witnesses,omitempty"`
 	WitnessQuorum   int             `json:"witness_quorum,omitempty"`
@@ -36,8 +37,16 @@ const (
 	defaultAnchorInterval = 10 * time.Minute
 	defaultExplorer       = "https://mempool.space/api"
 	cosignTimeout         = 30 * time.Second
+	witnessRetry          = time.Second      // between two rounds while nothing is signed
 	stampedFor            = 15 * time.Second // as long as clients may keep the answer
+
+	// witnessWarning is the note for /readyz about a conflict without a proof.
+	witnessWarning = "witness_conflict_unproved"
 )
+
+// witnessWait is how long a start waits for the answer of each witness before it
+// signs. It leaves room for one request that times out. Tests change it.
+var witnessWait = 20 * time.Second
 
 type anchoring struct {
 	witnesses *anchor.WitnessClient
@@ -118,6 +127,11 @@ func (s *Server) startAnchoring(ctx context.Context, log store.Store) {
 		}
 	}}
 	if a.witnesses != nil {
+		if limit := witnessWait; limit > 0 {
+			s.witnessesPending.Store(true)
+			s.logger.Info("nothing is signed until each witness has answered", "longest_wait_seconds", limit.Seconds())
+			s.background.Go(func() { s.waitForWitnesses(ctx, limit) })
+		}
 		s.background.Go(func() { s.cosignLoop(ctx, log) })
 		a.wake()
 	}
@@ -147,21 +161,43 @@ func anchoringFailure(err error) string {
 	return "other"
 }
 
+// waitForWitnesses ends the time in which nothing is signed after a start. Only a
+// witness may know that the whole folder was restored from an older copy.
+func (s *Server) waitForWitnesses(ctx context.Context, limit time.Duration) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(limit):
+	}
+	if s.witnessesPending.CompareAndSwap(true, false) {
+		s.logger.Warn("not every witness has answered since the start: signing begins all the same; " +
+			"make sure that the database is the newest, and find out why the witness does not answer")
+	}
+}
+
 // cosignLoop collects witness cosignatures for each new checkpoint after it is
-// published. While some are missing, it asks again at the anchoring interval.
+// published. While some are missing, it asks again at the anchoring interval, and
+// sooner while nothing is signed for want of an answer.
 func (s *Server) cosignLoop(ctx context.Context, log store.Store) {
 	ticker := time.NewTicker(s.anchoring.interval)
 	defer ticker.Stop()
-	round := cosigning{ahead: make(map[int]int64)}
+	soon := time.NewTicker(witnessRetry)
+	defer soon.Stop()
+	round := cosigning{heard: make(map[int]bool), doubtful: make(map[int]bool)}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.anchoring.nudge:
 		case <-ticker.C:
+		case <-soon.C:
+			if !s.witnessesPending.Load() {
+				soon.Stop()
+				continue
+			}
 		}
 		if err := s.cosignRound(ctx, log, &round); err != nil && ctx.Err() == nil {
-			s.logFailure(ctx, "could not read the newest checkpoint for the witnesses", err)
+			s.logFailure(ctx, "could not compare the stored log with the witnesses", err)
 		}
 	}
 }
@@ -173,15 +209,19 @@ type cosigning struct {
 	// Until then all are asked, also those whose cosignature is stored: a restored
 	// database brings its cosignatures along, and only the witness knows better.
 	answered bool
-	ahead    map[int]int64 // larger trees that witnesses reported, by their number
+	// The witnesses that have cosigned or shown their checkpoint since the start,
+	// and those whose last answer was a conflict without a proof, by their number.
+	heard, doubtful map[int]bool
+	// lost is a witnessed tree that this log signed and does not contain. It stays
+	// until the log contains it, whatever the witness says later.
+	lost tlog.Head
 }
 
-// cosignRound asks the witnesses once. One that has cosigned a larger tree than
-// the log now has shows that the database is an older copy. Then the server signs
-// nothing until that witness cosigns again.
+// cosignRound asks the witnesses once and compares the log with what those hold that
+// refuse to cosign.
 func (s *Server) cosignRound(ctx context.Context, log store.Store, round *cosigning) error {
 	cp, err := newestCheckpoint(ctx, log)
-	if err != nil || string(cp.Signed) == round.complete {
+	if err != nil || (string(cp.Signed) == round.complete && round.lost.Size == 0) {
 		return err
 	}
 	ask := anchor.AttachCosignatures
@@ -198,46 +238,103 @@ func (s *Server) cosignRound(ctx context.Context, log store.Store, round *cosign
 		s.logger.Warn("witness cosigning incomplete", "size", cp.Head.Size, "error", err.Error())
 		return nil
 	}
-	if len(result.Failures) == 0 {
-		round.complete, round.answered = string(cp.Signed), true
-	}
-	silent := make(map[int]bool)
+	failed := make(map[int]bool)
 	for _, failure := range result.Failures {
-		silent[failure.Witness] = true
-		var larger *anchor.LargerTreeError
-		if errors.As(failure, &larger) {
-			round.ahead[failure.Witness] = larger.Size
-		}
+		failed[failure.Witness] = true
 		s.logger.Warn("witness did not cosign", "witness", failure.Witness, "size", cp.Head.Size,
 			"quorum_met", err == nil, "error", failure.Err.Error())
 	}
-	// A witness that is only unreachable does not take its word back.
-	maps.DeleteFunc(round.ahead, func(witness int, _ int64) bool { return !silent[witness] })
-	return s.compareWithWitnesses(ctx, log, round.ahead)
-}
-
-func (s *Server) compareWithWitnesses(ctx context.Context, log store.Store, ahead map[int]int64) error {
-	if len(ahead) == 0 {
-		s.witnessAhead.Store(0)
-		return nil
-	}
-	// The log may have grown while the witnesses were asked.
-	now, err := newestCheckpoint(ctx, log)
-	if err != nil {
+	if err := s.compareWithWitnesses(ctx, log, round, result.Failures); err != nil {
 		return err
 	}
-	var largest int64
-	for witness, size := range ahead {
-		if size <= now.Head.Size {
-			continue
-		}
-		largest = max(largest, size)
-		s.logger.Error("a witness has cosigned a larger tree than this log has: nothing is signed any more; "+
-			"stop scopexd and restore the newest database, or remove this witness from the configuration if you are sure that the database is the newest",
-			"witness", witness, "witness_size", size, "log_size", now.Head.Size)
+	if len(result.Failures) == 0 {
+		round.complete, round.answered = string(cp.Signed), true
 	}
-	s.witnessAhead.Store(largest)
+	witnesses := len(s.cfg.Anchoring.Witnesses)
+	for witness := 1; witness <= witnesses; witness++ {
+		if !failed[witness] {
+			round.heard[witness] = true
+			delete(round.doubtful, witness)
+		}
+	}
+	s.witnessDoubt.Store(len(round.doubtful) != 0)
+	if len(round.heard) == witnesses {
+		s.witnessesPending.Store(false)
+	}
 	return nil
+}
+
+// compareWithWitnesses stops every signature while a witness holds a tree that this
+// log's key signed and the stored log does not contain. Then the database is an older
+// copy, also if it has grown since. What a witness only claims stops nothing, or one
+// of them could end the log with a number that no log can reach.
+func (s *Server) compareWithWitnesses(ctx context.Context, log store.Store, round *cosigning, failures []anchor.WitnessFailure) error {
+	return log.View(ctx, func(r store.Reader) error {
+		// The log may have grown while the witnesses were asked.
+		now, err := r.LatestCheckpoint()
+		if err != nil {
+			return err
+		}
+		lost := tlog.Head{}
+		if round.lost.Size != 0 {
+			if known, err := contains(r, now.Head, round.lost); err != nil {
+				return err
+			} else if !known {
+				lost = round.lost
+			}
+		}
+		for _, failure := range failures {
+			var conflict *anchor.ConflictError
+			if !errors.As(failure, &conflict) {
+				continue // A witness that is only unreachable takes nothing back.
+			}
+			delete(round.doubtful, failure.Witness)
+			held, err := tlog.VerifyCheckpoint(conflict.Checkpoint, s.signer.Origin(), s.signer.VerifierKey())
+			if err == nil {
+				known, err := contains(r, now.Head, held)
+				if err != nil {
+					return err
+				}
+				round.heard[failure.Witness] = true
+				if !known {
+					lost = held
+					continue
+				}
+			}
+			var larger *anchor.LargerTreeError
+			if errors.As(conflict, &larger) && larger.Size <= now.Head.Size {
+				continue
+			}
+			round.doubtful[failure.Witness] = true
+			s.logger.Error("a witness reports a conflict with this log but shows no checkpoint that proves it, so signing does not stop for it; "+
+				"compare the witness's newest checkpoint with this log, and remove the witness from the configuration if its report is wrong",
+				"witness", failure.Witness, "log_size", now.Head.Size, "error", conflict.Error())
+		}
+		round.lost = lost
+		s.witnessAhead.Store(lost.Size)
+		if lost.Size > now.Head.Size {
+			s.logger.Error("a witness has cosigned a larger tree than this log has: nothing is signed any more; "+
+				"this log's own key signed that tree, so stop scopexd and restore the newest database",
+				"witness_size", lost.Size, "log_size", now.Head.Size)
+		} else if lost.Size != 0 {
+			s.logger.Error("a witness has cosigned another history of this log: nothing is signed any more; "+
+				"this log's own key signed both, so the database went on from an older copy; stop scopexd and keep the database",
+				"witness_size", lost.Size, "log_size", now.Head.Size)
+		}
+		return nil
+	})
+}
+
+// contains reports whether the stored log, whose newest head is now, continues held.
+func contains(r store.Reader, now, held tlog.Head) (bool, error) {
+	if held.Size > now.Size {
+		return false, nil
+	}
+	proof, err := tlog.ProveConsistency(r, held.Size, now.Size)
+	if err != nil {
+		return false, err
+	}
+	return tlog.VerifyConsistency(held, now, proof) == nil, nil
 }
 
 func newestCheckpoint(ctx context.Context, log store.Store) (cp store.Checkpoint, err error) {

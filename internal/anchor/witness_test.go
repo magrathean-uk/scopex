@@ -441,6 +441,40 @@ func TestWitnessClientAsksOnlyMissingWitnesses(t *testing.T) {
 	if err == nil || len(result.Failures) != 2 || !errors.As(err, &larger) || larger.Size != 2 {
 		t.Fatalf("a larger witnessed tree was not reported: %+v %v", result, err)
 	}
+	var conflict *ConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatalf("no conflict: %v", err)
+	}
+	if head, err := tlog.VerifyCheckpoint(conflict.Checkpoint, logOrigin, public); err != nil || head.Size != 2 {
+		t.Fatalf("the larger tree is not proved: %+v %v", head, err)
+	}
+}
+
+// A refused log learns which tree the witness holds, whether its own is of the same
+// size or larger.
+func TestWitnessClientShowsWhatARefusalRestsOn(t *testing.T) {
+	log, fork := testStore(t), testStore(t)
+	private, public := testLogKeys(t, logOrigin)
+	accepted := addTestOrg(t, log, private, logOrigin, "alpha")
+	signer := signerForTest(t, "witness.example/one", "mldsa44")
+	h := openTestWitness(t, filepath.Join(t.TempDir(), "witness.sqlite"), signer, public).Handler()
+	checkStatus(t, witnessPost(h, accepted.Signed, 0), http.StatusOK)
+	server := httptest.NewServer(http.StripPrefix("/prefix", h))
+	t.Cleanup(server.Close)
+	client, err := NewWitnessClient([]WitnessEndpoint{{server.URL + "/prefix/", signer.VerifierKey()}}, 1, StoreConsistency(fork))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, org := range []string{"wrong", "beta"} {
+		_, err := client.collect(t.Context(), addTestOrg(t, fork, private, logOrigin, org).Signed, nil)
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) {
+			t.Fatalf("no conflict: %v", err)
+		}
+		if head, err := tlog.VerifyCheckpoint(conflict.Checkpoint, logOrigin, public); err != nil || head.Size != 1 || head.Root != accepted.Head.Root {
+			t.Fatalf("the refusal shows %+v %v", head, err)
+		}
+	}
 }
 
 func TestWitnessKeepsProofOfFork(t *testing.T) {

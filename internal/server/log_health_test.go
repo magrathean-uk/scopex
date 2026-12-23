@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -43,6 +44,9 @@ func (f *httpFixture) signsNothing(c cookieHeader, code string) {
 func TestFailedAuditStopsSigning(t *testing.T) {
 	f := newServer(t, nil, Options{})
 	x := issueOne(t, f)
+	revoke := "/v1/org/grants/" + x.grant.GrantID + "/revoke"
+	request, _ := f.revocation(x.org, x.private, x.key.KeyID, x.grant.GrantID)
+	expect(t, f.org(x.org, http.MethodPost, revoke, request), http.StatusOK)
 	expect(t, f.org(x.org, http.MethodPost, "/v1/org/keys/"+x.key.KeyID+"/revoke", nil), http.StatusOK)
 	f.exec("UPDATE signer_keys SET revoke_idx=NULL")
 	f.stop()
@@ -51,6 +55,8 @@ func TestFailedAuditStopsSigning(t *testing.T) {
 	}
 	eventually(t, "the audit to fail", f.app.auditFailed.Load)
 	f.signsNothing(x.org, "log_damaged")
+	// A repeated revocation writes nothing, but its answer is signed as well.
+	expectCode(t, f.org(x.org, http.MethodPost, revoke, request), http.StatusServiceUnavailable, "log_damaged")
 	f.notReady("log_damaged")
 }
 
@@ -97,6 +103,47 @@ func TestFullDiskFailsReadiness(t *testing.T) {
 	full.Store(false)
 	f.setClock(time.Now().Add(time.Minute))
 	expect(t, f.call(http.MethodGet, "/readyz", nil, nil, nil), http.StatusOK)
+}
+
+// On a full disk a small write can still fit where a revocation does not, so it is
+// no sign that the server can revoke again.
+func TestSmallWriteDoesNotEndAFullDisk(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	x := issueOne(t, f)
+	// The limit belongs to a connection. It stops this one like a full disk.
+	f.app.state.SetMaxOpenConns(1)
+	f.exec("VACUUM") // leaves no free pages
+	f.exec(fmt.Sprintf("PRAGMA max_page_count=%d", f.count("PRAGMA page_count")+8))
+	eventually(t, "the database to be full", func() bool {
+		return f.org(x.org, http.MethodPost, "/v1/org/drafts", draftData(t, "", x.tester.TesterID)).Code == http.StatusInternalServerError
+	})
+	// Now there is room for small writes, but not for a revocation.
+	f.exec(fmt.Sprintf("PRAGMA max_page_count=%d", f.count("PRAGMA page_count")+20))
+	now := time.Now()
+	for range 3 {
+		now = now.Add(time.Minute)
+		f.setClock(now)
+		f.notReady("database_write")
+		if err := f.app.log.Update(t.Context(), func(w store.Writer) error {
+			cp, err := w.LatestCheckpoint()
+			if err != nil {
+				return err
+			}
+			return w.SaveCheckpoint(cp.Signed, cp.Extras)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		f.notReady("database_write")
+	}
+
+	f.exec("PRAGMA max_page_count=1000000")
+	f.setClock(now.Add(time.Minute))
+	for range 2 {
+		expect(t, f.call(http.MethodGet, "/readyz", nil, nil, nil), http.StatusOK)
+	}
+	if left := f.count("SELECT count(*) FROM sqlite_schema WHERE name='server_probe'"); left != 0 {
+		t.Fatal("the scratch table is still there")
+	}
 }
 
 func TestClockBehindTheHeadIsNotReady(t *testing.T) {
