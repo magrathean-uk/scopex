@@ -109,6 +109,11 @@ func (a softwareAuthenticator) assertion(rp, origin string, challenge canon.Dige
 	data[36] = 1
 	client := []byte(`{"type":"webauthn.get", "origin":"` + origin +
 		`", "challenge":"` + base64.RawURLEncoding.EncodeToString(challenge[:]) + `"` + extra + `}`)
+	return a.signed(data, client)
+}
+
+// signed makes an envelope with a genuine signature over any data.
+func (a softwareAuthenticator) signed(data, client []byte) Envelope {
 	clientHash := canon.Sum(client)
 	signature := a.sign(append(bytes.Clone(data), clientHash[:]...))
 	return Envelope{KeyID: "key-1", Alg: WebAuthn, Signature: signature, AuthenticatorData: data, ClientDataJSON: client}
@@ -127,7 +132,24 @@ func TestWebAuthn(t *testing.T) {
 			if err := Verify(e, a.public, PurposeGrant, digest, policy); err != nil {
 				t.Fatal(err)
 			}
+			extensions, err := coseCBOR.Marshal(map[string]any{"credProtect": 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			withExtensions := a.assertion(rp, origin, challenge, 0x85, "")
+			for name, good := range map[string]Envelope{
+				"passkey that can be synced": a.assertion(rp, origin, challenge, 0x0d, ""),
+				"synced passkey":             a.assertion(rp, origin, challenge, 0x1d, ""),
+				"extension data":             a.signed(append(withExtensions.AuthenticatorData, extensions...), withExtensions.ClientDataJSON),
+			} {
+				if err := Verify(good, a.public, PurposeGrant, digest, policy); err != nil {
+					t.Errorf("%s: %v", name, err)
+				}
+			}
 			for _, bad := range []Envelope{
+				a.signed(e.AuthenticatorData, bytes.Replace(e.ClientDataJSON, []byte("webauthn.get"), []byte("webauthn.create"), 1)),
+				a.assertion(rp, origin, challenge, 1, `,"topOrigin":"`+origin+`"`),
+				a.signed(append(bytes.Clone(e.AuthenticatorData), extensions...), e.ClientDataJSON),
 				a.assertion("another.example", origin, challenge, 1, ""),
 				a.assertion(rp, "https://elsewhere.example", challenge, 1, ""),
 				a.assertion(rp, origin, PurposeGrant.Challenge(canon.Sum([]byte("other"))), 1, ""),

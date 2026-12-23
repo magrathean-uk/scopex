@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/authz"
+	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/sig"
@@ -24,8 +25,30 @@ import (
 
 const (
 	registerPasskey = "webauthn.register"
+	registerRawKey  = "ed25519.register"
 	signGrant       = "grant.sign"
 	revokeGrant     = "grant.revoke"
+
+	// orgCeremonyQuota bounds the live ceremonies of one organisation in each
+	// table, so that the accounts of one tenant cannot fill it together.
+	orgCeremonyQuota = 256
+
+	// maxKeys bounds the keys of one member that are not revoked. Revoked keys do
+	// not count, so maxKeysPerDay keeps a member who enrols and revokes in turn
+	// from filling the public log.
+	maxKeys       = 64
+	maxKeysPerDay = 128
+
+	maxRoleTitle = 120 // as in tlog.Entry
+)
+
+var (
+	// errCeremonyExpired also covers a ceremony that was replaced or never
+	// started. In each case the person starts again.
+	errCeremonyExpired = refusal{http.StatusConflict, "ceremony_expired"}
+	// The DNS record names the key's fingerprint, and a passkey only comes into
+	// being during its enrolment.
+	errDomainNeedsRawKey = refusal{http.StatusBadRequest, "dns_domain_needs_raw_key"}
 )
 
 type ceremony struct {
@@ -37,8 +60,12 @@ type ceremony struct {
 	at             time.Time
 }
 
+func isEnrolment(purpose string) bool {
+	return purpose == registerPasskey || purpose == registerRawKey
+}
+
 func ceremonyIndex(org string, c ceremony) authz.Hash {
-	if c.purpose == registerPasskey {
+	if isEnrolment(c.purpose) {
 		return authz.Digest(c.id)
 	}
 	return authz.Digest(stableID("ceremony", org, c.purpose, c.grantID, c.keyID))
@@ -47,7 +74,7 @@ func ceremonyIndex(org string, c ceremony) authz.Hash {
 // ceremonyTable keeps registrations apart, so that they never use the space
 // that signing and revocation need.
 func (s *Server) ceremonyTable(purpose string) *authz.Expiring[ceremony] {
-	if purpose == registerPasskey {
+	if isEnrolment(purpose) {
 		return s.registrations
 	}
 	return s.ceremonies
@@ -59,11 +86,12 @@ func (s *Server) giveCeremony(r *http.Request, a actor, c *ceremony) error {
 		return err
 	}
 	if !ok {
-		return errForbidden
+		return errSessionEnded
 	}
 	c.id = authz.Token()
 	c.session = binding
-	s.ceremonyTable(c.purpose).PutFor(a.org+"/"+a.principal, ceremonyQuota, ceremonyIndex(a.org, *c), *c, s.now(), challengeTTL)
+	owners := []authz.Owner{{Name: a.org + "/" + a.principal, Quota: ceremonyQuota}, {Name: a.org, Quota: orgCeremonyQuota}}
+	s.ceremonyTable(c.purpose).PutForAll(owners, ceremonyIndex(a.org, *c), *c, s.now(), challengeTTL)
 	return nil
 }
 
@@ -72,8 +100,8 @@ func (s *Server) takeCeremony(r *http.Request, a actor, purpose, id, grantID, ke
 	if err != nil {
 		return ceremony{}, err
 	}
-	if !ok || !authz.ValidToken(id) {
-		return ceremony{}, errForbidden
+	if !ok {
+		return ceremony{}, errSessionEnded
 	}
 	requested := ceremony{purpose: purpose, id: id, grantID: grantID, keyID: keyID}
 	c, ok := s.ceremonyTable(purpose).Take(ceremonyIndex(a.org, requested), s.now(), func(c ceremony) bool {
@@ -81,7 +109,7 @@ func (s *Server) takeCeremony(r *http.Request, a actor, purpose, id, grantID, ke
 			authz.Equal([]byte(c.id), []byte(id)) && authz.Equal(c.session[:], binding[:])
 	})
 	if !ok {
-		return ceremony{}, errForbidden
+		return ceremony{}, errCeremonyExpired
 	}
 	return c, nil
 }
@@ -146,14 +174,46 @@ type listedKey struct {
 	KeyID      string               `json:"key_id"`
 	Algorithm  sig.Algorithm        `json:"alg"`
 	Assurance  tlog.SignerAssurance `json:"assurance"`
+	RoleTitle  string               `json:"role_title,omitempty"`
+	Storage    string               `json:"storage,omitempty"`
+	AddedAt    time.Time            `json:"added_at"`
 	Credential []byte               `json:"credential_id,omitempty"`
 	Revoked    bool                 `json:"revoked"`
+	OwnerLabel string               `json:"owner_label,omitempty"`
 }
 
+// passkeyStorage says whether a passkey can leave its authenticator. This is
+// the authenticator's own statement. It is empty for a raw key and for a
+// passkey that was enrolled before the server kept the flags.
+func passkeyStorage(backupEligible sql.NullBool) string {
+	switch {
+	case !backupEligible.Valid:
+		return ""
+	case backupEligible.Bool:
+		return "synced"
+	}
+	return "device-bound"
+}
+
+// listKeys lists the caller's own keys, or for an administrator who asks for it
+// all keys of the organisation with the account that holds each. The credential
+// ID of a passkey stays with its owner.
 func (s *Server) listKeys(w http.ResponseWriter, r *http.Request, a actor) {
+	q, err := query(r, "all")
+	all := q.Has("all")
+	if err != nil || (all && q.Get("all") != "true") {
+		failed(w, r, errInvalid)
+		return
+	}
+	if all && !a.admin {
+		failed(w, r, errAdminRole)
+		return
+	}
 	ctx := r.Context()
-	rows, err := s.state.QueryContext(ctx, "SELECT id,credential FROM server_keys WHERE org=? AND principal=? ORDER BY id",
-		a.org, a.principal)
+	rows, err := s.state.QueryContext(ctx, `SELECT k.id,k.principal,k.credential,f.backup_eligible,COALESCE(m.label,'')
+		FROM server_keys AS k LEFT JOIN server_passkey_flags AS f ON f.org=k.org AND f.id=k.id
+		LEFT JOIN server_members AS m ON m.org=k.org AND m.principal=k.principal
+		WHERE k.org=? AND (? OR k.principal=?) ORDER BY k.id`, a.org, all, a.principal)
 	if err != nil {
 		failed(w, r, err)
 		return
@@ -161,10 +221,19 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request, a actor) {
 	keys := make([]listedKey, 0)
 	for rows.Next() {
 		var key listedKey
-		if err := rows.Scan(&key.KeyID, &key.Credential); err != nil {
+		var principal, label string
+		var eligible sql.NullBool
+		if err := rows.Scan(&key.KeyID, &principal, &key.Credential, &eligible, &label); err != nil {
 			rows.Close()
 			failed(w, r, err)
 			return
+		}
+		key.Storage = passkeyStorage(eligible)
+		if principal != a.principal {
+			key.Credential = nil
+		}
+		if all {
+			key.OwnerLabel = label
 		}
 		keys = append(keys, key)
 	}
@@ -185,6 +254,8 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request, a actor) {
 			}
 			k.Algorithm = key.Entry.Alg
 			k.Assurance = key.Entry.Assurance
+			k.RoleTitle = key.Entry.RoleTitle
+			k.AddedAt = key.Entry.AddedAt
 			k.Revoked = key.Revocation != nil
 			result = append(result, k)
 		}
@@ -197,30 +268,58 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request, a actor) {
 	writeJSON(w, http.StatusOK, result)
 }
 
-func (s *Server) addRawKey(w http.ResponseWriter, r *http.Request, a actor) {
-	var input struct {
-		PublicKey []byte `json:"public_key"`
-		DNSDomain string `json:"dns_domain,omitempty"`
+// checkKeyQuota counts published keys only: the log and the private tables are
+// in one database.
+func (s *Server) checkKeyQuota(ctx context.Context, a actor) error {
+	var live, today int
+	err := s.state.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE p.revoke_idx IS NULL),
+		count(*) FILTER (WHERE json_extract(CAST(l.body AS TEXT),'$.added_at')>?)
+		FROM server_keys AS k JOIN signer_keys AS p ON p.org_id=k.org AND p.key_id=k.id JOIN leaves AS l ON l.idx=p.add_idx
+		WHERE k.org=? AND k.principal=?`, s.now().Add(-24*time.Hour).Format(time.RFC3339), a.org, a.principal).Scan(&live, &today)
+	if err == nil && (live >= maxKeys || today >= maxKeysPerDay) {
+		err = errQuota
 	}
-	if !readJSON(w, r, &input) {
-		return
+	return err
+}
+
+// startEnrolment gives out the challenge for a new key. The enrolment checks the
+// sign-in and the quota again. They are checked here as well because otherwise an
+// authenticator would first store a passkey that the server then refuses.
+func (s *Server) startEnrolment(w http.ResponseWriter, r *http.Request, a actor, purpose string) (ceremony, bool) {
+	c := ceremony{purpose: purpose}
+	if hasBody(r) && !readJSON(w, r, &struct{}{}) {
+		return c, false
 	}
-	s.addKey(w, r, a, sig.Ed25519, input.PublicKey, nil, input.DNSDomain)
+	err := s.recentSignIn(r)
+	if err == nil {
+		err = s.checkKeyQuota(r.Context(), a)
+	}
+	if err == nil {
+		rand.Read(c.challenge[:])
+		err = s.giveCeremony(r, a, &c)
+	}
+	if err != nil {
+		failed(w, r, err)
+		return c, false
+	}
+	return c, true
+}
+
+func (s *Server) rawKeyOptions(w http.ResponseWriter, r *http.Request, a actor) {
+	if c, ok := s.startEnrolment(w, r, a, registerRawKey); ok {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ceremony_id": c.id, "challenge": c.challenge, "timeout_ms": challengeTTL.Milliseconds(),
+		})
+	}
 }
 
 func (s *Server) registrationOptions(w http.ResponseWriter, r *http.Request, a actor) {
-	if hasBody(r) && !readJSON(w, r, &struct{}{}) {
+	c, ok := s.startEnrolment(w, r, a, registerPasskey)
+	if !ok {
 		return
 	}
-	// Checked again at the enrolment. Without this check the authenticator would
-	// first store a passkey that the server then refuses.
-	if err := s.recentSignIn(r); err != nil {
-		failed(w, r, err)
-		return
-	}
-	c := ceremony{purpose: registerPasskey}
-	rand.Read(c.challenge[:])
-	if err := s.giveCeremony(r, a, &c); err != nil {
+	held, err := s.livePasskeys(r.Context(), a)
+	if err != nil {
 		failed(w, r, err)
 		return
 	}
@@ -228,19 +327,137 @@ func (s *Server) registrationOptions(w http.ResponseWriter, r *http.Request, a a
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ceremony_id": c.id, "challenge": c.challenge, "user_handle": userHandle,
 		"rp_id": s.webPolicy.RPID, "user_name": a.principal,
-		"timeout_ms": challengeTTL.Milliseconds(),
+		"timeout_ms": challengeTTL.Milliseconds(), "exclude_credentials": held,
 	})
+}
+
+// livePasskeys returns the credential IDs that a new registration must exclude.
+// All passkeys of a member share one user handle, so an authenticator that holds
+// one of them would replace it.
+func (s *Server) livePasskeys(ctx context.Context, a actor) ([][]byte, error) {
+	rows, err := s.state.QueryContext(ctx, `SELECT k.credential FROM server_keys AS k
+		JOIN signer_keys AS p ON p.org_id=k.org AND p.key_id=k.id
+		WHERE k.org=? AND k.principal=? AND k.credential IS NOT NULL AND p.revoke_idx IS NULL ORDER BY p.add_idx`, a.org, a.principal)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	held := make([][]byte, 0)
+	for rows.Next() {
+		var id []byte
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		held = append(held, id)
+	}
+	return held, rows.Err()
+}
+
+type newKey struct {
+	algorithm  sig.Algorithm
+	public     []byte
+	level      tlog.SignerAssurance
+	roleTitle  string
+	credential *webauthnreg.Credential // of a passkey
+	id         []byte                  // credential ID of a passkey
+}
+
+func signerLevel(a actor) tlog.SignerAssurance {
+	if a.admin {
+		return tlog.IDPAdmin
+	}
+	return tlog.IDPMember
+}
+
+func validRoleTitle(title string) bool {
+	return grant.ValidText(title, maxRoleTitle, false) && !strings.ContainsFunc(title, grant.Disguised)
+}
+
+// lockEnrolment is lockChange for a route that adds a key. A key outlives the
+// session, so a stolen older session must not add one.
+func (s *Server) lockEnrolment(r *http.Request, a actor) (unlock func(), err error) {
+	unlock, err = s.lockChange(r, a)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.recentSignIn(r); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
+
+// addRawKey enrols an Ed25519 key for the holder of its private key. A public
+// key is in the log once it is enrolled anywhere, so it proves nothing.
+func (s *Server) addRawKey(w http.ResponseWriter, r *http.Request, a actor) {
+	var input struct {
+		Ceremony  string `json:"ceremony_id"`
+		PublicKey []byte `json:"public_key"`
+		Signature []byte `json:"signature"`
+		RoleTitle string `json:"role_title,omitempty"`
+		DNSDomain string `json:"dns_domain,omitempty"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	fingerprint, err := sig.KeyFingerprint(sig.Ed25519, input.PublicKey)
+	if err != nil || !validRoleTitle(input.RoleTitle) {
+		failed(w, r, errInvalid)
+		return
+	}
+	k := newKey{algorithm: sig.Ed25519, public: input.PublicKey, level: signerLevel(a), roleTitle: input.RoleTitle}
+	// The lookup can be slow, so it comes before the lock. It does not use up the
+	// ceremony, so the request can be repeated when the record appears.
+	if input.DNSDomain != "" {
+		if err := s.checkDNS(r.Context(), a.org, input.DNSDomain, fingerprint); err != nil {
+			failed(w, r, err)
+			return
+		}
+		k.level = tlog.SignerDomainControl
+	}
+	unlock, err := s.lockEnrolment(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
+	c, err := s.takeCeremony(r, a, registerRawKey, input.Ceremony, "", "")
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	message := sig.EnrolmentMessage(s.cfg.PublicOrigin, a.org, c.challenge[:], input.PublicKey)
+	if !sig.VerifyEd25519(input.PublicKey, message, input.Signature) {
+		failed(w, r, errKeyProof)
+		return
+	}
+	s.addKey(w, r, a, k)
 }
 
 func (s *Server) registerKey(w http.ResponseWriter, r *http.Request, a actor) {
 	var input struct {
 		Ceremony  string `json:"ceremony_id"`
+		RoleTitle string `json:"role_title,omitempty"`
 		DNSDomain string `json:"dns_domain,omitempty"`
 		webauthnreg.Response
 	}
 	if !readJSON(w, r, &input) {
 		return
 	}
+	if input.DNSDomain != "" {
+		failed(w, r, errDomainNeedsRawKey)
+		return
+	}
+	if !validRoleTitle(input.RoleTitle) {
+		failed(w, r, errInvalid)
+		return
+	}
+	unlock, err := s.lockEnrolment(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	c, err := s.takeCeremony(r, a, registerPasskey, input.Ceremony, "", "")
 	if err != nil {
 		failed(w, r, err)
@@ -251,58 +468,48 @@ func (s *Server) registerKey(w http.ResponseWriter, r *http.Request, a actor) {
 		failed(w, r, errInvalid)
 		return
 	}
-	s.addKey(w, r, a, sig.WebAuthn, credential.PublicKey, input.Response.ID, input.DNSDomain)
+	s.addKey(w, r, a, newKey{algorithm: sig.WebAuthn, public: credential.PublicKey, level: signerLevel(a),
+		roleTitle: input.RoleTitle, credential: &credential, id: input.Response.ID})
 }
 
-func (s *Server) addKey(w http.ResponseWriter, r *http.Request, a actor, alg sig.Algorithm, public, credential []byte, domain string) {
-	fingerprint, err := sig.KeyFingerprint(alg, public)
+// addKey stores and publishes a key whose holder has proved it. The caller has
+// called lockEnrolment.
+func (s *Server) addKey(w http.ResponseWriter, r *http.Request, a actor, k newKey) {
+	fingerprint, err := sig.KeyFingerprint(k.algorithm, k.public)
 	if err != nil {
 		failed(w, r, errInvalid)
 		return
 	}
 	ctx := r.Context()
-	level := tlog.IDPMember
-	if a.admin {
-		level = tlog.IDPAdmin
-	}
-	if domain != "" {
-		if err := s.checkDNS(ctx, a.org, domain, fingerprint); err != nil {
-			failed(w, r, err)
-			return
-		}
-		level = tlog.SignerDomainControl
+	if err := s.checkKeyQuota(ctx, a); err != nil {
+		failed(w, r, err)
+		return
 	}
 	keyID := "key-" + encodeURL(fingerprint[:])
-	unlock, err := s.lockChange(r, a)
-	if err != nil {
-		failed(w, r, err)
-		return
-	}
-	defer unlock()
-	if err := s.recentSignIn(r); err != nil {
-		failed(w, r, err)
-		return
-	}
+	var eligible sql.NullBool
 	err = transact(ctx, s.state, func(tx *sql.Tx) error {
+		// A row without a leaf is left over from a write that failed, because no
+		// other enrolment runs under this lock. It must not hold a key for good.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM server_keys WHERE org=? AND NOT EXISTS
+			(SELECT 1 FROM signer_keys WHERE org_id=server_keys.org AND key_id=server_keys.id)`, a.org); err != nil {
+			return err
+		}
 		// Stage ownership first so a committed log entry can always be traced
 		// to the enrolling principal, including across an interrupted request.
-		_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO server_keys(org,id,principal,credential,algorithm)
-			SELECT ?,?,?,?,? WHERE (SELECT count(*) FROM server_keys WHERE org=? AND principal=?)<64`,
-			a.org, keyID, a.principal, credential, alg, a.org, a.principal)
-		if err != nil {
+		result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO server_keys(org,id,principal,credential,algorithm) VALUES (?,?,?,?,?)`,
+			a.org, keyID, a.principal, k.id, k.algorithm)
+		if err := affected(result, err); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return store.ErrConflict // The key or the credential is enrolled already.
+			}
 			return err
 		}
-		var principal string
-		var stored []byte
-		var storedAlg sig.Algorithm
-		err = tx.QueryRowContext(ctx, "SELECT principal,credential,algorithm FROM server_keys WHERE org=? AND id=?",
-			a.org, keyID).Scan(&principal, &stored, &storedAlg)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && (principal != a.principal || storedAlg != alg ||
-			!authz.Equal(stored, credential))) {
-			return store.ErrConflict
-		}
-		if err != nil {
-			return err
+		if k.credential != nil {
+			eligible = sql.NullBool{Bool: k.credential.BackupEligible, Valid: true}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO server_passkey_flags(org,id,backup_eligible,backed_up) VALUES (?,?,?,?)`,
+				a.org, keyID, k.credential.BackupEligible, k.credential.BackedUp); err != nil {
+				return err
+			}
 		}
 		return s.audit(ctx, tx, a, "key.add.requested", keyID)
 	})
@@ -310,8 +517,8 @@ func (s *Server) addKey(w http.ResponseWriter, r *http.Request, a actor, alg sig
 		failed(w, r, err)
 		return
 	}
-	entry := tlog.Entry{Type: tlog.KeyAdd, OrgID: a.org, KeyID: keyID, Alg: alg,
-		PublicKey: public, Assurance: level, AddedAt: s.now()}
+	entry := tlog.Entry{Type: tlog.KeyAdd, OrgID: a.org, KeyID: keyID, Alg: k.algorithm,
+		PublicKey: k.public, Assurance: k.level, RoleTitle: k.roleTitle, AddedAt: s.now()}
 	err = s.appendLog(ctx, func(writer store.Writer) error {
 		_, err := writer.AddKey(entry)
 		return err
@@ -321,7 +528,8 @@ func (s *Server) addKey(w http.ResponseWriter, r *http.Request, a actor, alg sig
 		return
 	}
 	s.auditCommitted(ctx, a, "key.add", keyID)
-	writeJSON(w, http.StatusCreated, listedKey{KeyID: keyID, Algorithm: alg, Assurance: level, Credential: credential})
+	writeJSON(w, http.StatusCreated, listedKey{KeyID: keyID, Algorithm: k.algorithm, Assurance: k.level,
+		RoleTitle: k.roleTitle, Storage: passkeyStorage(eligible), AddedAt: entry.AddedAt, Credential: k.id})
 }
 
 func (s *Server) checkDNS(ctx context.Context, org, untrustedDomain string, fingerprint canon.Digest) error {
@@ -356,6 +564,17 @@ func (s *Server) checkDNS(ctx context.Context, org, untrustedDomain string, fing
 	return nil
 }
 
+// keyRevocation proves that the log holds the revocation of a key.
+type keyRevocation struct {
+	bundle.EntryProof
+	Checkpoint string `json:"checkpoint"`
+}
+
+func proveKeyRevocation(reader store.Reader, cp store.Checkpoint, revocation *store.Record) (keyRevocation, error) {
+	proof, err := tlog.ProveInclusion(reader, cp.Head.Size, revocation.Index)
+	return keyRevocation{bundle.EntryProof{Entry: revocation.Entry, Proof: proof}, string(cp.Signed)}, err
+}
+
 func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request, a actor) {
 	id := r.PathValue("key")
 	if !grant.ValidID(id) {
@@ -374,6 +593,30 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request, a actor) {
 			failed(w, r, err)
 			return
 		}
+	}
+	var result keyRevocation
+	revoked := false
+	err = s.log.View(ctx, func(reader store.Reader) error {
+		key, err := reader.Key(a.org, id)
+		if err != nil || key.Revocation == nil {
+			return err
+		}
+		// Whoever lost the first answer gets the proof again.
+		revoked = true
+		cp, err := s.signer.CheckHead(reader)
+		if err != nil {
+			return err
+		}
+		result, err = proveKeyRevocation(reader, cp, key.Revocation)
+		return err
+	})
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	if revoked {
+		writeJSON(w, http.StatusOK, result)
+		return
 	}
 	if err := s.audit(ctx, s.state, a, "key.revoke.requested", id); err != nil {
 		failed(w, r, err)
@@ -395,24 +638,33 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request, a actor) {
 		}
 		_, err = writer.RevokeKey(entry)
 		return err
-	}, nil)
+	}, func(reader store.Reader, cp store.Checkpoint) error {
+		key, err := reader.Key(a.org, id)
+		if err != nil {
+			return err
+		}
+		result, err = proveKeyRevocation(reader, cp, key.Revocation)
+		return err
+	})
 	if err != nil {
 		failed(w, r, err)
 		return
 	}
 	s.auditCommitted(ctx, a, "key.revoke", id)
-	w.WriteHeader(http.StatusNoContent)
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) keyRoutes() {
 	s.mux.HandleFunc("GET /v1/org/keys", s.orgRoute(false, s.listKeys))
+	s.mux.HandleFunc("POST /v1/org/keys/ed25519/options", s.orgRoute(true, s.rawKeyOptions))
 	s.mux.HandleFunc("POST /v1/org/keys/ed25519", s.orgRoute(true, s.addRawKey))
 	s.mux.HandleFunc("POST /v1/org/keys/webauthn/options", s.orgRoute(true, s.registrationOptions))
 	s.mux.HandleFunc("POST /v1/org/keys/webauthn", s.orgRoute(true, s.registerKey))
 	s.mux.HandleFunc("POST /v1/org/keys/{key}/revoke", withoutBody(s.orgRoute(true, s.revokeKey)))
 }
 
-// keySchema links each enrolled key to its owner.
+// keySchema links each enrolled key to its owner. The backup flags are what the
+// authenticator said when the passkey was made.
 const keySchema = `
 CREATE TABLE IF NOT EXISTS server_keys (
 	org TEXT NOT NULL,
@@ -423,4 +675,12 @@ CREATE TABLE IF NOT EXISTS server_keys (
 	PRIMARY KEY(org, id),
 	UNIQUE(org, credential)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS server_keys_by_principal ON server_keys(org, principal);`
+CREATE INDEX IF NOT EXISTS server_keys_by_principal ON server_keys(org, principal);
+CREATE TABLE IF NOT EXISTS server_passkey_flags (
+	org TEXT NOT NULL,
+	id TEXT NOT NULL,
+	backup_eligible INTEGER NOT NULL CHECK(backup_eligible IN (0, 1)),
+	backed_up INTEGER NOT NULL CHECK(backed_up IN (0, 1)),
+	PRIMARY KEY(org, id),
+	FOREIGN KEY(org, id) REFERENCES server_keys(org, id) ON DELETE CASCADE
+) STRICT;`
