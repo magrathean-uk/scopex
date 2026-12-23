@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/http"
+	"time"
 
 	"github.com/magrathean-uk/scopex/internal/authz"
+	"github.com/magrathean-uk/scopex/internal/store"
 )
 
 const (
@@ -22,6 +25,9 @@ CREATE TABLE IF NOT EXISTS server_sessions (
 CREATE INDEX IF NOT EXISTS server_sessions_by_principal ON server_sessions(org, principal, created);
 CREATE INDEX IF NOT EXISTS server_sessions_by_expiry ON server_sessions(expires);`
 	maxSessionsPerPrincipal = 32
+	// recentSignInAge is how old a session may be for a change that would
+	// outlive a stolen one.
+	recentSignInAge = 15 * time.Minute
 )
 
 // Sessions are stored by the SHA-256 of their cookie secret so an organisation
@@ -30,8 +36,9 @@ func (s *Server) loadSession(ctx context.Context, key authz.Hash) (session, bool
 	var x session
 	var admin int
 	var stored []byte
-	err := s.state.QueryRowContext(ctx, `SELECT digest,org,principal,admin,csrf FROM server_sessions
-		WHERE digest=? AND expires>?`, key[:], s.now().Unix()).Scan(&stored, &x.org, &x.principal, &admin, &x.csrf)
+	var created int64
+	err := s.state.QueryRowContext(ctx, `SELECT digest,org,principal,admin,csrf,created FROM server_sessions
+		WHERE digest=? AND expires>?`, key[:], s.now().Unix()).Scan(&stored, &x.org, &x.principal, &admin, &x.csrf, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return session{}, false, nil
 	}
@@ -42,16 +49,44 @@ func (s *Server) loadSession(ctx context.Context, key authz.Hash) (session, bool
 		return session{}, false, nil
 	}
 	x.admin = admin == 1
+	x.created = time.Unix(created, 0).UTC()
 	return x, true, nil
 }
 
-func (s *Server) saveSession(ctx context.Context, key authz.Hash, x session, replaced *authz.Hash) error {
+// recentSignIn refuses a request whose session is gone or began more than 15
+// minutes ago. Call it with s.writes held: blockMember ends sessions under the
+// same lock, so a blocked member cannot finish a change that was under way.
+func (s *Server) recentSignIn(r *http.Request) error {
+	x, _, ok, err := s.currentSession(r)
+	switch {
+	case err != nil:
+		return err
+	case !ok:
+		return errForbidden
+	case s.now().Sub(x.created) > recentSignInAge:
+		return errSignInAgain
+	}
+	return nil
+}
+
+// saveSession records the member and the sign-in with the new session. It
+// refuses a blocked member.
+func (s *Server) saveSession(ctx context.Context, key authz.Hash, x session, label string, replaced *authz.Hash) error {
 	now := s.now()
 	admin := 0
 	if x.admin {
 		admin = 1
 	}
 	return transact(ctx, s.state, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `INSERT INTO server_members(org,principal,label,admin,last_login) VALUES (?,?,?,?,?)
+			ON CONFLICT(org,principal) DO UPDATE SET label=excluded.label,admin=excluded.admin,last_login=excluded.last_login
+			WHERE blocked=0`, x.org, x.principal, label, admin, now.Unix())
+		if err := affected(result, err); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return errBlocked
+			}
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM server_sessions WHERE expires<=?`, now.Unix()); err != nil {
 			return err
 		}
@@ -66,9 +101,11 @@ func (s *Server) saveSession(ctx context.Context, key authz.Hash, x session, rep
 			ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET ?)`, x.org, x.principal, maxSessionsPerPrincipal-1); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO server_sessions(digest,org,principal,admin,csrf,created,expires)
-			VALUES (?,?,?,?,?,?,?)`, key[:], x.org, x.principal, admin, x.csrf, now.Unix(), now.Add(sessionTTL).Unix())
-		return err
+		if _, err := tx.ExecContext(ctx, `INSERT INTO server_sessions(digest,org,principal,admin,csrf,created,expires)
+			VALUES (?,?,?,?,?,?,?)`, key[:], x.org, x.principal, admin, x.csrf, now.Unix(), now.Add(sessionTTL).Unix()); err != nil {
+			return err
+		}
+		return s.audit(ctx, tx, x.actor, "session.login", x.org)
 	})
 }
 

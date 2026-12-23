@@ -58,7 +58,7 @@ func (f *httpFixture) revoke(c cookieHeader, private ed25519.PrivateKey, keyID, 
 
 func (f *httpFixture) finishRevocation(c cookieHeader, private ed25519.PrivateKey, keyID, grantID string, options signOptionsResponse) {
 	f.t.Helper()
-	envelope, err := sig.Sign(keyID, private, options.Challenge)
+	envelope, err := sig.Sign(keyID, private, sig.PurposeRevocation, options.Challenge)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -141,8 +141,7 @@ func TestDraftLimitsPerKeyAndForTesters(t *testing.T) {
 	copyDraft(f.draftAs(first, alice.org), "first-", maxDraftsPerTester-1)
 
 	// A second account with the same key shares the limit.
-	second := decodeValue[testerHeader](t, expect(t, f.call(http.MethodPost, "/v1/testers",
-		grant.Tester{Name: "second account", PublicKey: private.Public().(ed25519.PublicKey)}, nil, nil), http.StatusCreated))
+	second := f.signUpWith("second account", private)
 	draft := draftData(t, alice.org, "")
 	expectCode(t, f.tester(second, http.MethodPost, "/v1/tester/drafts", draft), http.StatusTooManyRequests, "quota_exceeded")
 
@@ -153,6 +152,12 @@ func TestDraftLimitsPerKeyAndForTesters(t *testing.T) {
 	f.draftAs(third, alice.org)
 	expectCode(t, f.tester(third, http.MethodPost, "/v1/tester/drafts", draft), http.StatusTooManyRequests, "quota_exceeded")
 	expect(t, f.org(alice, http.MethodPost, "/v1/org/drafts", draftData(t, "", third.TesterID)), http.StatusCreated)
+
+	// The organisation stops when its queue is full.
+	fourth, _ := f.signup("fourth account")
+	copyDraft("first-1", "last-", maxDraftsPerOrg-1-f.count(`SELECT count(*) FROM server_drafts WHERE published=0`))
+	expect(t, f.org(alice, http.MethodPost, "/v1/org/drafts", draftData(t, "", fourth.TesterID)), http.StatusCreated)
+	expectCode(t, f.org(alice, http.MethodPost, "/v1/org/drafts", draftData(t, "", fourth.TesterID)), http.StatusTooManyRequests, "quota_exceeded")
 }
 
 func TestDiscardDraftAndWithdrawApproval(t *testing.T) {
@@ -470,20 +475,19 @@ func TestDeletedTesterToken(t *testing.T) {
 	expect(t, read(tester.issuedToken), http.StatusOK)
 }
 
-// Sign-up asks for no proof of the key. Someone who only knows a tester's
-// public key must not stop the organisation from drafting for that tester.
-func TestForeignDraftsDoNotBlockTheOrganisation(t *testing.T) {
+// The drafts that a tester made under a key must not stop the organisation from
+// drafting for that tester.
+func TestDraftsOfTheTesterDoNotBlockTheOrganisation(t *testing.T) {
 	f := newServer(t, nil, Options{})
 	alice := f.login("alice")
 	f.addSigner(alice, generateSigner(t), "")
 	genuine, private := f.signup("genuine tester")
 	f.invite(alice, genuine)
-	stranger := decodeValue[testerHeader](t, expect(t, f.call(http.MethodPost, "/v1/testers",
-		grant.Tester{Name: "stranger", PublicKey: private.Public().(ed25519.PublicKey)}, nil, nil), http.StatusCreated))
+	second := f.signUpWith("second account", private)
 	draft := draftData(t, alice.org, "")
 	for range maxDraftsPerTester {
-		expect(t, f.tester(stranger, http.MethodPost, "/v1/tester/drafts", draft), http.StatusCreated)
+		expect(t, f.tester(second, http.MethodPost, "/v1/tester/drafts", draft), http.StatusCreated)
 	}
-	expectCode(t, f.tester(stranger, http.MethodPost, "/v1/tester/drafts", draft), http.StatusTooManyRequests, "quota_exceeded")
+	expectCode(t, f.tester(second, http.MethodPost, "/v1/tester/drafts", draft), http.StatusTooManyRequests, "quota_exceeded")
 	expect(t, f.org(alice, http.MethodPost, "/v1/org/drafts", draftData(t, "", genuine.TesterID)), http.StatusCreated)
 }
