@@ -30,8 +30,10 @@ const (
 	// anonymousQuota bounds the live entries one client (IPv4 address or
 	// IPv6 /64) holds in any anonymous table.
 	anonymousQuota = 64
-	auditTimeout   = 3 * time.Second
-	timeFormat     = time.RFC3339Nano
+	// ceremonyQuota bounds the live ceremonies of one principal in each table.
+	ceremonyQuota = 8
+	auditTimeout  = 3 * time.Second
+	timeFormat    = time.RFC3339Nano
 )
 
 type Resolver interface {
@@ -64,7 +66,8 @@ type Server struct {
 	signupRate          *authz.Limiter
 	loginAEAD           cipher.AEAD
 	usedLogins          *authz.Expiring[struct{}]
-	ceremonies          *authz.Expiring[ceremony]
+	registrations       *authz.Expiring[ceremony] // passkey registration
+	ceremonies          *authz.Expiring[ceremony] // signing and revocation
 	nonces              *authz.Expiring[verify.TesterNonce]
 
 	anchoring *anchoring
@@ -137,10 +140,11 @@ func New(ctx context.Context, cfg Config, opts Options) (*Server, error) {
 		resolver: opts.Resolver, loginAEAD: loginAEAD, signer: signer, verifier: verifier, providers: providers, proxies: proxies,
 		webPolicy: sig.WebAuthnPolicy{RPID: cfg.RPID, Origins: []string{cfg.PublicOrigin}, RequireUserVerification: true},
 		inflight:  make(chan struct{}, 128), ipRate: authz.NewLimiter(cfg.IPPerMinute, 65536),
-		accountRate: authz.NewLimiter(cfg.AccountPerMinute, 65536),
-		signupRate:  authz.NewWindowLimiter(signupsPerHour, time.Hour, 65536),
-		usedLogins:  authz.NewExpiring[struct{}](65536),
-		ceremonies:  authz.NewExpiring[ceremony](8192), nonces: authz.NewExpiring[verify.TesterNonce](8192),
+		accountRate:   authz.NewLimiter(cfg.AccountPerMinute, 65536),
+		signupRate:    authz.NewWindowLimiter(signupsPerHour, time.Hour, 65536),
+		usedLogins:    authz.NewExpiring[struct{}](65536),
+		registrations: authz.NewExpiring[ceremony](8192), ceremonies: authz.NewExpiring[ceremony](8192),
+		nonces:  authz.NewExpiring[verify.TesterNonce](8192),
 		domains: make(map[string]store.Record),
 	}
 	if err := s.initialiseLog(ctx); err != nil {
@@ -189,6 +193,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /v1/org/testers/{fingerprint}", withoutBody(s.orgRoute(true, s.disallowTester)))
 	s.mux.HandleFunc("POST /v1/org/drafts", s.orgRoute(true, s.createDraft))
 	s.mux.HandleFunc("GET /v1/org/drafts", s.orgRoute(false, s.pendingDrafts))
+	s.mux.HandleFunc("DELETE /v1/org/drafts/{grant}", withoutBody(s.orgRoute(true, s.discardDraft)))
+	s.mux.HandleFunc("DELETE /v1/org/drafts/{grant}/approval", withoutBody(s.orgRoute(true, s.withdrawApproval)))
 	s.mux.HandleFunc("GET /v1/grants/{grant}", s.ownerRoute(false, s.readGrant))
 	s.mux.HandleFunc("GET /v1/grants/{grant}/bundle", s.ownerRoute(false, s.readBundle))
 	s.mux.HandleFunc("POST /v1/grants/{grant}/presenters", withoutBody(s.ownerRoute(true, s.createPresenter)))
@@ -220,6 +226,7 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	if err := s.state.PingContext(r.Context()); err != nil {
+		s.logFailure(r.Context(), "readiness check failed", err, "check", "state_database")
 		problem(w, r, http.StatusServiceUnavailable, "not_ready")
 		return
 	}
@@ -228,6 +235,11 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 		return err
 	})
 	if err != nil {
+		check := "log_head"
+		if errors.Is(err, store.ErrConflict) {
+			check = "log_head_mismatch"
+		}
+		s.logFailure(r.Context(), "readiness check failed", err, "check", check)
 		problem(w, r, http.StatusServiceUnavailable, "not_ready")
 		return
 	}

@@ -255,8 +255,11 @@ func TestOIDCOnboardingAndIsolation(t *testing.T) {
 	path, binder := f.startLogin("alice")
 	wrong := &http.Cookie{Name: loginCookie, Value: authz.Token()}
 	expect(t, f.call(http.MethodGet, path, nil, nil, wrong), http.StatusUnauthorized)
-	expect(t, f.call(http.MethodGet, path+"&state="+authz.Token(), nil, nil, binder), http.StatusUnauthorized)
-	expect(t, f.call(http.MethodGet, path, nil, nil, binder), http.StatusSeeOther)
+	for _, repeated := range []string{"&state=" + authz.Token(), "&code=other", "&error=a&error=b"} {
+		expect(t, f.call(http.MethodGet, path+repeated, nil, nil, binder), http.StatusUnauthorized)
+	}
+	// Providers may add response parameters at any time.
+	expect(t, f.call(http.MethodGet, path+"&later_addition=1", nil, nil, binder), http.StatusSeeOther)
 	expect(t, f.call(http.MethodGet, path, nil, nil, binder), http.StatusUnauthorized)
 	f.idp.mu.Lock()
 	exchanges := f.idp.exchanges

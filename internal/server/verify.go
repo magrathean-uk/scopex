@@ -70,12 +70,14 @@ func (s *Server) verifyGrant(w http.ResponseWriter, r *http.Request) {
 	presenter := len(input.Bundle) == 0
 	var supplied bundle.Bundle
 	if presenter {
-		a, err := s.validatePresenter(ctx, input.GrantID, input.PresenterToken)
-		if err != nil {
+		if err := s.validatePresenter(ctx, input.GrantID, input.PresenterToken); err != nil {
 			failed(w, r, err)
 			return
 		}
-		if !s.accountAllowed(w, r, a) {
+		// Somebody else holds the token: it has a budget of its own.
+		digest := authz.Digest(input.PresenterToken)
+		if !s.accountRate.Allow("presenter:"+encodeURL(digest[:]), s.now()) {
+			rateLimited(w, r)
 			return
 		}
 	} else {
@@ -122,18 +124,15 @@ func (s *Server) verifyGrant(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
-func (s *Server) validatePresenter(ctx context.Context, grantID, token string) (actor, error) {
+func (s *Server) validatePresenter(ctx context.Context, grantID, token string) error {
 	hash := authz.Digest(token)
-	var a actor
 	var stored []byte
-	err := s.state.QueryRowContext(ctx, `SELECT d.tester,d.org,p.digest FROM server_presenters AS p
-		JOIN server_drafts AS d ON p.grant_id=d.id
-		WHERE p.grant_id=? AND p.digest=? AND p.expires>?`, grantID, hash[:], s.now().Unix()).
-		Scan(&a.tester, &a.org, &stored)
+	err := s.state.QueryRowContext(ctx, `SELECT digest FROM server_presenters
+		WHERE grant_id=? AND digest=? AND expires>?`, grantID, hash[:], s.now().Unix()).Scan(&stored)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !authz.Equal(hash[:], stored)) {
-		return actor{}, store.ErrNotFound
+		return store.ErrNotFound
 	}
-	return a, err
+	return err
 }
 
 func (s *Server) createPresenter(w http.ResponseWriter, r *http.Request, a actor) {

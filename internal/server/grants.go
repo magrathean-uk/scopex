@@ -94,6 +94,10 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 		return nil, err
 	}
 	a.org = org
+	orgLimit := maxDraftsPerOrg
+	if a.tester != "" {
+		orgLimit = maxDraftsByTesters
+	}
 	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		if err := s.sweepDrafts(ctx, tx); err != nil {
 			return err
@@ -101,9 +105,11 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 		result, err := tx.ExecContext(ctx, `INSERT INTO server_drafts(id,org,tester,canonical,signers,expires,expires_at,created)
 			SELECT ?,?,?,?,?,?,?,?
 			WHERE (SELECT count(*) FROM server_drafts WHERE tester=? AND published=0)<?
+			AND (SELECT count(*) FROM server_drafts AS d JOIN server_testers AS t ON t.id=d.tester
+				WHERE d.org=? AND d.published=0 AND t.public_key=?)<?
 			AND (SELECT count(*) FROM server_drafts WHERE org=? AND published=0)<?`,
 			g.GrantID, org, testerID, body, required, g.NotAfter.Unix(), g.NotAfter.Format(timeFormat), s.now().Unix(),
-			testerID, maxDraftsPerTester, org, maxDraftsPerOrg)
+			testerID, maxDraftsPerTester, org, tester.PublicKey, maxDraftsPerTester, org, orgLimit)
 		if err := affected(result, err); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return errQuota
@@ -113,6 +119,70 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 		return s.audit(ctx, tx, a, "grant.draft.create", g.GrantID)
 	})
 	return body, err
+}
+
+// unissued finds a draft of the caller's organisation and refuses one that is
+// in the log. The caller holds s.writes.
+func (s *Server) unissued(ctx context.Context, a actor, id string) (draft, error) {
+	d, err := s.getDraft(ctx, id, a)
+	if err != nil {
+		return d, err
+	}
+	if _, err := s.getIssued(ctx, d.id, d.org); err == nil {
+		return d, store.ErrConflict
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return d, err
+	}
+	return d, nil
+}
+
+func (s *Server) discardDraft(w http.ResponseWriter, r *http.Request, a actor) {
+	ctx := r.Context()
+	s.writes.Lock()
+	defer s.writes.Unlock()
+	if err := s.requireSigner(ctx, a); err != nil {
+		failed(w, r, err)
+		return
+	}
+	d, err := s.unissued(ctx, a, r.PathValue("grant"))
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
+		if err := deleteDrafts(ctx, tx, `SELECT ?`, d.id); err != nil {
+			return err
+		}
+		return s.audit(ctx, tx, a, "grant.draft.discard", d.id)
+	})
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) withdrawApproval(w http.ResponseWriter, r *http.Request, a actor) {
+	ctx := r.Context()
+	s.writes.Lock()
+	defer s.writes.Unlock()
+	d, err := s.unissued(ctx, a, r.PathValue("grant"))
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, "DELETE FROM server_approvals WHERE grant_id=? AND principal=?", d.id, a.principal)
+		if err := affected(result, err); err != nil {
+			return err
+		}
+		return s.audit(ctx, tx, a, "grant.sign.withdraw", d.id)
+	})
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 type draftSummary struct {
@@ -237,7 +307,7 @@ func (s *Server) signOptions(w http.ResponseWriter, r *http.Request, a actor) {
 		failed(w, r, err)
 		return
 	}
-	owner, key, err := s.activeKey(ctx, a, input.KeyID)
+	owner, key, err := s.approvalKey(ctx, a, input.KeyID)
 	if err != nil {
 		failed(w, r, err)
 		return
@@ -399,7 +469,7 @@ func (s *Server) approve(r *http.Request, a actor, input signingRequest) (approv
 	if err != nil {
 		return result, err
 	}
-	owner, key, err := s.activeKey(ctx, a, input.Signature.KeyID)
+	owner, key, err := s.approvalKey(ctx, a, input.Signature.KeyID)
 	if err != nil {
 		return result, err
 	}
@@ -409,7 +479,10 @@ func (s *Server) approve(r *http.Request, a actor, input signingRequest) (approv
 	digest := canon.Sum(d.body)
 	if key.Entry.Alg == sig.WebAuthn {
 		c, err := s.takeCeremony(r, a, signGrant, input.Ceremony, d.id, key.Entry.KeyID)
-		if err != nil || c.challenge != digest {
+		if err != nil {
+			return result, err
+		}
+		if c.challenge != digest {
 			return result, errForbidden
 		}
 	} else if input.Ceremony != "" {
@@ -483,7 +556,8 @@ func (s *Server) recordPublication(ctx context.Context, a actor, grantID string)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditTimeout)
 	defer cancel()
 	err := transact(ctx, s.state, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, "UPDATE server_drafts SET published=1 WHERE id=?", grantID); err != nil {
+		result, err := tx.ExecContext(ctx, "UPDATE server_drafts SET published=1 WHERE id=?", grantID)
+		if err := affected(result, err); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM server_approvals WHERE grant_id=?", grantID); err != nil {
