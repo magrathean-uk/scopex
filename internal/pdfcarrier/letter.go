@@ -48,17 +48,18 @@ type block []letterLine
 // Page budget for the densest letter. Rows per page: 50, so 100 in all.
 //
 //	fields at their maxima, in the order printed:
-//	1+2+3+3+1+3+1+1+1+3+2+3+2 = 26
+//	1+2+3+3+1+3+1+1+1+3+2+3+10 = 34
 //	lists: each is a heading plus at most its budget (omission notice
-//	included): (1+12) + (1+14) + (1+12) = 41
+//	included): signers 1+12, targets 1+14, exclusions 1+12
 //	Verification section: heading 1 + paragraphs at most 15 (with a passkey
 //	signer) + URL at most 3 (190 characters at 70 per row) = 19
 //
-// 26 + 41 + 19 = 86 rows. Whole blocks move together, so page one can end
-// short by at most the largest block less one row: the first target block is
-// a heading plus at most its budget, 15 rows, so 14 rows. 86 + 14 = 100. If
-// the Verification section itself moves, it is alone on page two and fits.
+// Fields and signers take at most 34 + 13 = 47 rows, so they always fit on
+// page one and no page break comes before the targets. Page two then holds at
+// most targets, exclusions and the Verification section: 15 + 13 + 19 = 47
+// rows. Raising a limit is safe while both sums stay within 50.
 const (
+	notesRows        = 10
 	signersBudget    = 12
 	targetsBudget    = 14
 	exclusionsBudget = 12
@@ -154,9 +155,9 @@ func letter(b bundle.Bundle, verifyURL string) [][]letterLine {
 	}
 	notes := "None"
 	if strings.TrimSpace(g.Notes) != "" {
-		notes = "(free text by the tester) " + g.Notes
+		notes = "(free text from the grant) " + g.Notes
 	}
-	field("Notes         ", notes, 2)
+	field("Notes         ", notes, notesRows)
 
 	list("Signers and assurance", len(b.Keys), func(i int) string {
 		e := b.Keys[i].Enrolment.Entry

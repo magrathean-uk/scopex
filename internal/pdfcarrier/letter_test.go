@@ -206,7 +206,7 @@ func TestLetterDensestComposition(t *testing.T) {
 		}
 		b.Grant.Constraints.Flags = append(b.Grant.Constraints.Flags, b.Grant.Constraints.Flags...)
 		b.Grant.Constraints.BusinessHours = &grant.BusinessHours{Start: "09:00", End: "17:00", Timezone: strings.Repeat("Z", 100)}
-		b.Grant.Notes = long
+		b.Grant.Notes = strings.Repeat(long, 3)
 		// A revoked passkey gives the longest signer row and instructions.
 		key := b.Keys[0]
 		key.Enrolment.Entry.Alg = sig.WebAuthn
@@ -255,7 +255,7 @@ func TestLetterStatesLimitsOfTheCheck(t *testing.T) {
 	for _, want := range []string{
 		"Checkpoint 2026-12-05T12:00:00Z (UTC)", "younger than 24 hours", "ask the issuer for a fresh letter",
 		"Tester key SHA-256 " + base64.StdEncoding.EncodeToString(fingerprint[:]),
-		"Notes (free text by the tester) <fixture>",
+		"Notes (free text from the grant) <fixture>",
 		"--origin ORIGIN.", "a signer key that is revoked or only idp-member",
 	} {
 		if !strings.Contains(plain, want) {
@@ -272,13 +272,13 @@ func TestLetterStatesLimitsOfTheCheck(t *testing.T) {
 	b.Keys[0].Enrolment.Entry.Alg = sig.WebAuthn
 	b.Keys[0].Revocation = &bundle.EntryProof{Entry: b.Keys[0].Enrolment.Entry}
 	b.Keys[0].Revocation.Entry.RevokedAt = time.Date(2026, 12, 5, 11, 45, 0, 0, time.UTC)
-	b.Grant.Notes = strings.Repeat("call first ", 40)
+	b.Grant.Notes = strings.Repeat("call first ", 100)
 	b.Grant.Constraints.BusinessHours = &grant.BusinessHours{Start: "09:00", End: "17:00", Timezone: "Europe/London"}
 	rows := texts(letter(b, ""))
 	for i, row := range rows {
-		if strings.HasPrefix(row, "Notes ") && (!strings.Contains(rows[i+1], "Further detail in the attached bundle.") ||
-			strings.HasPrefix(rows[i+2], " ")) {
-			t.Errorf("long notes are not cut to two rows with a marker: %q", rows[i:i+3])
+		if strings.HasPrefix(row, "Notes ") && (!strings.Contains(rows[i+notesRows-1], "Further detail in the attached bundle.") ||
+			strings.HasPrefix(rows[i+notesRows], " ")) {
+			t.Errorf("long notes are not cut to %d rows with a marker: %q", notesRows, rows[i:i+notesRows+1])
 		}
 	}
 	changed := flat(b)
