@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -182,7 +181,10 @@ func TestLowDiskSpaceIsReported(t *testing.T) {
 	if got := f.app.storageWarnings(); got != nil {
 		t.Fatalf("warnings without a limit: %v", got)
 	}
-	f.app.cfg.MinFreeBytes = math.MaxInt64
+	f.stop()
+	if err := f.startWith(func(cfg *Config) { cfg.MinFreeBytes = 1 << 50 }); err != nil {
+		t.Fatal(err)
+	}
 	if got := f.app.storageWarnings(); !slices.Equal(got, []string{lowDiskSpaceWarning}) {
 		t.Fatalf("unexpected warnings %v", got)
 	}
