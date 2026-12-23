@@ -8,11 +8,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -177,9 +179,9 @@ func TestIDTokenValidationAndJWKSRotation(t *testing.T) {
 	}
 }
 
-type adminCheck func(context.Context, string, string, string) bool
+type adminCheck func(context.Context, string, string, string) (bool, error)
 
-func (fn adminCheck) IsAdministrator(ctx context.Context, token, subject, email string) bool {
+func (fn adminCheck) IsAdministrator(ctx context.Context, token, subject, email string) (bool, error) {
 	return fn(ctx, token, subject, email)
 }
 
@@ -205,14 +207,20 @@ func toClaims(t *testing.T, values map[string]any) claims {
 func TestGoogleWorkspaceAssurance(t *testing.T) {
 	checked := false
 	p := Provider{config: Config{Kind: "google", Issuer: "https://accounts.google.com"}, google: adminCheck(
-		func(_ context.Context, access, sub, email string) bool {
+		func(_ context.Context, access, sub, email string) (bool, error) {
 			checked = true
-			return access == "access" && sub == "123" && email == "admin@work.example"
+			return access == "access" && sub == "123" && email == "admin@work.example", nil
 		})}
 	verified := map[string]any{"sub": "123", "iss": "accounts.google.com", "hd": "work.example", "email": "admin@work.example", "email_verified": true}
 	got, err := p.organisation(t.Context(), toClaims(t, verified), "access", "")
 	if err != nil || got.Domain != "work.example" || got.Issuer != "https://accounts.google.com" || !got.Admin || !checked {
 		t.Fatalf("workspace admin rejected (%v)", err)
+	}
+	p.google = adminCheck(func(context.Context, string, string, string) (bool, error) {
+		return false, context.DeadlineExceeded
+	})
+	if _, err := p.organisation(t.Context(), toClaims(t, verified), "access", ""); !failedAt(err, Unavailable, "directory", 0) {
+		t.Fatalf("a failed administrator lookup gave %v", err)
 	}
 	if got, err := p.organisation(t.Context(), toClaims(t, verified), "", ""); err != nil || got.Admin {
 		t.Fatal("admin assurance without an attestation")
@@ -277,6 +285,35 @@ func TestEntraDomainAndAssurance(t *testing.T) {
 		return []string{"other.example"}, true, nil
 	})
 	check(values, "access", false, false)
+
+	// Every domain that Graph lists is reported, except those that no
+	// organisation can register.
+	listed := []string{"Students.example", "business.example", "tenant.onmicrosoft.com",
+		"tenant.mail.onmicrosoft.com", "outlook.com", "students.example", "not a domain"}
+	p.entra = graphCheck(func(context.Context, string, string) ([]string, bool, error) { return listed, true, nil })
+	domains := func(user, access string, want ...string) {
+		t.Helper()
+		fields := maps.Clone(values)
+		fields["upn"], fields["email"] = user, user
+		id, err := p.organisation(t.Context(), toClaims(t, fields), access, "")
+		if err != nil || !slices.Equal(id.Domains, want) || !strings.HasSuffix(user, "@"+id.Domain) {
+			t.Fatalf("%s: domain %q, domains %q, error %v", user, id.Domain, id.Domains, err)
+		}
+	}
+	domains("a@business.example", "access", "business.example", "students.example")
+	domains("a@students.example", "access", "students.example", "business.example")
+	domains("a@tenant.onmicrosoft.com", "access", "students.example", "business.example")
+	domains("a@business.example", "", "business.example")
+	domains("a@tenant.onmicrosoft.com", "")
+	listed = nil
+	for i := range 2 * maxDomains {
+		listed = append(listed, fmt.Sprintf("d%d.example", i))
+	}
+	listed = append(listed, "business.example")
+	id, err := p.organisation(t.Context(), toClaims(t, values), "access", "")
+	if err != nil || len(id.Domains) != maxDomains || id.Domains[0] != "business.example" {
+		t.Fatalf("%d domains, error %v", len(id.Domains), err)
+	}
 }
 
 func TestAuthorizationURLForEachProvider(t *testing.T) {
