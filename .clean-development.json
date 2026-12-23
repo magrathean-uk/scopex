@@ -11,8 +11,8 @@
   "lanes": {
     "test": {
       "host": "linux",
-      "cmd": "go vet ./... && go test -count=1 ./...",
-      "reason": "pure Go, no cgo; full suite"
+      "cmd": "go vet ./... && go test -count=1 ./... && (cd fuzz && go vet ./... && go test -count=1 ./...)",
+      "reason": "pure Go, no cgo; full suite, and the seed replay of the fuzz module"
     },
     "lint": {
       "host": "linux",

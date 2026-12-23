@@ -105,6 +105,9 @@ function explain(error, nothing) {
   if (error && error.name === "InvalidStateError") {
     return "This passkey is already registered. Use a different passkey.";
   }
+  if (error && error.name === "NotSupportedError") {
+    return "This authenticator offers no signature type that Scopex accepts (ES256 or EdDSA). Use another passkey or security key.";
+  }
   if (error && error.name === "SecurityError") {
     return "The browser refused the passkey request for this site address. Check you are on the correct address.";
   }

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"time"
 
+	//lint:ignore SA1019 Historical OpenTimestamps proofs use this operation; it protects nothing on its own.
 	"golang.org/x/crypto/ripemd160"
 	"golang.org/x/crypto/sha3"
 )

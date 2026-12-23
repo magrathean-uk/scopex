@@ -113,8 +113,9 @@ func outputSchema(targetCheck, summary bool) schema {
 			"index": schema{"type": "integer", "minimum": 0},
 			"basis": basis, "matched": boolean,
 		}, "index", "basis", "matched")),
-		"excluded_selectors":     array(selectorSchema(false)),
-		"organisation_assurance": enum("tenant", "domain-control", "qualified"),
+		"excluded_selectors": array(selectorSchema(false)),
+		"organisation_assurance": schema{"type": "string", "enum": []string{"tenant", "domain-control", "qualified"},
+			"description": "The log operator's statement about the organisation. Nothing here checks it."},
 		"signer_assurance": array(object(schema{
 			"key_id": text(128, ""), "level": enum("idp-admin", "idp-member", "domain-control"), "revoked_at": date,
 		}, "key_id", "level")),

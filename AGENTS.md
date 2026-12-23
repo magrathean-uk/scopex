@@ -47,7 +47,7 @@ CGO_ENABLED=0 go build -o bin/ ./cmd/... && GOOS=windows CGO_ENABLED=0 go build 
 for s in scripts/e2e.sh scripts/e2e-server.sh scripts/e2e-pdf-mcp.sh scripts/e2e-anchor.sh; do bash $s || exit 1; done
 ```
 
-`.clean-development.json` declares the same lint, test, build and end-to-end commands for automation. It does not declare the fuzz module, so run that one yourself.
+`.clean-development.json` declares the same commands for automation. Its test lane includes the fuzz module.
 
 ## What must stay true
 

@@ -89,7 +89,7 @@ func configure(args []string) (config, error) {
 	httpAddr := f.String("http", "", "loopback HTTP listen address, needs --http-token-file (default: use stdio)")
 	httpTokenPath := f.String("http-token-file", "", "private file with the bearer token that HTTP clients must send")
 	age := f.Duration("max-checkpoint-age", verify.DefaultMaxCheckpointAge, "maximum offline checkpoint age")
-	minimum := f.Int("minimum-signers", 1, "required number of distinct signers")
+	minimum := f.Int("minimum-signers", 1, "required number of distinct signer keys; it counts keys, not people")
 	strong := f.Bool("require-strong-signers", false, "require enough admin or domain-control signers")
 	rp := f.String("rp-id", "", "trusted WebAuthn relying party ID")
 	requireTester := f.Bool("require-tester", false, "deny unless the tester proves possession of the grant's tester key (default on when --server-url is set)")
