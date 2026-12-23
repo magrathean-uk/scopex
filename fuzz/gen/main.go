@@ -17,8 +17,8 @@ import (
 	"golang.org/x/mod/sumdb/note"
 
 	"github.com/magrathean-uk/scopex/fuzz/fixture"
-	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/evidence"
 	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/pdfcarrier"
 	"github.com/magrathean-uk/scopex/internal/sig"
@@ -174,17 +174,17 @@ func build(v variant) []byte {
 		panic(err)
 	}
 	defer os.RemoveAll(dir)
-	db, err := store.OpenSQLite(ctx, filepath.Join(dir, "gen.sqlite"))
+	db, err := store.OpenSQLite(ctx, filepath.Join(dir, "gen.sqlite"), store.Create)
 	if err != nil {
 		panic(err)
 	}
 	defer db.Close()
-	evidence := []byte("synthetic identity evidence")
+	identity := []byte("synthetic identity evidence")
 	org := tlog.Entry{Type: tlog.OrgRegister, OrgID: "example-org", Domains: []string{"example.test"},
-		Method: tlog.OIDCTenant, Level: tlog.Tenant, EvidenceDigest: canon.Sum(evidence)}
+		Method: tlog.OIDCTenant, Level: tlog.Tenant, EvidenceDigest: canon.Sum(identity)}
 	tester := seedKey(3)
 	g := grant.Grant{
-		V: 1, GrantID: "AAAAAAAAAAAAAAAAAAAAAAAAAA", OrgID: org.OrgID, OrgDomains: org.Domains,
+		V: grant.Version, LogOrigin: fixture.LogOrigin, GrantID: "AAAAAAAAAAAAAAAAAAAAAAAAAA", OrgID: org.OrgID, OrgDomains: org.Domains,
 		Tester: grant.Tester{Name: "Fixture Tester", PublicKey: tester[32:]},
 		Targets: []grant.Target{
 			{Selector: grant.Selector{Type: grant.Domain, Domain: "*.example.test"}, Basis: grant.OrgDomain},
@@ -208,7 +208,7 @@ func build(v variant) []byte {
 		panic(err)
 	}
 	if err := db.Update(ctx, func(w store.Writer) error {
-		if _, err := w.RegisterOrg(org, evidence); err != nil {
+		if _, err := w.RegisterOrg(org, identity); err != nil {
 			return err
 		}
 		var sigs []sig.Envelope
@@ -218,7 +218,7 @@ func build(v variant) []byte {
 			if _, err := w.AddKey(key); err != nil {
 				return err
 			}
-			e, err := sig.Sign(s.id, s.key, digest)
+			e, err := sig.Sign(s.id, s.key, sig.PurposeGrant, digest)
 			if err != nil {
 				return err
 			}
@@ -234,7 +234,7 @@ func build(v variant) []byte {
 			if err != nil {
 				return err
 			}
-			e, err := sig.Sign(s.id, s.key, revokeDigest)
+			e, err := sig.Sign(s.id, s.key, sig.PurposeRevocation, revokeDigest)
 			if err != nil {
 				return err
 			}
@@ -264,7 +264,7 @@ func build(v variant) []byte {
 	}); err != nil {
 		panic(fmt.Errorf("%s: %w", v.name, err))
 	}
-	b, err := bundle.Build(ctx, db, g.GrantID)
+	b, err := evidence.Build(ctx, db, g.GrantID)
 	if err != nil {
 		panic(err)
 	}

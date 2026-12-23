@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json/jsontext"
 	"math/big"
 	"net"
@@ -16,7 +15,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -26,7 +24,6 @@ import (
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/oidc"
 	"github.com/magrathean-uk/scopex/internal/sig"
-	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
 const (
@@ -309,53 +306,9 @@ func TestCurlFixture(t *testing.T) {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		<-ctx.Done()
-	case "revoke":
-		private := fixtureKey(t)
-		var options signOptionsResponse
-		readFixture(t, &options)
-		envelope, err := sig.Sign(os.Getenv("SCOPEX_FIXTURE_KEY_ID"), private, sig.PurposeRevocation, options.Challenge)
-		if err != nil {
-			t.Fatal(err)
-		}
-		writeFixture(t, signingRequest{Signature: envelope, Ceremony: options.CeremonyID})
-	case "tester-proof":
-		private := fixtureKey(t)
-		var data struct {
-			Nonce     []byte    `json:"nonce"`
-			ExpiresAt time.Time `json:"expires_at"`
-		}
-		readFixture(t, &data)
-		if len(data.Nonce) != len(verify.TesterNonce{}) {
-			t.Fatal("fixture nonce size")
-		}
-		body, err := os.ReadFile(os.Getenv("SCOPEX_FIXTURE_GRANT"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		proof := ed25519.Sign(private, verify.TesterMessage(verify.TesterNonce(data.Nonce),
-			os.Getenv("SCOPEX_FIXTURE_AUDIENCE"), canon.Sum(body), os.Getenv("SCOPEX_FIXTURE_TARGET")))
-		writeFixture(t, testerResponse{Nonce: data.Nonce, Signature: proof})
-	case "tester-signup":
-		private := fixtureKey(t)
-		var challenge signupChallenge
-		readFixture(t, &challenge)
-		writeFixture(t, challenge.answer("Synthetic Tester", private))
 	default:
 		t.Skip("only used by scripts/e2e-server.sh")
 	}
-}
-
-func fixtureKey(t *testing.T) ed25519.PrivateKey {
-	t.Helper()
-	raw, err := os.ReadFile(os.Getenv("SCOPEX_FIXTURE_KEY"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
-	if err != nil || len(key) != ed25519.PrivateKeySize {
-		t.Fatal("invalid synthetic key")
-	}
-	return ed25519.PrivateKey(key)
 }
 
 func readFixture(t *testing.T, dst any) {

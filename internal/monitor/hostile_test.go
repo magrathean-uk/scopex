@@ -468,7 +468,9 @@ func TestMonitorNamesFirstCoveringCheckpoint(t *testing.T) {
 			failed = true
 			return ErrDelivery
 		}
-		got = event
+		if event.Index == 1 {
+			got = event
+		}
 		return nil
 	})
 	if err := m.Poll(t.Context()); !errors.Is(err, ErrDelivery) {

@@ -19,8 +19,8 @@ func TestBitcoinExplorerAddress(t *testing.T) {
 	})
 	t.Cleanup(func() { http.DefaultTransport = original })
 	for _, test := range []struct{ configured, want string }{
-		{"", "https://mempool.space/api/block-height/358391"},
-		{"https://explorer.example.test/base", "https://explorer.example.test/base/block-height/358391"},
+		{"", "https://mempool.space/api/blocks/tip/height"},
+		{"https://explorer.example.test/base", "https://explorer.example.test/base/blocks/tip/height"},
 	} {
 		a, err := newAnchoring(&AnchoringConfig{
 			Calendars: []string{"https://calendar.example.test"}, BitcoinExplorer: test.configured,

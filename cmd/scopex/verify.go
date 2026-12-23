@@ -249,6 +249,19 @@ func (v *verifyFlags) policy(ctx context.Context, wire []byte) (verify.Policy, *
 		return policy, nil, none, err
 	}
 	if signer != nil {
+		// A revocation that no checkpoint covers cannot be shown. Say so here,
+		// or the verdict would only call the revocation unverified.
+		err := db.View(ctx, func(r store.Reader) error {
+			_, err := signer.CheckHead(r)
+			return err
+		})
+		if errors.Is(err, store.ErrNotFound) {
+			err = errors.New("the log in --db has no checkpoint; run 'scopex log checkpoint' first")
+		}
+		if err != nil {
+			db.Close()
+			return policy, nil, none, err
+		}
 		policy.RevocationStatus = evidence.Revocations{Store: db, Signer: signer, Now: time.Now}
 	} else {
 		live := dbRevocations{db}

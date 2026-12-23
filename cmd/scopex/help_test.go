@@ -127,7 +127,7 @@ func TestHelpKeyPhrases(t *testing.T) {
 		"bundle verify":    {"valid-with-warnings", "target-partially-excluded", "activity-not-authorised", "tester-unbound", "Default: 24 hours."},
 		"pdf verify":       {"valid-with-warnings", "Required."},
 		"monitor follow": {"index type organisation identity time", "RFC 3339", "normally UTC", "Quiet periods print nothing",
-			"Ctrl-C", "A wrapped line is still one event", "Default: 1 minute.", "Default: scopex-monitor.json."},
+			"Ctrl-C", "A wrapped line is still one event", "Default: 1 minute.", "Default: scopex-monitor-ID.json in the current"},
 		"org add":                {"Default: scopex.sqlite.", "Default: oidc-tenant."},
 		"pdf build":              {"'PDF built'", "BUNDLE, if given, must come first"},
 		"pdf extract":            {"'Bundle extracted'"},
