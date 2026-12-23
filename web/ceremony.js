@@ -39,9 +39,10 @@ class RequestError extends Error {
   }
 }
 
-// Makes invisible, direction-changing and control characters visible. The
+// Makes every invisible, direction-changing and control character and every
+// space but the ordinary one visible. The
 // result is for display only and must never be hashed or signed.
-const visible = (text) => text.replace(/[\p{Cf}\p{Zl}\p{Zp}\p{Cc}\p{Default_Ignorable_Code_Point}]/gu,
+const visible = (text) => text.replace(/(?! )[\p{Cf}\p{Z}\p{Cc}\p{Default_Ignorable_Code_Point}]/gu,
   (character) => "\\u{" + character.codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + "}");
 
 // Quotes free text as JSON does, so that its end is always clear.
@@ -186,6 +187,7 @@ async function passkeys() {
       reviewed = undefined;
       for (const id of ["targets", "exclusions", "tester", "terms"]) byID(id).replaceChildren();
       byID("asserted-warning").hidden = true;
+      byID("fingerprint").textContent = "";
       byID("grant").textContent = "";
       byID("grant-box").hidden = true;
     }
@@ -377,10 +379,11 @@ async function passkeys() {
 
   // The fingerprint has the form in which an organisation allows a tester's
   // key: padded base64 of the SHA-256 digest of the public key.
+  // It stands apart from and before the free text, which can imitate it.
   function showTester(g, fingerprint) {
+    byID("fingerprint").textContent = fingerprint;
     addLines("tester", [
       "Name (chosen by the tester, not checked): " + quoted(g.tester.name),
-      "Key fingerprint (SHA-256): " + fingerprint,
       "Contact (not checked): " + quoted(g.contact),
       "Notes (not checked): " + (g.notes ? quoted(g.notes) : "none")
     ]);

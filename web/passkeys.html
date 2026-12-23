@@ -36,12 +36,15 @@
         <p>An address exclusion does not apply to host names, even to one that resolves into it. The names must be excluded too.</p>
         <ul id="exclusions"></ul>
         <h3>Tester</h3>
-        <p>The tester chose the name. The contact and notes were written by whoever made the draft: the tester or a member of your organisation. None of these is checked. Compare the key fingerprint with the one you expect for this tester.</p>
+        <p>Key fingerprint (SHA-256) of the tester's key. This page calculated it. Compare it with the one you expect for this tester:</p>
+        <pre id="fingerprint"></pre>
+        <h3>Free text, not checked</h3>
+        <p>The tester chose the name. The contact and notes were written by whoever made the draft: the tester or a member of your organisation. A fingerprint in this text means nothing.</p>
         <ul id="tester"></ul>
         <h3>Terms</h3>
         <ul id="terms"></ul>
         <h3 id="grant-label">Exact grant text</h3>
-        <p>Invisible and direction-changing characters are shown as codes such as \u{202E}. Your signature covers the original characters.</p>
+        <p>Invisible and direction-changing characters and unusual spaces are shown as codes such as \u{202E}. Your signature covers the original characters.</p>
         <pre id="grant" aria-labelledby="grant-label" tabindex="0"></pre>
       </div>
     </section>

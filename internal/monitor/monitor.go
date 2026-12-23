@@ -281,6 +281,12 @@ func (m *Monitor) acceptLatest(ctx context.Context) error {
 			return m.contradiction("checkpoint rolled back", response.Checkpoint, head, nil)
 		}
 		proof, err := m.consistency(ctx, m.head.Size, head.Size)
+		if errors.Is(err, ErrCheck) {
+			// Withholding the proof must not look better than a wrong one. It
+			// proves no fork, so no conflict file blocks the next run.
+			return fmt.Errorf("%w: nothing links the signed checkpoint %s to the saved %s: %v; the checkpoint is %q",
+				ErrInconsistent, describe(head), describe(m.head), err, response.Checkpoint)
+		}
 		if err != nil {
 			return err
 		}

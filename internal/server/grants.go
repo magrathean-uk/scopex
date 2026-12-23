@@ -96,9 +96,11 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 		return nil, err
 	}
 	a.org = org
-	orgLimit := maxDraftsPerOrg
+	// Sign-up asks for no proof of the key, so drafts that others made under a
+	// tester's key must not stop the organisation from drafting for that tester.
+	keyLimit, orgLimit := maxDraftsPerOrg, maxDraftsPerOrg
 	if a.tester != "" {
-		orgLimit = maxDraftsByTesters
+		keyLimit, orgLimit = maxDraftsPerTester, maxDraftsByTesters
 	}
 	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		if err := s.sweepDrafts(ctx, tx); err != nil {
@@ -111,7 +113,7 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 				WHERE d.org=? AND d.published=0 AND t.public_key=?)<?
 			AND (SELECT count(*) FROM server_drafts WHERE org=? AND published=0)<?`,
 			g.GrantID, org, testerID, body, required, g.NotAfter.Unix(), g.NotAfter.Format(timeFormat), s.now().Unix(),
-			testerID, maxDraftsPerTester, org, tester.PublicKey, maxDraftsPerTester, org, orgLimit)
+			testerID, maxDraftsPerTester, org, tester.PublicKey, keyLimit, org, orgLimit)
 		if err := affected(result, err); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return errQuota

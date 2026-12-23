@@ -14,6 +14,7 @@
 - URL path exclusions are normalised conservatively but do not cover every server-specific alias (for example NTFS stream and short-name forms).
 - A URL exclusion covers one scheme and port. The same path on another port or over `http` instead of `https` is not excluded.
 - Address exclusions (`cidr`) do not apply to host names, even when a name resolves into the excluded range. Exclude the names too.
+- Tester sign-up asks for no proof of the private key. Someone who knows a tester's public key can sign up with it and use up that tester's 20 open drafts in an organisation that allows the key. The organisation can then draft for the tester itself, or discard the drafts.
 - Synced passkeys are accepted and not marked as such.
 - Authenticators that offer only RS256 cannot be enrolled.
 - On Windows, key files and databases get no owner-only protection; they keep the access rights of their folder.

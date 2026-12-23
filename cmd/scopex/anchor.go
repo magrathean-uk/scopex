@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"strings"
 	"time"
@@ -183,7 +184,9 @@ func (c *command) anchorVerify(ctx context.Context, args []string) (int, error) 
 	if *require == 0 && *headerPath == "" && *explorerURL == "" {
 		return 0, errors.New("configure a witness quorum or Bitcoin header source")
 	}
-	if *maxDelay < -1 || (*maxDelay != -1 && *headerPath == "" && *explorerURL == "") {
+	delaySet := false
+	f.Visit(func(set *flag.Flag) { delaySet = delaySet || set.Name == "max-delay" })
+	if delaySet && (*maxDelay < 0 || (*headerPath == "" && *explorerURL == "")) {
 		return 0, errors.New("--max-delay needs a time that is not negative, and a Bitcoin header source")
 	}
 	if len(*logKey) > 512 {
@@ -245,7 +248,7 @@ func (c *command) anchorVerify(ctx context.Context, args []string) (int, error) 
 		if delay < -blockTimeTolerance {
 			return 0, fmt.Errorf("the Bitcoin block is %s earlier than the checkpoint time", -delay)
 		}
-		if *maxDelay != -1 && delay > *maxDelay {
+		if delaySet && delay > *maxDelay {
 			return 0, fmt.Errorf("the Bitcoin block is %s later than the checkpoint time, more than --max-delay allows", delay)
 		}
 		report["bitcoin"], report["height"], report["time"] = "verified", result.Height, result.Time

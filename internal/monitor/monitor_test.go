@@ -759,3 +759,59 @@ func TestMonitorReadsLargestRegistration(t *testing.T) {
 		}
 	}
 }
+
+// An operator who rewrote history can refuse the proof instead of sending a
+// wrong one. The signed checkpoint that nothing links to the saved one is still
+// reported as inconsistent, and the next run is not blocked.
+func TestMonitorReportsWithheldConsistencyProof(t *testing.T) {
+	for name, answer := range map[string]http.HandlerFunc{
+		"refused":   http.NotFound,
+		"malformed": func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "{}") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			honest, _ := openTestLog(t)
+			forged, _ := openTestLog(t)
+			private, public := logKeys(t)
+			for log, orgs := range map[*store.SQLite][]string{honest: {"alpha", "beta"}, forged: {"alpha", "evil", "third"}} {
+				publish(t, log, private, baseTime, func(w store.Writer) error {
+					for _, org := range orgs {
+						if err := register(w, org); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
+			var active atomic.Pointer[store.SQLite]
+			active.Store(honest)
+			server := httptest.NewServer(publicLog(active.Load, public, func(w http.ResponseWriter, r *http.Request) bool {
+				if active.Load() != forged || r.URL.Path != "/v1/log/proofs/consistency" {
+					return false
+				}
+				answer(w, r)
+				return true
+			}))
+			defer server.Close()
+			cfg := Config{Server: server.URL, OrgID: "alpha", LogPublicKey: public, StatePath: filepath.Join(t.TempDir(), "state.json")}
+			m, err := Open(cfg, func(context.Context, Event) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			active.Store(forged)
+			err = m.Poll(t.Context())
+			if !errors.Is(err, ErrInconsistent) || !strings.Contains(err.Error(), "scopex") {
+				t.Fatalf("a withheld proof is not reported as inconsistent: %v", err)
+			}
+			if _, err := os.Lstat(cfg.StatePath + conflictSuffix); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a withheld proof left a conflict file: %v", err)
+			}
+			active.Store(honest)
+			if err := m.Poll(t.Context()); err != nil {
+				t.Fatalf("the next run is blocked: %v", err)
+			}
+		})
+	}
+}

@@ -469,3 +469,21 @@ func TestDeletedTesterToken(t *testing.T) {
 	expect(t, read(extra), http.StatusUnauthorized)
 	expect(t, read(tester.issuedToken), http.StatusOK)
 }
+
+// Sign-up asks for no proof of the key. Someone who only knows a tester's
+// public key must not stop the organisation from drafting for that tester.
+func TestForeignDraftsDoNotBlockTheOrganisation(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	alice := f.login("alice")
+	f.addSigner(alice, generateSigner(t), "")
+	genuine, private := f.signup("genuine tester")
+	f.invite(alice, genuine)
+	stranger := decodeValue[testerHeader](t, expect(t, f.call(http.MethodPost, "/v1/testers",
+		grant.Tester{Name: "stranger", PublicKey: private.Public().(ed25519.PublicKey)}, nil, nil), http.StatusCreated))
+	draft := draftData(t, alice.org, "")
+	for range maxDraftsPerTester {
+		expect(t, f.tester(stranger, http.MethodPost, "/v1/tester/drafts", draft), http.StatusCreated)
+	}
+	expectCode(t, f.tester(stranger, http.MethodPost, "/v1/tester/drafts", draft), http.StatusTooManyRequests, "quota_exceeded")
+	expect(t, f.org(alice, http.MethodPost, "/v1/org/drafts", draftData(t, "", genuine.TesterID)), http.StatusCreated)
+}
