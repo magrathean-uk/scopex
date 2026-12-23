@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/magrathean-uk/scopex/internal/anchor"
 	"github.com/magrathean-uk/scopex/internal/anchor/statefile"
+	"github.com/magrathean-uk/scopex/internal/cosign"
 )
 
 func main() {
@@ -90,7 +92,7 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	signer, err := anchor.NewWitnessSigner(*name, *algorithm, seed)
+	signer, err := cosign.NewSigner(*name, *algorithm, seed)
 	clear(seed)
 	if err != nil {
 		return err
@@ -109,6 +111,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	defer witness.Close()
+	witness.Logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
 	return serve(ctx, *listen, witness.Handler(), notes)
 }
 
@@ -116,7 +119,7 @@ func generate(name, algorithm, path string) error {
 	var seed [32]byte
 	defer clear(seed[:])
 	rand.Read(seed[:])
-	signer, err := anchor.NewWitnessSigner(name, algorithm, seed[:])
+	signer, err := cosign.NewSigner(name, algorithm, seed[:])
 	if err != nil {
 		return err
 	}

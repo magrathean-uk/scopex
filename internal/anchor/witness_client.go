@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 
+	"github.com/magrathean-uk/scopex/internal/cosign"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
@@ -37,7 +39,33 @@ type WitnessEndpoint struct {
 
 type witnessRemote struct {
 	submit string
-	key    witnessKey
+	key    cosign.Key
+}
+
+// Cosigning is what one round of asking the witnesses gave. It can hold both
+// verified evidence and failures, whether or not the quorum was met.
+type Cosigning struct {
+	Cosignatures [][]byte
+	Failures     []WitnessFailure
+}
+
+// WitnessFailure says why one witness did not cosign.
+type WitnessFailure struct {
+	Witness int // Position in the configuration, from 1.
+	Err     error
+}
+
+func (f WitnessFailure) Error() string { return fmt.Sprintf("witness %d: %v", f.Witness, f.Err) }
+func (f WitnessFailure) Unwrap() error { return f.Err }
+
+// LargerTreeError means that a witness says it has already cosigned a larger tree
+// of this log. If the log itself has no tree of that size, it was rolled back, and
+// must not sign anything until that is resolved. The size is the witness's word
+// alone: a log signature does not come with it.
+type LargerTreeError struct{ Size int64 }
+
+func (e *LargerTreeError) Error() string {
+	return fmt.Sprintf("the witness has already seen a larger tree, of size %d", e.Size)
 }
 
 // WitnessClient collects C2SP signature lines in configuration order. It does
@@ -55,14 +83,14 @@ type WitnessClient struct {
 var _ tlog.Augmenter = (*WitnessClient)(nil)
 
 func NewWitnessClient(endpoints []WitnessEndpoint, require int, prove ConsistencySource) (*WitnessClient, error) {
-	if prove == nil || len(endpoints) == 0 || len(endpoints) > maxWitnesses || require < 1 {
+	if prove == nil || len(endpoints) == 0 || len(endpoints) > cosign.MaxWitnesses || require < 1 {
 		return nil, errors.New("witness client requires endpoints, a positive quorum and a proof source")
 	}
-	policy := WitnessPolicy{Require: require}
+	policy := cosign.Policy{Require: require}
 	for _, witness := range endpoints {
 		policy.Keys = append(policy.Keys, witness.VerifierKey)
 	}
-	keys, err := policy.keys()
+	keys, err := policy.ParseKeys()
 	if err != nil {
 		return nil, err
 	}
@@ -72,9 +100,9 @@ func NewWitnessClient(endpoints []WitnessEndpoint, require int, prove Consistenc
 		if err != nil {
 			return nil, err
 		}
-		// The verifier key has already been validated by policy.keys.
-		key, _ := parseWitnessKey(witness.VerifierKey)
-		remotes = append(remotes, witnessRemote{u.JoinPath("add-checkpoint").String(), keys[key.keyIdentity]})
+		// The verifier key has already been validated by ParseKeys.
+		key, _ := cosign.ParseKey(witness.VerifierKey)
+		remotes = append(remotes, witnessRemote{u.JoinPath("add-checkpoint").String(), keys[key.KeyIdentity]})
 	}
 	return &WitnessClient{remotes: remotes, require: require, prove: prove}, nil
 }
@@ -82,14 +110,20 @@ func NewWitnessClient(endpoints []WitnessEndpoint, require int, prove Consistenc
 // Augment implements tlog.Augmenter. Verified partial evidence is returned
 // alongside an error if the quorum is unavailable.
 func (w *WitnessClient) Augment(ctx context.Context, signed []byte) (tlog.Extras, error) {
-	cp, err := parseCheckpoint(signed)
+	collected, err := w.collect(ctx, signed, nil)
+	return tlog.Extras{Cosignatures: collected.Cosignatures}, err
+}
+
+// collect asks the witnesses whose valid cosignature is not among held.
+func (w *WitnessClient) collect(ctx context.Context, signed []byte, held [][]byte) (Cosigning, error) {
+	cp, err := cosign.ParseCheckpoint(signed)
 	if err != nil {
-		return tlog.Extras{}, err
+		return Cosigning{}, err
 	}
 	if cp.Size == 0 {
 		// The canonical root is also checked by each witness.
 		if err := tlog.VerifyConsistency(emptyHead(cp.Origin), cp.Head, tlog.ConsistencyProof{}); err != nil {
-			return tlog.Extras{}, err
+			return Cosigning{}, err
 		}
 	}
 	type response struct {
@@ -98,43 +132,65 @@ func (w *WitnessClient) Augment(ctx context.Context, signed []byte) (tlog.Extras
 		err   error
 	}
 	responses := make(chan response, len(w.remotes))
+	lines := make([][]byte, len(w.remotes))
+	waiting := 0
 	for i, remote := range w.remotes {
+		if lines[i] = heldLine(remote.key, cp, held); lines[i] != nil {
+			continue
+		}
+		waiting++
 		go func() {
 			line, err := w.submit(ctx, cp, remote)
 			responses <- response{i, line, err}
 		}()
 	}
-	lines := make([][]byte, len(w.remotes))
-	var failures []error
-	for range w.remotes {
+	var result Cosigning
+	for range waiting {
 		select {
 		case res := <-responses:
 			lines[res.index] = res.line
 			if res.err != nil {
-				failures = append(failures, fmt.Errorf("witness %d: %w", res.index+1, res.err))
+				result.Failures = append(result.Failures, WitnessFailure{res.index + 1, res.err})
 			}
 		case <-ctx.Done():
-			return tlog.Extras{}, ctx.Err()
+			return Cosigning{}, ctx.Err()
 		}
 	}
-	var extras tlog.Extras
+	slices.SortFunc(result.Failures, func(a, b WitnessFailure) int { return a.Witness - b.Witness })
 	for _, line := range lines {
 		if len(line) != 0 {
-			extras.Cosignatures = append(extras.Cosignatures, line)
+			result.Cosignatures = append(result.Cosignatures, line)
 		}
 	}
-	if len(extras.Cosignatures) < w.require {
-		return extras, errors.Join(append([]error{errors.New("witness quorum not met")}, failures...)...)
+	if len(result.Cosignatures) < w.require {
+		failures := []error{errors.New("witness quorum not met")}
+		for _, failure := range result.Failures {
+			failures = append(failures, failure)
+		}
+		return result, errors.Join(failures...)
 	}
 	if w.Report != nil {
-		for _, failure := range failures {
+		for _, failure := range result.Failures {
 			w.Report(failure)
 		}
 	}
-	return extras, nil
+	return result, nil
 }
 
-func (w *WitnessClient) submit(ctx context.Context, cp checkpoint, remote witnessRemote) ([]byte, error) {
+func heldLine(key cosign.Key, cp cosign.Checkpoint, held [][]byte) []byte {
+	for _, wire := range held {
+		lines, err := cosign.ParseSignatureLines(wire)
+		if err != nil || len(lines) != 1 {
+			continue
+		}
+		if _, ok := key.Verify(cp, lines[0]); ok {
+			return wire
+		}
+	}
+	return nil
+}
+
+func (w *WitnessClient) submit(ctx context.Context, cp cosign.Checkpoint, remote witnessRemote) ([]byte, error) {
 	var from int64
 	// One conflict is normal after a restart. The additional attempt tolerates
 	// a concurrent publisher advancing the remote between requests.
@@ -156,33 +212,36 @@ func (w *WitnessClient) submit(ctx context.Context, cp checkpoint, remote witnes
 			body = append(body, '\n')
 		}
 		body = append(body, '\n')
-		body = append(body, cp.signed...)
+		body = append(body, cp.Signed...)
 		data, status, headers, err := httpRequest(ctx, http.MethodPost, remote.submit,
-			body, "text/plain", "text/plain; charset=utf-8", maxWitnessNote)
+			body, "text/plain", "text/plain; charset=utf-8", cosign.MaxNote)
 		if err != nil {
 			return nil, err
 		}
 		switch status {
 		case http.StatusOK:
-			lines, err := parseSignatureLines(data)
+			lines, err := cosign.ParseSignatureLines(data)
 			if err != nil {
 				return nil, err
 			}
 			for _, line := range lines {
-				if line.keyIdentity == remote.key.keyIdentity {
-					if !verifyLine(remote.key, cp, line) {
+				if line.KeyIdentity == remote.key.KeyIdentity {
+					if _, ok := remote.key.Verify(cp, line); !ok {
 						return nil, errors.New("witness response signature is invalid")
 					}
-					return []byte(line.wire), nil
+					return []byte(line.Wire), nil
 				}
 			}
 			return nil, errors.New("witness response lacks the configured signature")
 		case http.StatusConflict:
 			media, _, _ := mime.ParseMediaType(headers.Get("Content-Type"))
 			size, ended := strings.CutSuffix(string(data), "\n")
-			next, err := parseSize(size)
-			if media != witnessSizeMedia || !ended || err != nil || next <= from || next > cp.Size {
+			next, err := cosign.ParseSize(size)
+			if media != witnessSizeMedia || !ended || err != nil || next <= from {
 				return nil, errors.New("witness returned an incompatible checkpoint size")
+			}
+			if next > cp.Size {
+				return nil, &LargerTreeError{next}
 			}
 			from = next
 		default:

@@ -9,12 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/mod/sumdb/note"
-
 	"github.com/magrathean-uk/scopex/internal/anchor"
 	"github.com/magrathean-uk/scopex/internal/anchor/statefile"
 	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/cosign"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
@@ -52,16 +51,18 @@ func (c *command) anchorWitness(ctx context.Context, args []string) (int, error)
 	if err != nil {
 		return 0, err
 	}
-	client.Report = func(err error) { fmt.Fprintln(c.err, err) }
 	cp, err := anchoringCheckpoint(ctx, s, *size)
 	if err != nil {
 		return 0, err
 	}
-	extras, err := anchor.AttachCosignatures(ctx, s, cp, client)
+	collected, err := anchor.AttachCosignatures(ctx, s, cp, client)
 	if err != nil {
 		return 0, err
 	}
-	count := len(extras.Cosignatures)
+	for _, failure := range collected.Failures {
+		fmt.Fprintln(c.err, failure)
+	}
+	count := len(collected.Cosignatures)
 	return 0, c.output(map[string]int{"cosignatures": count}, fmt.Sprintf("%d witness cosignature(s) attached", count))
 }
 
@@ -85,6 +86,7 @@ func (c *command) anchorTimestamp(ctx context.Context, args []string) (int, erro
 	db := f.String("db", localDatabase, descDBExisting)
 	progress := f.String("progress", "", "Anchor progress `file`. Default: the database path plus .anchor-state.json.")
 	explorerURL := f.String("explorer", "", "Trusted Esplora-compatible Bitcoin API base `URL`.")
+	confirmations := f.Uint("confirmations", anchor.DefaultConfirmations, descConfirmations)
 	follow := f.Bool("follow", false, "Keep timestamping new checkpoints until interrupted.")
 	interval := f.Duration("interval", time.Hour, "Time to wait after a successful anchor. Default: 1 hour.")
 	retry := f.Duration("retry", time.Minute, "Initial retry delay. Default: 1 minute.")
@@ -95,7 +97,7 @@ func (c *command) anchorTimestamp(ctx context.Context, args []string) (int, erro
 	if err := c.parse(f, args); err != nil {
 		return 0, err
 	}
-	headers, err := anchor.NewExplorerHeaders(*explorerURL)
+	headers, err := explorerHeaders(*explorerURL, *confirmations)
 	if err != nil {
 		return 0, err
 	}
@@ -139,6 +141,20 @@ func (c *command) anchorTimestamp(ctx context.Context, args []string) (int, erro
 	return 0, c.output(map[string]string{"status": "confirmed"}, "Bitcoin timestamp proof verified and stored")
 }
 
+const descConfirmations = "Least `number` of blocks on the explorer's chain from the attested one on, counting it. Default: 6."
+
+func explorerHeaders(base string, confirmations uint) (*anchor.ExplorerHeaders, error) {
+	if confirmations < 1 || confirmations > 1000 {
+		return nil, errors.New("--confirmations must be between 1 and 1000")
+	}
+	headers, err := anchor.NewExplorerHeaders(base)
+	if err != nil {
+		return nil, err
+	}
+	headers.Confirmations = uint32(confirmations)
+	return headers, nil
+}
+
 type localHeader struct {
 	height uint32
 	value  anchor.BitcoinHeader
@@ -146,13 +162,76 @@ type localHeader struct {
 
 func (h localHeader) Header(_ context.Context, height uint32) (anchor.BitcoinHeader, error) {
 	if h.height != height {
-		return anchor.BitcoinHeader{}, errors.New("no supplied header for this height")
+		return anchor.BitcoinHeader{}, fmt.Errorf("the proof names block %d, but the supplied header is for block %d", height, h.height)
 	}
 	return h.value, nil
 }
 
-// blockTimeTolerance is how far Bitcoin allows a block time to be from real time.
-const blockTimeTolerance = 2 * time.Hour
+const (
+	// blockTimeTolerance is how far Bitcoin allows a block time to be from real time.
+	blockTimeTolerance = 2 * time.Hour
+	// witnessClockTolerance is how far a witness's clock may be ahead of this one.
+	witnessClockTolerance = 5 * time.Minute
+)
+
+// errEvidence means that the evidence was read and is not valid. Every other
+// error of anchor verify means that the check could not run.
+var errEvidence = errors.New("invalid evidence")
+
+// anchorReport collects what anchor verify found, for text and JSON.
+type anchorReport struct {
+	Status         string               `json:"status"`
+	Reason         string               `json:"reason,omitempty"`
+	LogSignature   string               `json:"log_signature"`
+	CheckpointTime time.Time            `json:"checkpoint_time,omitzero"`
+	Witnesses      string               `json:"witnesses"`
+	WitnessCount   int                  `json:"witness_count,omitempty"`
+	WitnessTime    time.Time            `json:"witness_time,omitzero"`
+	Cosignatures   []cosign.Cosignature `json:"witness_cosignatures,omitempty"`
+	Bitcoin        string               `json:"bitcoin"`
+	Height         *uint32              `json:"height,omitempty"`
+	Time           time.Time            `json:"time,omitzero"`
+	DelaySeconds   *int64               `json:"delay_seconds,omitempty"`
+	Grant          string               `json:"grant"`
+}
+
+const (
+	checkPassed = "verified"
+	checkFailed = "failed"
+	notChecked  = "not checked"
+	grantNote   = "not checked, use 'scopex bundle verify'"
+)
+
+func (r anchorReport) text() string {
+	var b strings.Builder
+	switch {
+	case r.Status != checkPassed:
+		fmt.Fprintf(&b, "%s\nreason: %s\n", r.Status, r.Reason)
+	case r.Height != nil:
+		fmt.Fprintf(&b, "Bitcoin timestamp verified at height %d (%s)\n", *r.Height, r.Time.Format(time.RFC3339))
+	default:
+		b.WriteString("witness quorum verified\n")
+	}
+	fmt.Fprintf(&b, "log signature: %s\n", r.LogSignature)
+	if r.WitnessCount > 0 {
+		fmt.Fprintf(&b, "witnesses: %d %s, the quorum at %s\n", r.WitnessCount, r.Witnesses, r.WitnessTime.Format(time.RFC3339))
+		for _, signed := range r.Cosignatures {
+			fmt.Fprintf(&b, "  %s at %s\n", signed.Witness, signed.Time.Format(time.RFC3339))
+		}
+	} else {
+		fmt.Fprintf(&b, "witnesses: %s\n", r.Witnesses)
+	}
+	if r.Height != nil {
+		fmt.Fprintf(&b, "Bitcoin: %s, height %d at %s, delay %s\n", r.Bitcoin, *r.Height, r.Time.Format(time.RFC3339),
+			time.Duration(*r.DelaySeconds)*time.Second)
+	} else {
+		fmt.Fprintf(&b, "Bitcoin: %s\n", r.Bitcoin)
+	}
+	if !r.CheckpointTime.IsZero() {
+		fmt.Fprintf(&b, "checkpoint time: %s\n", r.CheckpointTime.Format(time.RFC3339))
+	}
+	return b.String() + "grant: " + r.Grant
+}
 
 func (c *command) anchorVerify(ctx context.Context, args []string) (int, error) {
 	f := flags("anchor verify")
@@ -162,15 +241,22 @@ func (c *command) anchorVerify(ctx context.Context, args []string) (int, error) 
 	logKey := f.String("log-public-key", "", descPinnedKey)
 	origin := f.String("origin", "", descPinnedOrig)
 	require := f.Int("require", 0, "Number of witnesses that must cosign. Default: every -witness-key given; with none, witnesses are not checked.")
+	maxWitnessAge := f.Duration("max-witness-age", -1, "Longest accepted `time` since the witness quorum cosigned, such as 24h, by the witnesses' own clocks. Needs -witness-key. Default: no limit.")
 	height := f.Int64("height", -1, "Bitcoin block `number` of the -header. Needed with -header, otherwise not allowed.")
 	headerPath := f.String("header", "", "Trusted raw Bitcoin header `file`, in hex. Needs -height.")
 	explorerURL := f.String("explorer", "", "Trusted Esplora-compatible API base `URL`, instead of -header. Default: none.")
+	confirmations := f.Uint("confirmations", anchor.DefaultConfirmations, descConfirmations+" Only with -explorer.")
 	maxDelay := f.Duration("max-delay", -1, "Longest accepted `time` from the checkpoint to the Bitcoin block, such as 24h. Needs -header or -explorer. Default: no limit.")
 	var keys stringsFlag
 	f.Var(&keys, "witness-key", "Trusted C2SP witness verifier `key`. Repeatable.")
 	if err := c.parse(f, args); err != nil {
 		return 0, err
 	}
+	if err := refuseEmpty(f, ""); err != nil {
+		return 0, err
+	}
+	set := make(map[string]bool)
+	f.Visit(func(given *flag.Flag) { set[given.Name] = true })
 	if (*db == "") == (*bundlePath == "") || (*bundlePath != "" && *size != -1) {
 		return 0, errors.New("use --bundle or --db (and optional --size)")
 	}
@@ -178,88 +264,120 @@ func (c *command) anchorVerify(ctx context.Context, args []string) (int, error) 
 		(*headerPath != "" && *explorerURL != "") {
 		return 0, errors.New("supply a header with its Bitcoin height, or an explorer URL")
 	}
-	if *require == 0 && len(keys) != 0 {
-		*require = len(keys)
+	if set["confirmations"] && *explorerURL == "" {
+		return 0, errors.New("--confirmations needs --explorer")
 	}
-	if *require == 0 && *headerPath == "" && *explorerURL == "" {
+	if len(keys) == 0 && *require == 0 && *headerPath == "" && *explorerURL == "" {
 		return 0, errors.New("configure a witness quorum or Bitcoin header source")
 	}
-	delaySet := false
-	f.Visit(func(set *flag.Flag) { delaySet = delaySet || set.Name == "max-delay" })
-	if delaySet && (*maxDelay < 0 || (*headerPath == "" && *explorerURL == "")) {
+	if set["max-delay"] && (*maxDelay < 0 || (*headerPath == "" && *explorerURL == "")) {
 		return 0, errors.New("--max-delay needs a time that is not negative, and a Bitcoin header source")
 	}
-	if len(*logKey) > 512 {
-		return 0, errors.New("invalid pinned log key")
+	if set["max-witness-age"] && (*maxWitnessAge < 0 || len(keys) == 0) {
+		return 0, errors.New("--max-witness-age needs a time that is not negative, and at least one --witness-key")
 	}
-	verifier, err := note.NewVerifier(*logKey)
-	if err != nil {
-		return 0, errors.New("invalid pinned log key")
-	}
-	if *origin == "" {
-		*origin = verifier.Name()
-	}
-	cp, err := loadAnchoringEvidence(ctx, *bundlePath, *db, *size)
+	verifier, err := anchor.ParseLogKey(*logKey)
 	if err != nil {
 		return 0, err
 	}
-	head, err := tlog.VerifyCheckpoint(cp.Signed, *origin, *logKey)
-	if err != nil {
-		return 0, err
+	if *origin != "" && *origin != verifier.Name() {
+		return 0, errors.New("--origin differs from the name of the log public key")
 	}
-	const notChecked = "not checked"
-	const grantNote = "not checked, use 'scopex bundle verify'"
-	report := map[string]any{"log_signature": "verified", "witnesses": notChecked, "bitcoin": notChecked,
-		"checkpoint_time": head.Time, "grant": grantNote}
-	witnesses, bitcoin := notChecked, notChecked
-	if *require != 0 {
-		count, err := (anchor.WitnessPolicy{Require: *require, Keys: keys}).Count(cp.Signed, cp.Extras.Cosignatures)
-		if err != nil {
+	var policy *cosign.Policy
+	if len(keys) != 0 || *require != 0 {
+		policy = &cosign.Policy{Keys: keys, Require: *require}
+		if _, err := policy.ParseKeys(); err != nil {
 			return 0, err
 		}
-		report["witnesses"], report["witness_count"] = "verified", count
-		witnesses = fmt.Sprintf("%d verified", count)
 	}
-	var headers anchor.HeaderSource
-	switch {
-	case *headerPath != "":
-		raw, err := statefile.Read(*headerPath, 176)
+	headers, err := headerSource(*headerPath, *height, *explorerURL, *confirmations)
+	if err != nil {
+		return 0, err
+	}
+
+	report := anchorReport{Status: checkPassed, LogSignature: notChecked, Witnesses: notChecked, Bitcoin: notChecked, Grant: grantNote}
+	// fail ends with a result. A nil check means that no check got as far as running.
+	fail := func(check *string, reason error) (int, error) {
+		outcome := checkFailed
+		report.Status, report.Reason = "invalid", reason.Error()
+		if errors.Is(reason, anchor.ErrTimestampPending) {
+			report.Status, outcome = "pending", "pending"
+		}
+		if check != nil {
+			*check = outcome
+		}
+		return 1, c.output(report, report.text())
+	}
+	cp, err := loadAnchoringEvidence(ctx, *bundlePath, *db, *size)
+	if errors.Is(err, errEvidence) {
+		return fail(nil, err)
+	}
+	if err != nil {
+		return 0, err
+	}
+	head, err := tlog.VerifyCheckpoint(cp.Signed, verifier.Name(), *logKey)
+	if err != nil {
+		return fail(&report.LogSignature, err)
+	}
+	report.LogSignature, report.CheckpointTime = checkPassed, head.Time
+	if policy != nil {
+		cosigned, err := policy.Verify(cp.Signed, cp.Extras.Cosignatures)
 		if err != nil {
+			return fail(&report.Witnesses, err)
+		}
+		report.Witnesses, report.WitnessCount = checkPassed, len(cosigned)
+		report.Cosignatures, report.WitnessTime = cosigned, policy.QuorumTime(cosigned)
+		age := time.Since(report.WitnessTime).Round(time.Second)
+		switch {
+		case !set["max-witness-age"]:
+		case age > *maxWitnessAge:
+			return fail(&report.Witnesses, fmt.Errorf("the witness quorum cosigned %s ago, more than --max-witness-age allows", age))
+		case age < -witnessClockTolerance:
+			return fail(&report.Witnesses, fmt.Errorf("the witness quorum cosigned %s in the future", -age))
+		}
+	}
+	if headers != nil {
+		if len(cp.Extras.TimestampProof) == 0 {
+			return fail(&report.Bitcoin, errors.New("the checkpoint carries no timestamp proof"))
+		}
+		result, err := anchor.VerifyTimestamp(ctx, cp.Extras.TimestampProof, canon.Sum(cp.Signed), headers)
+		switch {
+		case err == nil:
+		case ctx.Err() != nil || errors.Is(err, anchor.ErrHeaderSource) || errors.Is(err, context.DeadlineExceeded):
 			return 0, err
+		default:
+			return fail(&report.Bitcoin, err)
+		}
+		delay := result.Time.Sub(head.Time)
+		seconds := int64(delay / time.Second)
+		report.Bitcoin, report.Height, report.Time, report.DelaySeconds = checkPassed, &result.Height, result.Time, &seconds
+		if delay < -blockTimeTolerance {
+			return fail(&report.Bitcoin, fmt.Errorf("the Bitcoin block is %s earlier than the checkpoint time", -delay))
+		}
+		if set["max-delay"] && delay > *maxDelay {
+			return fail(&report.Bitcoin, fmt.Errorf("the Bitcoin block is %s later than the checkpoint time, more than --max-delay allows", delay))
+		}
+	}
+	return 0, c.output(report, report.text())
+}
+
+// headerSource returns nil if neither a header nor an explorer is given.
+func headerSource(path string, height int64, explorerURL string, confirmations uint) (anchor.HeaderSource, error) {
+	switch {
+	case path != "":
+		raw, err := statefile.Read(path, 176)
+		if err != nil {
+			return nil, err
 		}
 		header, err := hex.DecodeString(strings.TrimSpace(string(raw)))
 		if err != nil || len(header) != len(anchor.BitcoinHeader{}) {
-			return 0, errors.New("invalid offline Bitcoin header")
+			return nil, errors.New("invalid offline Bitcoin header")
 		}
-		headers = localHeader{uint32(*height), anchor.BitcoinHeader(header)}
-	case *explorerURL != "":
-		headers, err = anchor.NewExplorerHeaders(*explorerURL)
-		if err != nil {
-			return 0, err
-		}
+		return localHeader{uint32(height), anchor.BitcoinHeader(header)}, nil
+	case explorerURL != "":
+		return explorerHeaders(explorerURL, confirmations)
 	}
-	outcome := "witness quorum verified"
-	if headers != nil {
-		result, err := anchor.VerifyTimestamp(ctx, cp.Extras.TimestampProof, canon.Sum(cp.Signed), headers)
-		if err != nil {
-			return 0, err
-		}
-		delay := result.Time.Sub(head.Time)
-		if delay < -blockTimeTolerance {
-			return 0, fmt.Errorf("the Bitcoin block is %s earlier than the checkpoint time", -delay)
-		}
-		if delaySet && delay > *maxDelay {
-			return 0, fmt.Errorf("the Bitcoin block is %s later than the checkpoint time, more than --max-delay allows", delay)
-		}
-		report["bitcoin"], report["height"], report["time"] = "verified", result.Height, result.Time
-		report["delay_seconds"] = int64(delay / time.Second)
-		outcome = fmt.Sprintf("Bitcoin timestamp verified at height %d (%s)", result.Height, result.Time.Format(time.RFC3339))
-		bitcoin = fmt.Sprintf("height %d at %s, delay %s", result.Height, result.Time.Format(time.RFC3339), delay)
-	} else {
-		report["status"] = "verified"
-	}
-	return 0, c.output(report, fmt.Sprintf("%s\nlog signature: verified\nwitnesses: %s\nBitcoin: %s\ncheckpoint time: %s\ngrant: %s",
-		outcome, witnesses, bitcoin, head.Time.Format(time.RFC3339), grantNote))
+	return nil, nil
 }
 
 func loadAnchoringEvidence(ctx context.Context, bundlePath, db string, size int64) (store.Checkpoint, error) {
@@ -270,7 +388,7 @@ func loadAnchoringEvidence(ctx context.Context, bundlePath, db string, size int6
 		}
 		b, err := bundle.Decode(raw)
 		if err != nil {
-			return store.Checkpoint{}, err
+			return store.Checkpoint{}, fmt.Errorf("%w: %w", errEvidence, err)
 		}
 		return store.Checkpoint{
 			Signed: []byte(b.Checkpoint),
@@ -298,7 +416,9 @@ func init() {
 			summary: "Timestamp the latest checkpoint with OpenTimestamps calendars and confirm it against Bitcoin.",
 			output: "Without -follow the command prints one line on standard output and exits with 0:\n" +
 				"  Pending: 'timestamp proof pending'. The proof is saved but Bitcoin has not confirmed it " +
-				"yet. Run the command again later. A failed calendar is reported on standard error.\n" +
+				"yet, or not with enough confirmations. Run the command again later. A failed calendar is " +
+				"reported on standard error. A proof still pending after a day is submitted once more, and " +
+				"after seven days the command goes on with the latest checkpoint.\n" +
 				"  Final outcome: 'Bitcoin timestamp proof verified and stored'.\n" +
 				"With --json the line is {\"status\":\"pending\"} or {\"status\":\"confirmed\"}.\n" +
 				"With -follow standard output stays empty. Retries and problems are reported on standard " +
@@ -311,12 +431,20 @@ func init() {
 				"  'witness quorum verified' when only witnesses were checked.\n" +
 				"  'Bitcoin timestamp verified at height H (TIME)' when a Bitcoin source was used, with TIME " +
 				"in RFC 3339.\n" +
-				"The lines after it name each check: the log signature, the witnesses, Bitcoin with the delay " +
-				"since the checkpoint, the checkpoint time and the grant. A check that did not run is " +
-				"'not checked'. The grant is never checked here; use 'scopex bundle verify'.\n" +
-				"A failed check prints nothing on standard output; standard error gives the reason and the " +
-				"exit status is 2.\n" +
-				"With --json the result is printed as JSON.",
+				"  'invalid' when a check failed.\n" +
+				"  'pending' when Bitcoin has not confirmed the timestamp yet, or not with enough confirmations.\n" +
+				"The lines after it give the reason, if a check failed, and name each check: the log signature, " +
+				"the witnesses, Bitcoin with the delay since the checkpoint, the checkpoint time and the grant. " +
+				"A check that did not run is 'not checked'. The grant is never checked here; use 'scopex bundle " +
+				"verify'.\n" +
+				"The time beside the witnesses is the latest one for which a whole quorum cosigned then or " +
+				"later, by the witnesses' own clocks. The log chose the checkpoint time and can change it " +
+				"without a new ML-DSA cosignature, so judge the age of the tree by the witness time.\n" +
+				"The exit status is 0 when every configured check passed and 1 for 'invalid' and 'pending'. " +
+				"Status 2 means that the check could not run, for example because of a bad flag, an unreadable " +
+				"file or an unreachable explorer: the reason is on standard error and nothing is printed on " +
+				"standard output.\n" +
+				"With --json the result is printed as JSON. Its status is verified, invalid or pending.",
 		},
 	})
 }
