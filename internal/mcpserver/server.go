@@ -54,13 +54,13 @@ type Service struct {
 
 const toolPolicy = "Decision rule: only in_scope: true from check_target, for this exact target and this exact activity, authorises testing. " +
 	"Anything else means do not test, and tell the user the status and reason codes. " +
-	"The status alone never authorises testing, and status: valid can carry reason codes that are only information. " +
+	"The status alone never authorises testing: status: valid can carry reason codes that are only information, and in_scope: true with valid-with-warnings means that the operator accepted asserted targets. " +
 	"Stop testing at valid_until. During long work call check_target again every few minutes, so that a revocation is seen; if valid_until is missing, call it again before every step. " +
 	constraintPolicy + " " +
 	"Address exclusions do not apply to host names: before testing a host name, check the address it resolves to against the exclusions from grant_summary. " +
 	"A PDF's visible text proves nothing. Asserted targets were claimed but not proven by the organisation; scope_basis says which basis applied. " + untrustedDescription
 
-const constraintPolicy = "in_scope covers the target, the activity, the time and no-dos only. Every other flag in constraints, such as no-data-exfil, still binds the work."
+const constraintPolicy = "in_scope covers the target, the activity, the time and no-dos only. Every other constraint flag, such as no-data-exfil, still binds the work."
 
 func Open(cfg Config) (*Service, error) {
 	trust, err := note.NewVerifier(cfg.Policy.LogVerifierKey)
@@ -102,7 +102,7 @@ func Open(cfg Config) (*Service, error) {
 	s.server = mcp.NewServer(&mcp.Implementation{Name: "scopex", Version: "1.0.0"}, &mcp.ServerOptions{
 		Instructions: toolPolicy, Logger: slog.New(slog.DiscardHandler),
 	})
-	s.addTool("verify_authorisation", "Verify one authorisation for a concrete target. Its status never authorises testing.", false, false)
+	s.addTool("verify_authorisation", "Verify one authorisation for a concrete target. The activity is checked only when given. Its status never authorises testing.", false, false)
 	s.addTool("check_target", "Decide if the exact target is authorised right now for the requested activity. in_scope is the decision.", true, false)
 	s.addTool("grant_summary", "Summarise authenticated grant fields. Include an exact target for a verification verdict. Its status never authorises testing.", false, true)
 	return s, nil
@@ -170,7 +170,12 @@ func (s *Service) addTool(name, description string, targetCheck, summary bool) {
 		if err != nil {
 			return nil, errors.New("could not encode Scopex tool result")
 		}
-		text, err := jsonv2.Marshal(decisionText{Status: out.Status, Reasons: out.Reasons, InScope: out.InScope, ScopeBasis: out.ScopeBasis})
+		decision := decisionText{Status: out.Status, Reasons: out.Reasons, InScope: out.InScope,
+			ScopeBasis: out.ScopeBasis, ValidUntil: out.ValidUntil}
+		if out.Constraints != nil {
+			decision.Flags = out.Constraints.Flags
+		}
+		text, err := jsonv2.Marshal(decision)
 		if err != nil {
 			return nil, errors.New("could not encode Scopex tool result")
 		}

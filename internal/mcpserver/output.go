@@ -40,6 +40,9 @@ type decisionText struct {
 	Reasons    []verify.Reason `json:"reason_codes"`
 	InScope    *bool           `json:"in_scope,omitempty"`
 	ScopeBasis string          `json:"scope_basis,omitempty"`
+	ValidUntil time.Time       `json:"valid_until,omitzero"`
+	// Flags are the signed constraint flags, all of them known values.
+	Flags []grant.ConstraintFlag `json:"constraint_flags,omitempty"`
 }
 
 type untrustedText struct {

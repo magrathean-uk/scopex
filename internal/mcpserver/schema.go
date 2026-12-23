@@ -43,7 +43,7 @@ func inputSchema(targetRequired, activityRequired bool) schema {
 		"server_url": serverURL,
 		"activity": func() schema {
 			a := activityEnum()
-			a["description"] = "The exact activity you intend to run against the target. The grant must list it, and no-dos forbids dos."
+			a["description"] = "The exact activity you intend to run against the target. The grant must list it, and no-dos forbids dos. No other constraint flag is checked against it."
 			return a
 		}(),
 	})
@@ -130,7 +130,7 @@ func outputSchema(targetCheck, summary bool) schema {
 	required := []string{"status", "reason_codes", "v", "targets", "signer_assurance", "identity_evidence_verified", "tester_bound"}
 	if targetCheck {
 		properties["in_scope"] = schema{"type": "boolean",
-			"description": "True only when this exact target and activity may be tested now. False means do not test; tell the user the status and reason codes."}
+			"description": "True only when this exact target and activity may be tested now, within every flag in constraints. False means do not test; tell the user the status and reason codes."}
 		properties["scope_basis"] = schema{"type": "string",
 			"enum":        []string{basisNone, basisOrgDomain, basisAssertedAccepted, basisAssertedRefused},
 			"description": "org-domain: target under a logged organisation domain. asserted-*: the organisation claimed the asset and nobody proved it; accepted only when the MCP host operator started the server with --accept-asserted. none: no target matched."}
