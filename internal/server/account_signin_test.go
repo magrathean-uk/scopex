@@ -256,6 +256,33 @@ func TestDatabaseOfAnEarlierBuild(t *testing.T) {
 	}
 }
 
+// Sessions live through the upgrade from a build without a member list. The role
+// of the latest sign-in has to stand in that list, or an approval is accepted
+// and never counts.
+func TestMemberListOfAnEarlierBuildHasTheRole(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	alice, amir := f.signInAs("alice"), f.signInAs("amir")
+	// That build did not take the role from the older sessions of a person who
+	// came back without it.
+	demoted := f.signInAs("sara")
+	f.signInAs("sara")
+	f.exec(`UPDATE server_sessions SET admin=0 WHERE rowid=(SELECT max(rowid) FROM server_sessions)`)
+	a, b := generateSigner(t), generateSigner(t)
+	aKey, bKey := f.addSigner(alice, a, ""), f.addSigner(amir, b, "")
+	expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", map[string]int{"minimum_signers": 2}), http.StatusNoContent)
+	tester, _ := f.signup("upgrade")
+	f.exec(`DROP TABLE server_members`)
+	f.stop()
+	if err := f.startWith(func(*Config) {}); err != nil {
+		t.Fatal(err)
+	}
+	expectCode(t, f.org(demoted, http.MethodGet, "/v1/org/members", nil), http.StatusForbidden, "admin_role_required")
+	id, raw := f.orgDraft(alice, tester)
+	path := "/v1/org/drafts/" + id + "/sign"
+	expect(t, f.org(alice, http.MethodPost, path, signedGrant(t, a, aKey.KeyID, raw)), http.StatusAccepted)
+	expect(t, f.org(amir, http.MethodPost, path, signedGrant(t, b, bKey.KeyID, raw)), http.StatusOK)
+}
+
 // Deleting a stored ID token from its row leaves the copies that earlier writes
 // left in the file, also when an earlier start was interrupted after that.
 func TestStoredIdentityTokensLeaveTheFile(t *testing.T) {

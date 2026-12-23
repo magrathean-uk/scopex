@@ -81,8 +81,7 @@ const reasonWords = new Map(Object.entries({
 async function verificationRequest(file, target, activity) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const rest = ',"target":' + JSON.stringify(target) + (activity ? ',"activity":' + JSON.stringify(activity) : "") + "}";
-  const start = String.fromCharCode(...bytes.subarray(0, 1024));
-  if (start.includes("%PDF-")) return {body: '{"pdf":"' + encode(bytes) + '"' + rest};
+  if (String.fromCharCode(...bytes.subarray(0, 5)) === "%PDF-") return {body: '{"pdf":"' + encode(bytes) + '"' + rest};
   try {
     const text = new TextDecoder("utf-8", {fatal: true}).decode(bytes);
     const bundle = JSON.parse(text);

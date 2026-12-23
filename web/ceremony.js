@@ -145,7 +145,7 @@ function explain(error, nothing) {
     return "This device or security key already holds a registered passkey of your account. Use that one, or register another device.";
   }
   if (error && error.name === "NotSupportedError") {
-    return "This authenticator offers no signature type that Scopex accepts (ES256 or EdDSA). Use another passkey or security key.";
+    return "This authenticator offers no signature type that Scopex accepts (ES256). Use another passkey or security key.";
   }
   if (error && error.name === "SecurityError") {
     return "The browser refused the passkey request for this site address. Check you are on the correct address.";
@@ -181,10 +181,12 @@ async function passkeys() {
   };
   const supported = Boolean(window.PublicKeyCredential && window.crypto.subtle);
   let csrf;
+  let organisation;
   let administrator;
   try {
     const session = await (await request("/v1/session")).json();
     csrf = session.csrf_token;
+    organisation = session.org_id;
     administrator = session.idp_admin === true;
     say("signed-in-as", "Signed in for organisation " + session.org_id + ".");
   } catch (error) {
@@ -234,6 +236,7 @@ async function passkeys() {
     byID("sign").disabled = busy || !ready || !signable || tooNew;
     byID("prepare-revoke").disabled = busy || !ready || status === "revoked";
     byID("revoke").disabled = busy || !revocation;
+    for (const item of byID("drafts").children) item.children[0].disabled = busy;
   }
 
   // The server keeps a prepared revocation for a few minutes only. After that
@@ -549,6 +552,7 @@ async function passkeys() {
       item.append(button, " ends " + utc(draft.not_after) + ", needs " + (draft.minimum_signers === 1 ? "one signature" : Number(draft.minimum_signers) + " signatures"));
       byID("drafts").append(item);
     }
+    controls();
     say("drafts-status", drafts.length === 0 ? "No draft is waiting for a signature." : "");
   }
 
@@ -565,7 +569,9 @@ async function passkeys() {
       challenge: decode(options.challenge), timeout: options.timeout_ms,
       rp: {id: options.rp_id, name: "Scopex"},
       user: {id: decode(options.user_handle), name: options.user_name, displayName: "Scopex signer"},
-      pubKeyCredParams: [{type: "public-key", alg: -7}, {type: "public-key", alg: -8}],
+      // The server takes an EdDSA passkey only with a proof of its key, which
+      // attestation "none" does not carry.
+      pubKeyCredParams: [{type: "public-key", alg: -7}],
       // Without this list a second registration on the same device replaces the
       // passkey that is already enrolled.
       excludeCredentials: (options.exclude_credentials || []).map((id) => ({type: "public-key", id: decode(id)})),
@@ -693,16 +699,28 @@ async function passkeys() {
     }, howToCheck);
   }
 
-  // The challenge covers the purpose and the digest of the reviewed text, so a
-  // challenge for another grant or for a revocation never matches.
-  async function grantChallenge(canonical) {
-    const purpose = new TextEncoder().encode("scopex grant v2\u0000");
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical)));
-    const message = new Uint8Array(purpose.length + digest.length);
-    message.set(purpose);
-    message.set(digest, purpose.length);
-    return encode(await crypto.subtle.digest("SHA-256", message));
+  const sha256 = async (bytes) => new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+
+  // The challenge covers the purpose and the digest of the text, so a challenge
+  // for one purpose or text never matches another.
+  async function challengeFor(purpose, text) {
+    const prefix = new TextEncoder().encode(purpose + "\u0000");
+    const digest = await sha256(new TextEncoder().encode(text));
+    const message = new Uint8Array(prefix.length + digest.length);
+    message.set(prefix);
+    message.set(digest, prefix.length);
+    return encode(await sha256(message));
   }
+
+  const grantChallenge = (canonical) => challengeFor("scopex grant v2", canonical);
+
+  // The members stand in the order of the canonical form.
+  const revocationChallenge = async (canonical, at) => challengeFor("scopex grant revocation v2", JSON.stringify({
+    grant_digest: encode(await sha256(new TextEncoder().encode(canonical))),
+    org_id: organisation,
+    revoked_at: at,
+    type: "grant.revoke"
+  }));
 
   onClick("sign", "Signing...", "sign-status", async (context) => {
     context.nothing = "Nothing was signed.";
@@ -713,15 +731,17 @@ async function passkeys() {
     const path = "/v1/org/drafts/" + id + "/sign";
     say("sign-status", "Preparing signature for grant " + id + "...");
     const options = await (await request(path + "/options", csrf, {key_id: key})).json();
-    if (await grantChallenge(canonical) !== options.challenge) {
-      if (token.generation === generation) {
-        resetReview("The grant changed since you reviewed it, so nothing was signed. Review it again.");
-      } else {
-        report(token, "the grant changed since it was reviewed, so nothing was signed.", "sign-status");
-      }
+    const expected = await grantChallenge(canonical);
+    // The passkey prompt must not open for a grant that the page no longer shows.
+    if (token.generation !== generation) {
+      report(token, "the signature was prepared but you have since changed the grant or passkey, so nothing was signed.", "sign-status");
       return;
     }
-    if (token.generation === generation) say("sign-status", "Waiting for passkey to sign grant " + id + "...");
+    if (expected !== options.challenge) {
+      resetReview("The grant changed since you reviewed it, so nothing was signed. Review it again.");
+      return;
+    }
+    say("sign-status", "Waiting for passkey to sign grant " + id + "...");
     try {
       const result = await assertion(path, key, options, options.timeout_ms, "When the connection is back, select \u201cReview grant\u201d: the review shows whether the grant was signed.");
       report(token, result.status === 202
@@ -739,7 +759,7 @@ async function passkeys() {
   onClick("prepare-revoke", "Preparing revocation...", "revoke-status", async (context) => {
     context.nothing = "Nothing was revoked.";
     setRevocation(undefined);
-    const id = reviewed.id;
+    const {id, canonical} = reviewed;
     const token = begin(id);
     context.token = token;
     const key = byID("key").value;
@@ -755,9 +775,14 @@ async function passkeys() {
       if (!state || state.status !== "pending") throw error;
       throw new Error("This grant is not issued, so there is nothing to revoke.");
     }
+    const expected = await revocationChallenge(canonical, options.revoked_at);
     if (token.generation !== generation) {
       report(token, "the revocation was prepared but you have since changed the grant or passkey, so it was discarded. Nothing was revoked.", "revoke-status");
       return;
+    }
+    if (expected !== options.challenge) {
+      throw new Error("The server asked for a signature over something other than the revocation of the grant you reviewed, so nothing was revoked. " +
+        "Review the grant again. If this comes back, tell the operator of this server.");
     }
     setRevocation({id, path, key, options, deadline: started + options.timeout_ms});
     say("revoke-status", "Revocation prepared. Time of revocation: " + utc(options.revoked_at) + ". Next step: select “Sign revocation” within " +

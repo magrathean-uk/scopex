@@ -23,9 +23,14 @@ import (
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
-// maxDraftsPerTesterByOrg is how many open drafts the members of one
-// organisation can make for one tester key.
-const maxDraftsPerTesterByOrg = 50
+const (
+	// maxDraftsPerTesterByOrg is how many open drafts the members of one
+	// organisation can make for one tester key.
+	maxDraftsPerTesterByOrg = 50
+	// maxDraftsPerMember is below that number and below what the testers leave of
+	// the organisation's queue, so that one member cannot stop the others.
+	maxDraftsPerMember = 40
+)
 
 var (
 	errRequestKeyReused = refusal{http.StatusConflict, "request_key_reused"}
@@ -120,9 +125,15 @@ func (s *Server) saveDraft(r *http.Request, a actor, input draftRequest) (body [
 	if err != nil {
 		return nil, false, err
 	}
-	if a.tester != "" {
-		// Testers draft only for organisations that allowed their key.
-		if err := s.testerAllowed(ctx, org, tester.PublicKey); err != nil {
+	// Testers draft only for organisations that allowed their key. A member who
+	// could allow the key can also draft for a tester without that.
+	if err := s.testerAllowed(ctx, org, tester.PublicKey); err != nil {
+		if a.tester != "" || !errors.Is(err, errForbidden) {
+			return nil, false, err
+		}
+		if err := s.requireSigner(ctx, a); errors.Is(err, errForbidden) {
+			return nil, false, errSignerKey
+		} else if err != nil {
 			return nil, false, err
 		}
 	}
@@ -200,10 +211,11 @@ func (s *Server) requestedDraft(ctx context.Context, a actor, key string, digest
 }
 
 // checkDraftLimits counts the open drafts, without the expired ones that no
-// sweep has deleted yet. What a tester made counts against the tester, and what
-// the organisation made against the organisation, so that neither can use up the
-// share of the other. A draft of unknown origin counts as made by its tester.
-// a.org is the organisation of the draft.
+// sweep has deleted yet. What a tester made counts against the tester and the
+// share of all testers, and what a member made against the member and the
+// organisation, so that neither side can use up the share of the other. A draft
+// of unknown origin counts as made by its tester. a.org is the organisation of
+// the draft.
 func (s *Server) checkDraftLimits(ctx context.Context, tx *sql.Tx, a actor, testerID string, testerKey []byte) error {
 	now := s.now()
 	created, expires := now.Add(-draftLifetime).Unix(), now.Unix()
@@ -227,14 +239,17 @@ func (s *Server) checkDraftLimits(ctx context.Context, tx *sql.Tx, a actor, test
 			AND created>=? AND expires>=? AND creator IN (tester,'')`, testerID, created, expires); err != nil {
 			return err
 		}
+	} else if err := below(maxDraftsPerMember, `SELECT count(*) FROM server_drafts WHERE org=? AND creator=? AND published=0
+		AND created>=? AND expires>=?`, a.org, a.principal, created, expires); err != nil {
+		return err
 	}
 	if err := below(keyLimit, `SELECT count(*) FROM server_drafts AS d JOIN server_testers AS t ON t.id=d.tester
 		WHERE d.org=? AND d.published=0 AND d.created>=? AND d.expires>=? AND t.public_key=? AND (d.creator IN (d.tester,''))=?`,
 		a.org, created, expires, testerKey, byTester); err != nil {
 		return err
 	}
-	return below(orgLimit, `SELECT count(*) FROM server_drafts WHERE org=? AND published=0 AND created>=? AND expires>=?`,
-		a.org, created, expires)
+	return below(orgLimit, `SELECT count(*) FROM server_drafts WHERE org=? AND published=0 AND created>=? AND expires>=?
+		AND (creator IN (tester,'') OR NOT ?)`, a.org, created, expires, byTester)
 }
 
 // unissued finds a draft of the caller's organisation and refuses one that is
@@ -800,7 +815,9 @@ type priorApproval struct {
 // validApprovals returns the stored approvals that still count, and the
 // principals of those that do not. An approval ends with its key, with a block
 // of the member, and with the administrator role if the key vouches for that
-// role. An unknown member counts as blocked.
+// role. An unknown member counts as blocked. An approval that a new one could
+// not repeat does not count either, because it would stop the issue for good:
+// its signature does not verify after a change of public_origin, for example.
 func (s *Server) validApprovals(ctx context.Context, d draft) ([]priorApproval, []string, error) {
 	rows, err := s.state.QueryContext(ctx, `SELECT a.principal,a.envelope,COALESCE(m.admin,0),COALESCE(m.blocked,1)
 		FROM server_approvals AS a LEFT JOIN server_members AS m ON m.org=? AND m.principal=a.principal
@@ -828,13 +845,17 @@ func (s *Server) validApprovals(ctx context.Context, d draft) ([]priorApproval, 
 	}
 	approvals := make([]priorApproval, 0, len(candidates))
 	var withdrawn []string
+	digest := canon.Sum(d.body)
 	err = s.log.View(ctx, func(view store.Reader) error {
 		for _, candidate := range candidates {
 			k, err := view.Key(d.org, candidate.envelope.KeyID)
 			if err != nil {
 				return err
 			}
-			if k.Revocation != nil || candidate.blocked || (k.Entry.Assurance == tlog.IDPAdmin && !candidate.admin) {
+			if k.Revocation != nil || candidate.blocked || (k.Entry.Assurance == tlog.IDPAdmin && !candidate.admin) ||
+				candidate.envelope.Alg != k.Entry.Alg ||
+				sig.Verify(candidate.envelope, k.Entry.PublicKey, sig.PurposeGrant, digest, s.webPolicy) != nil ||
+				(k.Entry.Alg == sig.WebAuthn && !publicAssertion(candidate.envelope)) {
 				withdrawn = append(withdrawn, candidate.principal)
 				continue
 			}

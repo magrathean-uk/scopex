@@ -23,6 +23,9 @@ const grantText = (change = {}) => JSON.stringify({
   ...change
 });
 const challenge = (text) => base64(sha256("scopex grant v2\0", sha256(text)));
+const revokedAt = "2026-12-06T12:00:00.123456789Z";
+const revocationChallenge = (text, org = "org") => base64(sha256("scopex grant revocation v2\0",
+  sha256(`{"grant_digest":"${base64(sha256(text))}","org_id":"${org}","revoked_at":"${revokedAt}","type":"grant.revoke"}`)));
 
 const credential = {
   rawId: Buffer.from("credential"),
@@ -52,7 +55,7 @@ function open(change = {}) {
     ["GET " + grantPath + "/state"]: [200, pending],
     ["POST " + signPath + "/options"]: options({challenge: challenge(grantText())}),
     ["POST " + signPath]: [202, {status: "pending", signatures_received: 1, minimum_signers: 2}],
-    ["POST " + revokePath + "/options"]: options({revoked_at: "2026-12-06T12:00:00Z"}),
+    ["POST " + revokePath + "/options"]: options({revoked_at: revokedAt, challenge: revocationChallenge(grantText())}),
     ["POST " + revokePath]: [200, {}],
     ...change
   }, credential);
@@ -82,7 +85,7 @@ test("a challenge for anything but the reviewed text never reaches the passkey",
   for (const [name, wrong] of Object.entries({
     "another grant": challenge(grantText({targets: [asserted]})),
     "the bare digest": base64(digest),
-    "a revocation": base64(sha256("scopex revocation v2\0", digest))
+    "a revocation": revocationChallenge(grantText())
   })) {
     await t.test(name, async () => {
       const page = await review({["POST " + signPath + "/options"]: options({challenge: wrong})});
@@ -93,6 +96,47 @@ test("a challenge for anything but the reviewed text never reaches the passkey",
       assert.ok(page.element("sign").disabled);
     });
   }
+});
+
+test("another draft chosen while the signature is prepared stops it", async () => {
+  let release;
+  const page = await review({
+    ["POST " + signPath + "/options"]: () => new Promise((resolve) => { release = () => resolve(options({challenge: challenge(grantText())})); })
+  });
+  const signing = page.click("sign");
+  while (!release) await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(page.element("drafts").children[0].children[0].disabled);
+  await page.enter("grant-id", "B".repeat(26));
+  release();
+  await signing;
+  assert.equal(page.prompts.length, 0);
+  assert.equal(page.sent("POST", signPath).length, 0);
+  assert.match(page.text("earlier-status"), new RegExp("grant " + id + ".*nothing was signed"));
+  assert.equal(page.element("drafts").children[0].children[0].disabled, false);
+});
+
+test("a challenge for anything but the revocation of the reviewed grant never reaches the passkey", async (t) => {
+  // The value that tlog.RevocationDigest and sig.PurposeRevocation give.
+  assert.equal(revocationChallenge("synthetic grant"), "Bu+kr+1yvB2PzBzM43l16ZeUJ3EcM9vRr6DpxI8tqi4=");
+  for (const [name, wrong] of Object.entries({
+    "the approval of a grant": {challenge: challenge(grantText())},
+    "another grant": {challenge: revocationChallenge(grantText({targets: [asserted]}))},
+    "another organisation": {challenge: revocationChallenge(grantText(), "other")},
+    "another time": {revoked_at: "2026-12-06T12:00:00Z"}
+  })) {
+    await t.test(name, async () => {
+      const page = await review({
+        ["POST " + revokePath + "/options"]: options({revoked_at: revokedAt, challenge: revocationChallenge(grantText()), ...wrong})
+      });
+      await page.click("prepare-revoke");
+      assert.ok(page.element("revoke").disabled);
+      assert.match(page.text("revoke-status"), /nothing was revoked/);
+    });
+  }
+  const page = await review();
+  await page.click("prepare-revoke");
+  await page.click("revoke");
+  assert.equal(base64(page.prompts[0].challenge), revocationChallenge(grantText()));
 });
 
 test("a new grant ID clears the review", async () => {
@@ -208,6 +252,7 @@ test("registration", async (t) => {
     });
     await page.click("register");
     assert.equal(base64(page.prompts[0].excludeCredentials[0].id), base64("held"));
+    assert.equal(page.prompts[0].pubKeyCredParams.map((kind) => kind.alg).join(), "-7");
     assert.equal("dns_domain" in JSON.parse(page.sent("POST", path)[0].body), false);
     assert.match(page.text("register-status"), /registered \(device-bound\)/);
     assert.match(page.lines("key")[0], /, synced$/);

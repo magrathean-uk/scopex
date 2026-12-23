@@ -74,6 +74,7 @@ func TestDailyNumberOfOrganisations(t *testing.T) {
 func TestSweepsFromRequestsAreRare(t *testing.T) {
 	f := newServer(t, nil, Options{})
 	alice := f.login("alice")
+	f.addSigner(alice, generateSigner(t), "")
 	tester, _ := f.signup("sweeps")
 	old, _ := f.orgDraft(alice, tester)
 	f.exec(`UPDATE server_drafts SET created=created-?`, int64((draftLifetime + time.Hour).Seconds()))

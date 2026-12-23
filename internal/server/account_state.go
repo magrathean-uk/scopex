@@ -71,10 +71,16 @@ func migrateAccounts(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
+	// Sessions live through an upgrade. The latest sign-in decides about the
+	// administrator role, in the older sessions as well, as saveSession does it.
 	_, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS server_testers_by_fingerprint ON server_testers(fingerprint);
 		CREATE INDEX IF NOT EXISTS server_tokens_by_expiry ON server_tokens(expires);
+		UPDATE server_sessions AS s SET admin=0 WHERE admin=1 AND EXISTS (SELECT 1 FROM server_sessions AS n
+			WHERE n.org=s.org AND n.principal=s.principal AND n.admin=0 AND (n.created,n.rowid)>(s.created,s.rowid));
 		INSERT OR IGNORE INTO server_members(org,principal,label,admin,last_login)
-			SELECT org,principal,'',0,0 FROM server_keys UNION SELECT org,principal,'',0,0 FROM server_sessions`)
+			SELECT org,principal,'',max(admin AND expires>unixepoch()),0 FROM server_sessions GROUP BY org,principal;
+		INSERT OR IGNORE INTO server_members(org,principal,label,admin,last_login)
+			SELECT org,principal,'',0,0 FROM server_keys`)
 	return err
 }
 

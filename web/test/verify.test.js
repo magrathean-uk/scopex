@@ -29,6 +29,9 @@ test("the file goes to the server as it is", async () => {
   page = await check(pdf, [200, verdict], "");
   assert.deepEqual(JSON.parse(page.calls[0].body), {pdf: Buffer.from(pdf).toString("base64"), target: "www.example.test"});
   assert.equal("X-CSRF-Token" in page.calls[0].headers, false);
+  // Whoever makes a draft chooses its contact, and only the start of a file says what it is.
+  page = await check('{"contact":"%PDF-1.7"}', [200, verdict]);
+  assert.ok(page.calls[0].body.startsWith('{"bundle":'));
 });
 
 test("a file of another kind is not sent", async () => {

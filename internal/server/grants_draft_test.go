@@ -86,6 +86,7 @@ func TestRepeatedDraftRequest(t *testing.T) {
 func TestRefusedDraftNamesTheField(t *testing.T) {
 	f := newServer(t, nil, Options{})
 	alice := f.login("alice")
+	f.addSigner(alice, generateSigner(t), "")
 	tester, _ := f.signup("field errors")
 	secret := "10.0.0.0/7"
 	for name, test := range map[string]struct {
@@ -135,11 +136,43 @@ func TestOrganisationCannotUseUpATestersDrafts(t *testing.T) {
 	id, _ := f.orgDraft(alice, tester)
 	f.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?)
 		INSERT INTO server_drafts(id,org,tester,creator,canonical,signers,expires,expires_at,created)
-		SELECT 'copy-'||n.i,d.org,d.tester,d.creator,d.canonical,d.signers,d.expires,d.expires_at,d.created
+		SELECT 'copy-'||n.i,d.org,d.tester,'colleague',d.canonical,d.signers,d.expires,d.expires_at,d.created
 		FROM server_drafts AS d, n WHERE d.id=?`, maxDraftsPerTesterByOrg-1, id)
 	expectCode(t, f.org(alice, http.MethodPost, "/v1/org/drafts", draftData(t, "", tester.TesterID)),
 		http.StatusTooManyRequests, "quota_exceeded")
 	f.orgDraft(alice, second)
+	f.addSigner(other, generateSigner(t), "")
 	f.orgDraft(other, tester)
+	f.draftAs(tester, alice.org)
+}
+
+// One member must not stop the drafts of colleagues, and the drafts of members
+// must not stop those of testers.
+func TestMemberCannotUseUpTheDraftsOfOthers(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	alice, member := f.login("alice"), f.login("member")
+	f.addSigner(alice, generateSigner(t), "")
+	unknown, _ := f.signup("nobody allowed me")
+	expectCode(t, f.org(member, http.MethodPost, "/v1/org/drafts", draftData(t, "", unknown.TesterID)),
+		http.StatusForbidden, "signer_key_required")
+	f.orgDraft(alice, unknown)
+
+	tester, _ := f.signup("allowed tester")
+	f.invite(alice, tester)
+	id, _ := f.orgDraft(member, tester)
+	copies := func(creator string, n int) {
+		f.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+			INSERT INTO server_drafts(id,org,tester,creator,canonical,signers,expires,expires_at,created)
+			SELECT 'copy-'||?2||n.i,d.org,d.tester,CASE ?2 WHEN '' THEN d.creator ELSE ?2 END,d.canonical,d.signers,d.expires,d.expires_at,d.created
+			FROM server_drafts AS d, n WHERE d.id=?3`, n, creator, id)
+	}
+	copies("", maxDraftsPerMember-1)
+	expectCode(t, f.org(member, http.MethodPost, "/v1/org/drafts", draftData(t, "", tester.TesterID)),
+		http.StatusTooManyRequests, "quota_exceeded")
+	f.orgDraft(alice, tester)
+
+	copies("colleague", maxDraftsPerOrg-maxDraftsPerMember)
+	expectCode(t, f.org(alice, http.MethodPost, "/v1/org/drafts", draftData(t, "", unknown.TesterID)),
+		http.StatusTooManyRequests, "quota_exceeded")
 	f.draftAs(tester, alice.org)
 }

@@ -187,6 +187,11 @@ func TestPasskeyRegistrationSigningAndRevocation(t *testing.T) {
 
 	revokePath := "/v1/org/grants/" + g.GrantID + "/revoke"
 	revoke := optionsFor(revokePath)
+	// The page works out the same value from the grant under review.
+	digest, err := tlog.RevocationDigest(signer.org, canon.Sum(raw), revoke.RevokedAt)
+	if err != nil || revoke.Challenge != sig.PurposeRevocation.Challenge(digest) {
+		t.Fatalf("challenge does not cover the purpose and the revocation: %v", err)
+	}
 	expect(t, f.org(signer, http.MethodPost, revokePath, passkeyAssertion(t, revoke, private, pub.KeyID, 0x05, true)), http.StatusBadRequest)
 	revoke = optionsFor(revokePath)
 	expect(t, f.org(signer, http.MethodPost, revokePath, passkeyAssertion(t, revoke, private, pub.KeyID, 0x05, false)), http.StatusOK)

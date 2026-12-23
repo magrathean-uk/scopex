@@ -173,23 +173,73 @@ func TestStoredApprovalEndsWithItsAuthority(t *testing.T) {
 	}
 }
 
+func (f *httpFixture) addPasskey(c cookieHeader) (*ecdsa.PrivateKey, listedKey) {
+	f.t.Helper()
+	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return private, decodeValue[listedKey](f.t, expect(f.t, f.org(c, http.MethodPost, "/v1/org/keys/webauthn",
+		registration(f.t, f.registrationOptions(c), private, []byte("synthetic credential"), 0x45, fakeOrigin, "localhost")), http.StatusCreated))
+}
+
+// An approval that a new one could not repeat must not stop the grant for good.
+func TestStoredApprovalThatCannotIssue(t *testing.T) {
+	for name, spoil := range map[string]func(*httpFixture, signingRequest){
+		"another public origin": func(f *httpFixture, _ signingRequest) {
+			f.app.webPolicy.Origins = []string{"https://new.example.test"}
+		},
+		"assertion that cannot be published": func(f *httpFixture, unpublishable signingRequest) {
+			raw, err := canon.Marshal(unpublishable.Signature)
+			if err != nil {
+				f.t.Fatal(err)
+			}
+			f.exec(`UPDATE server_approvals SET envelope=?`, raw)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newServer(t, nil, Options{})
+			alice, amir, member := f.login("alice"), f.login("amir"), f.login("member")
+			private, key := f.addPasskey(alice)
+			b, c := generateSigner(t), generateSigner(t)
+			bKey, cKey := f.addSigner(amir, b, ""), f.addSigner(member, c, "")
+			expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", map[string]int{"minimum_signers": 2}), http.StatusNoContent)
+			tester, _ := f.signup("stored approval")
+			id, raw := f.orgDraft(alice, tester)
+			path := "/v1/org/drafts/" + id + "/sign"
+			opt := decodeValue[signOptionsResponse](t, expect(t, f.org(alice, http.MethodPost, path+"/options", keySelection{key.KeyID}), http.StatusOK))
+			expect(t, f.org(alice, http.MethodPost, path, passkeyAssertion(t, opt, private, key.KeyID, 0x05, false)), http.StatusAccepted)
+			if got := f.stateFor(alice, id); got.Signatures != 1 {
+				t.Fatalf("the approval does not count: %+v", got)
+			}
+			unpublishable := passkeyAssertion(t, opt, private, key.KeyID, 0x05, true)
+			low, err := sig.CanonicalES256Signature(unpublishable.Signature.Signature)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unpublishable.Signature.Signature = low
+			spoil(f, unpublishable)
+			if got := f.stateFor(alice, id); got.Signatures != 0 || *got.ByMe {
+				t.Fatalf("the approval still counts: %+v", got)
+			}
+			expect(t, f.org(amir, http.MethodPost, path, signedGrant(t, b, bKey.KeyID, raw)), http.StatusAccepted)
+			expect(t, f.org(member, http.MethodPost, path, signedGrant(t, c, cKey.KeyID, raw)), http.StatusOK)
+		})
+	}
+}
+
 func TestPasskeyThatCannotSignTheDraft(t *testing.T) {
 	f := newServer(t, nil, Options{})
-	alice := f.login("alice")
+	alice, amir := f.login("alice"), f.login("amir")
+	f.addSigner(amir, generateSigner(t), "")
 	tester, _ := f.signup("passkey limits")
-	early, earlyRaw := f.orgDraft(alice, tester)
+	early, earlyRaw := f.orgDraft(amir, tester)
 	raw := generateSigner(t)
 	rawKey := f.addSigner(alice, raw, "")
 	expectCode(t, f.org(alice, http.MethodPost, "/v1/org/drafts/"+early+"/sign", signedGrant(t, raw, rawKey.KeyID, earlyRaw)),
 		http.StatusConflict, "key_newer_than_draft")
 
-	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	opt := decodeValue[registrationOption](t, expect(t, f.org(alice, http.MethodPost, "/v1/org/keys/webauthn/options", nil), http.StatusOK))
-	key := decodeValue[listedKey](t, expect(t, f.org(alice, http.MethodPost, "/v1/org/keys/webauthn",
-		registration(t, opt, private, []byte("synthetic credential"), 0x45, fakeOrigin, "localhost")), http.StatusCreated))
+	private, key := f.addPasskey(alice)
 	expectCode(t, f.org(alice, http.MethodPost, "/v1/org/drafts/"+early+"/sign/options", keySelection{key.KeyID}),
 		http.StatusConflict, "key_newer_than_draft")
 
