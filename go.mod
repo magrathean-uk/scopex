@@ -5,8 +5,8 @@ go 1.27.5
 require (
 	filippo.io/edwards25519 v1.2.0
 	github.com/fxamacker/cbor/v2 v2.10.0
-	github.com/google/jsonschema-go v0.4.3
-	github.com/modelcontextprotocol/go-sdk v1.9.0
+	github.com/google/jsonschema-go v0.4.4
+	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/pdfcpu/pdfcpu v0.16.4
 	golang.org/x/crypto v0.61.0
 	golang.org/x/image v0.47.0
