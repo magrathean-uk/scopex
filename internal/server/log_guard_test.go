@@ -64,6 +64,9 @@ func TestOlderDatabaseIsRefused(t *testing.T) {
 	if err := f.startWith(func(c *Config) { c.InitLog = true }); err == nil || !strings.Contains(err.Error(), logsign.ErrRolledBack.Error()) {
 		t.Fatalf("lost database and init-log: %v", err)
 	}
+	if _, err := os.Stat(f.config.Database); !os.IsNotExist(err) {
+		t.Fatal("the refused start left an empty database behind")
+	}
 }
 
 func TestNewLogNeedsAnExplicitStart(t *testing.T) {

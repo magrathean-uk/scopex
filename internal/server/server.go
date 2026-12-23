@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,6 +128,13 @@ func New(ctx context.Context, cfg Config, opts Options) (*Server, error) {
 	mode := store.Existing
 	if cfg.InitLog {
 		mode = store.Create
+		_, missing := os.Lstat(cfg.Database)
+		_, record := os.Lstat(logsign.HighWaterFor(cfg.Database).Path)
+		if errors.Is(missing, os.ErrNotExist) && record == nil {
+			unlock()
+			return nil, fmt.Errorf("%w: its database is missing and the record of its last head is still there; restore the database, or choose another path for a new log",
+				logsign.ErrRolledBack)
+		}
 	}
 	log, err := store.OpenSQLite(ctx, cfg.Database, mode)
 	if err != nil {

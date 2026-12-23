@@ -30,6 +30,7 @@ const advice = {
   quota_exceeded: "A usage limit has been reached. Try again later or contact the administrator.",
   busy: "The server is busy. Try again shortly.",
   log_behind_witness: "The server has stopped all changes, because its log is behind the copy that a witness has seen. Tell the operator of this server.",
+  log_damaged: "The server has stopped all changes, because its log does not match what it has signed. Tell the operator of this server.",
   internal_error: "The server hit an internal error. Try again shortly."
 };
 
@@ -119,7 +120,7 @@ async function request(path, csrf, body, method = "POST") {
 }
 
 // The server answers these before it changes anything.
-const refusedBefore = ["busy", "dns_unavailable", "log_behind_witness"];
+const refusedBefore = ["busy", "dns_unavailable", "log_behind_witness", "log_damaged"];
 
 // Sends the final request of a ceremony. If the server may have acted but we
 // cannot tell, the outcome is reported as unknown with a way to check.

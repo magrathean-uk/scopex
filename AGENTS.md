@@ -14,14 +14,15 @@ Scopex makes penetration-test authorisations that a machine can check. The organ
   - `verify`, `bundle`, `pdfcarrier`: verification, and the bundle and PDF that carry a grant to it.
   - `server`, `oidc`, `authz`, `mcpserver`: HTTP service, organisation sign-in, sessions and tokens, MCP tools.
   - `remote`, `version`: the client that asks a server from outside, and the build that a program reports.
-- `web/`: the sign-in, registration and passkey signing pages, embedded in `scopexd`.
+- `web/`: the pages for sign-in, registration, passkeys with grant signing, and checking a letter, embedded in `scopexd`. Their tests are in `web/test/`.
 - `docs/`:
+  - `QUICKSTART.md`: from the installation to a verified, a refused and a revoked grant.
   - `DESIGN.md`: design and threat model.
   - `WIRE.md`: wire formats, verdict statuses and reason codes.
   - `API.md`: running `scopexd` and its HTTP API.
   - `MCP.md`: the MCP server and the decision rule for agents.
   - `ANCHORING.md`: witnesses, Bitcoin timestamps and monitors.
-  - `OPERATIONS.md`: procedures for the operator of a server.
+  - `OPERATIONS.md`: backup and restore, a lost log, and other procedures for the operator of a server.
   - `LIMITATIONS.md`: known gaps.
 - `deploy/`: Dockerfile, systemd unit, example configuration and example nginx proxy for `scopexd`. `check-image.sh` and `check-unit.sh` start them for real; the second one installs the unit, so run it on a throwaway host only.
 - `scripts/`: the end-to-end flows and the generator of `THIRD_PARTY_LICENSES`.
@@ -44,6 +45,9 @@ go test ./internal/<pkg> -run <Name>
 # Fuzz module: replays the seeds through the forgery oracle, takes seconds, needs no clang
 (cd fuzz && go vet ./... && go test -count=1 ./...)
 
+# Browser pages: needs Node 20 or newer, no packages
+node --test web/test/*.test.js
+
 # Build for Linux, macOS and Windows, on Intel and ARM
 for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do CGO_ENABLED=0 GOOS=${p%/*} GOARCH=${p#*/} go build -o bin/${p%/*}-${p#*/}/ ./cmd/... || exit 1; done
 
@@ -51,7 +55,7 @@ for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do CGO
 for s in scripts/e2e.sh scripts/e2e-server.sh scripts/e2e-pdf-mcp.sh scripts/e2e-anchor.sh; do bash $s || exit 1; done
 ```
 
-`.clean-development.json` declares the same commands for automation. Its test lane includes the fuzz module. `.github/workflows/check.yml` runs these lanes for every pull request and every push to `main`, together with govulncheck and the two checks in `deploy/`.
+`.clean-development.json` declares the same commands for automation. Its test lane includes the fuzz module and the page scripts. `.github/workflows/check.yml` runs these lanes for every pull request and every push to `main`, together with govulncheck and the two checks in `deploy/`.
 
 After a change to `go.mod`, to the Go version or to what a command imports, run `bash scripts/third-party-licenses.sh` and commit the result.
 
@@ -105,6 +109,6 @@ Being asked to finish a change does not include any of these. Ask the maintainer
 
 ## Done when
 
-- Lint, test, the fuzz module, build and the four end-to-end scripts pass on Linux.
+- Lint, test, the fuzz module, the page scripts, build and the four end-to-end scripts pass on Linux.
 - Documents that describe the changed behaviour are updated in the same change.
 - Whatever was not run is named.
