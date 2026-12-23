@@ -31,7 +31,7 @@ type WitnessConfig struct {
 
 const (
 	defaultAnchorInterval = 10 * time.Minute
-	defaultExplorer       = "https://mempool.space"
+	defaultExplorer       = "https://mempool.space/api"
 	cosignTimeout         = 30 * time.Second
 )
 
@@ -84,6 +84,8 @@ func newAnchoring(cfg *AnchoringConfig, database string, log store.Store) (*anch
 			return nil, errors.New("invalid witness configuration")
 		}
 		a.witnesses = client
+	} else if cfg.WitnessQuorum > 0 {
+		return nil, errors.New("anchoring witness_quorum requires witnesses")
 	}
 	if len(cfg.Calendars) > 0 {
 		timestamps, err := anchor.NewTimestampClient(cfg.Calendars, cfg.CalendarAliases, anchor.HTTPCalendars{})
@@ -123,6 +125,9 @@ func (s *Server) startAnchoring(log store.Store) {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
 	if a.witnesses != nil {
+		a.witnesses.Report = func(err error) {
+			s.logger.Warn("witness did not cosign, but the quorum is met", "error", err.Error())
+		}
 		a.done.Go(func() { s.cosignLoop(ctx, log) })
 		a.wake()
 	}
@@ -130,7 +135,7 @@ func (s *Server) startAnchoring(log store.Store) {
 		config := *a.anchor
 		config.Report = func(err error) {
 			if !errors.Is(err, anchor.ErrTimestampPending) {
-				s.logger.Warn("checkpoint anchoring failed", "error", err.Error())
+				s.logger.Warn("checkpoint anchoring failed", "class", anchoringFailure(err), "error", err.Error())
 			}
 		}
 		a.done.Go(func() {
@@ -139,6 +144,17 @@ func (s *Server) startAnchoring(log store.Store) {
 			}
 		})
 	}
+}
+
+// anchoringFailure names the part of the evidence chain that needs attention.
+func anchoringFailure(err error) string {
+	switch {
+	case errors.Is(err, anchor.ErrHeaderSource):
+		return "bitcoin_explorer"
+	case errors.Is(err, anchor.ErrCalendar):
+		return "calendar"
+	}
+	return "other"
 }
 
 func (s *Server) stopAnchoring() {

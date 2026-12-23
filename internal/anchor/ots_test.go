@@ -91,9 +91,12 @@ func TestPublishedOpenTimestampsProofs(t *testing.T) {
 			if _, err := VerifyTimestamp(t.Context(), proof, wrong, headers); err == nil {
 				t.Fatal("accepted wrong detached digest")
 			}
+			if _, err := VerifyTimestamp(t.Context(), proof, digest, testHeaders{}); !errors.Is(err, ErrHeaderSource) {
+				t.Fatalf("failed header lookup was not named: %v", err)
+			}
 			header[36] ^= 1
-			if _, err := VerifyTimestamp(t.Context(), proof, digest, testHeaders{example.height: header}); err == nil {
-				t.Fatal("accepted wrong Bitcoin merkle root")
+			if _, err := VerifyTimestamp(t.Context(), proof, digest, testHeaders{example.height: header}); err == nil || errors.Is(err, ErrHeaderSource) {
+				t.Fatalf("wrong error for a wrong Bitcoin merkle root: %v", err)
 			}
 		})
 	}
@@ -214,7 +217,7 @@ func TestCalendarUpgradeAndExplorerLookup(t *testing.T) {
 	if _, err := VerifyTimestamp(t.Context(), proof, digest, headers); !errors.Is(err, ErrTimestampPending) {
 		t.Fatalf("submitted proof should be pending: %v", err)
 	}
-	if forged, _, err := client.Upgrade(t.Context(), proof, digest, headers); !errors.Is(err, ErrTimestampPending) || len(forged) != 0 {
+	if forged, _, err := client.Upgrade(t.Context(), proof, digest, headers); err == nil || errors.Is(err, ErrTimestampPending) || len(forged) != 0 {
 		t.Fatalf("forged upgrade was accepted: %v", err)
 	}
 	upgraded, attestation, err := client.Upgrade(t.Context(), proof, digest, headers)
@@ -310,6 +313,52 @@ func TestAnchorerResumesPendingCheckpointAndPreservesExtras(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUpgradeSeparatesOutagesFromPendingProofs(t *testing.T) {
+	s := testStore(t)
+	private, _ := testLogKeys(t, logOrigin)
+	cp := addTestOrg(t, s, private, logOrigin, "alpha")
+	digest := canon.Sum(cp.Signed)
+	const url = "https://calendar.example.test"
+	const height = 123
+	var reply []byte
+	var lookupErr error
+	client, err := NewTimestampClient([]string{url}, nil, testCalendar{
+		submit: func([32]byte) ([]byte, error) { return pendingTree(url), nil },
+		lookup: func([]byte) ([]byte, error) { return reply, lookupErr },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := AnchorConfig{Timestamps: client, Headers: testHeaders{}, ProgressPath: filepath.Join(t.TempDir(), "progress.json")}
+	if err := AnchorOnce(t.Context(), s, config); !errors.Is(err, ErrTimestampPending) {
+		t.Fatal(err)
+	}
+	confirmed := testAttestation(bitcoinTag, binary.AppendUvarint(nil, height))
+	for _, test := range []struct {
+		name  string
+		reply []byte
+		err   error
+		want  error
+	}{
+		{"calendar has no proof yet", nil, ErrTimestampPending, ErrTimestampPending},
+		{"calendar sends a pending tree", pendingTree(url), nil, ErrTimestampPending},
+		{"calendar outage", nil, errors.New("calendar returned HTTP 503"), ErrCalendar},
+		{"unreadable calendar reply", []byte("<html>"), nil, ErrCalendar},
+		{"header source outage", confirmed, nil, ErrHeaderSource},
+	} {
+		reply, lookupErr = test.reply, test.err
+		err := AnchorOnce(t.Context(), s, config)
+		if !errors.Is(err, test.want) || (test.want != ErrTimestampPending && errors.Is(err, ErrTimestampPending)) {
+			t.Errorf("%s: %v", test.name, err)
+		}
+	}
+	// The stored proof is still there and completes once the outage is over.
+	config.Headers = testHeaders{height: commitmentHeader(digest)}
+	if err := AnchorOnce(t.Context(), s, config); err != nil {
+		t.Fatalf("proof did not survive the outages: %v", err)
 	}
 }
 

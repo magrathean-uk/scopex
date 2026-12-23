@@ -51,6 +51,7 @@ func (c *command) anchorWitness(ctx context.Context, args []string) (int, error)
 	if err != nil {
 		return 0, err
 	}
+	client.Report = func(err error) { fmt.Fprintln(c.err, err) }
 	cp, err := anchoringCheckpoint(ctx, s, *size)
 	if err != nil {
 		return 0, err
@@ -146,6 +147,9 @@ func (h localHeader) Header(_ context.Context, height uint32) (anchor.BitcoinHea
 	return h.value, nil
 }
 
+// blockTimeTolerance is how far Bitcoin allows a block time to be from real time.
+const blockTimeTolerance = 2 * time.Hour
+
 func (c *command) anchorVerify(ctx context.Context, args []string) (int, error) {
 	f := flags("anchor verify")
 	bundlePath := f.String("bundle", "", "Bundle `file` containing the checkpoint evidence. Use this or -db.")
@@ -157,6 +161,7 @@ func (c *command) anchorVerify(ctx context.Context, args []string) (int, error) 
 	height := f.Int64("height", -1, "Bitcoin block `number` of the -header. Needed with -header, otherwise not allowed.")
 	headerPath := f.String("header", "", "Trusted raw Bitcoin header `file`, in hex. Needs -height.")
 	explorerURL := f.String("explorer", "", "Trusted Esplora-compatible API base `URL`, instead of -header. Default: none.")
+	maxDelay := f.Duration("max-delay", -1, "Longest accepted `time` from the checkpoint to the Bitcoin block, such as 24h. Needs -header or -explorer. Default: no limit.")
 	var keys stringsFlag
 	f.Var(&keys, "witness-key", "Trusted C2SP witness verifier `key`. Repeatable.")
 	if err := c.parse(f, args); err != nil {
@@ -175,6 +180,9 @@ func (c *command) anchorVerify(ctx context.Context, args []string) (int, error) 
 	if *require == 0 && *headerPath == "" && *explorerURL == "" {
 		return 0, errors.New("configure a witness quorum or Bitcoin header source")
 	}
+	if *maxDelay < -1 || (*maxDelay != -1 && *headerPath == "" && *explorerURL == "") {
+		return 0, errors.New("--max-delay needs a time that is not negative, and a Bitcoin header source")
+	}
 	if len(*logKey) > 512 {
 		return 0, errors.New("invalid pinned log key")
 	}
@@ -189,13 +197,22 @@ func (c *command) anchorVerify(ctx context.Context, args []string) (int, error) 
 	if err != nil {
 		return 0, err
 	}
-	if _, err := tlog.VerifyCheckpoint(cp.Signed, *origin, *logKey); err != nil {
+	head, err := tlog.VerifyCheckpoint(cp.Signed, *origin, *logKey)
+	if err != nil {
 		return 0, err
 	}
+	const notChecked = "not checked"
+	const grantNote = "not checked, use 'scopex bundle verify'"
+	report := map[string]any{"log_signature": "verified", "witnesses": notChecked, "bitcoin": notChecked,
+		"checkpoint_time": head.Time, "grant": grantNote}
+	witnesses, bitcoin := notChecked, notChecked
 	if *require != 0 {
-		if err := (anchor.WitnessPolicy{Require: *require, Keys: keys}).Verify(cp.Signed, cp.Extras.Cosignatures); err != nil {
+		count, err := (anchor.WitnessPolicy{Require: *require, Keys: keys}).Count(cp.Signed, cp.Extras.Cosignatures)
+		if err != nil {
 			return 0, err
 		}
+		report["witnesses"], report["witness_count"] = "verified", count
+		witnesses = fmt.Sprintf("%d verified", count)
 	}
 	var headers anchor.HeaderSource
 	switch {
@@ -215,14 +232,28 @@ func (c *command) anchorVerify(ctx context.Context, args []string) (int, error) 
 			return 0, err
 		}
 	}
+	outcome := "witness quorum verified"
 	if headers != nil {
 		result, err := anchor.VerifyTimestamp(ctx, cp.Extras.TimestampProof, canon.Sum(cp.Signed), headers)
 		if err != nil {
 			return 0, err
 		}
-		return 0, c.output(result, fmt.Sprintf("Bitcoin timestamp verified at height %d (%s)", result.Height, result.Time.Format(time.RFC3339)))
+		delay := result.Time.Sub(head.Time)
+		if delay < -blockTimeTolerance {
+			return 0, fmt.Errorf("the Bitcoin block is %s earlier than the checkpoint time", -delay)
+		}
+		if *maxDelay != -1 && delay > *maxDelay {
+			return 0, fmt.Errorf("the Bitcoin block is %s later than the checkpoint time, more than --max-delay allows", delay)
+		}
+		report["bitcoin"], report["height"], report["time"] = "verified", result.Height, result.Time
+		report["delay_seconds"] = int64(delay / time.Second)
+		outcome = fmt.Sprintf("Bitcoin timestamp verified at height %d (%s)", result.Height, result.Time.Format(time.RFC3339))
+		bitcoin = fmt.Sprintf("height %d at %s, delay %s", result.Height, result.Time.Format(time.RFC3339), delay)
+	} else {
+		report["status"] = "verified"
 	}
-	return 0, c.output(map[string]string{"status": "verified"}, "witness quorum verified")
+	return 0, c.output(report, fmt.Sprintf("%s\nlog signature: verified\nwitnesses: %s\nBitcoin: %s\ncheckpoint time: %s\ngrant: %s",
+		outcome, witnesses, bitcoin, head.Time.Format(time.RFC3339), grantNote))
 }
 
 func loadAnchoringEvidence(ctx context.Context, bundlePath, db string, size int64) (store.Checkpoint, error) {
