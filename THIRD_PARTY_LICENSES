@@ -1220,7 +1220,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 --------------------------------------------------------------------------------
-golang.org/x/crypto v0.61.0: LICENSE
+golang.org/x/crypto v0.62.0: LICENSE
 --------------------------------------------------------------------------------
 
 Copyright 2009 The Go Authors.
@@ -1252,7 +1252,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 --------------------------------------------------------------------------------
-golang.org/x/crypto v0.61.0: PATENTS
+golang.org/x/crypto v0.62.0: PATENTS
 --------------------------------------------------------------------------------
 
 Additional IP Rights Grant (Patents)
@@ -1279,7 +1279,7 @@ rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
 --------------------------------------------------------------------------------
-golang.org/x/image v0.47.0: LICENSE
+golang.org/x/image v0.49.0: LICENSE
 --------------------------------------------------------------------------------
 
 Copyright 2009 The Go Authors.
@@ -1311,7 +1311,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 --------------------------------------------------------------------------------
-golang.org/x/image v0.47.0: PATENTS
+golang.org/x/image v0.49.0: PATENTS
 --------------------------------------------------------------------------------
 
 Additional IP Rights Grant (Patents)
@@ -1338,7 +1338,7 @@ rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
 --------------------------------------------------------------------------------
-golang.org/x/mod v0.43.0: LICENSE
+golang.org/x/mod v0.44.0: LICENSE
 --------------------------------------------------------------------------------
 
 Copyright 2009 The Go Authors.
@@ -1370,7 +1370,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 --------------------------------------------------------------------------------
-golang.org/x/mod v0.43.0: PATENTS
+golang.org/x/mod v0.44.0: PATENTS
 --------------------------------------------------------------------------------
 
 Additional IP Rights Grant (Patents)
