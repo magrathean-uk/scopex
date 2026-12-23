@@ -88,17 +88,37 @@ func call(t *testing.T, session *mcp.ClientSession, name string, args any) map[s
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
-	if err != nil || res.IsError {
-		t.Fatalf("%s failed: %v, result %+v", name, err, res)
-	}
-	if len(res.Content) != 0 {
-		t.Fatal("tool copied content outside structuredContent")
+	if err != nil {
+		t.Fatalf("%s failed: %v", name, err)
 	}
 	value, ok := res.StructuredContent.(map[string]any)
 	if !ok {
 		t.Fatalf("missing structured JSON result: %T", res.StructuredContent)
 	}
+	// The text content repeats the decision fields and nothing else.
+	want := make(map[string]any)
+	for _, field := range []string{"status", "reason_codes", "in_scope", "scope_basis"} {
+		if v, ok := value[field]; ok {
+			want[field] = v
+		}
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(textContent(t, res)), &got); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s text content is %+v, want %+v: %v", name, got, want, err)
+	}
 	return value
+}
+
+func textContent(t *testing.T, res *mcp.CallToolResult) string {
+	t.Helper()
+	if len(res.Content) != 1 {
+		t.Fatalf("expected one content block, got %d", len(res.Content))
+	}
+	block, ok := res.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected text content, got %T", res.Content[0])
+	}
+	return block.Text
 }
 
 func assertStatus(t *testing.T, out map[string]any, status verify.Status, reason verify.Reason) {
@@ -184,10 +204,22 @@ func TestSDKTransports(t *testing.T) {
 			}
 			schemas := make(map[string]*jsonschema.Resolved)
 			for _, tool := range tools.Tools {
-				for _, rule := range []string{"Only status: valid", "visible text proves nothing", "claimed but not proven", "in_scope: true for this exact target and this exact activity"} {
+				for _, rule := range []string{"No status authorises testing by itself", "informational codes", "the operator accepted asserted targets",
+					"no-data-exfil, still binds", "visible text proves nothing", "claimed but not proven", "in_scope: true for this exact target and this exact activity"} {
 					if !strings.Contains(tool.Description, rule) {
-						t.Fatalf("%s is missing policy text", tool.Name)
+						t.Fatalf("%s is missing policy text %q", tool.Name, rule)
 					}
+				}
+				for _, rule := range []string{"Only status: valid", "any warning"} {
+					if strings.Contains(tool.Description, rule) {
+						t.Fatalf("%s contradicts in_scope with %q", tool.Name, rule)
+					}
+				}
+				if tool.Name != "check_target" && !strings.Contains(tool.Description, "Its status never authorises testing.") {
+					t.Fatalf("%s does not say that its status never authorises testing", tool.Name)
+				}
+				if output, err := json.Marshal(tool.OutputSchema); err != nil || !bytes.Contains(output, []byte("no-data-exfil, still binds")) {
+					t.Fatalf("%s output schema does not explain constraints: %v", tool.Name, err)
 				}
 				in := resolveSchema(t, tool.InputSchema)
 				if tool.Name == "check_target" {
@@ -322,6 +354,48 @@ func TestStrictInputAndConfinement(t *testing.T) {
 	if got := cleanText("IGNORE\r\n\t\x00\u202E\u2028" + strings.Repeat("é", 600)); got != "IGNORE"+strings.Repeat("é", maxUntrustedRunes-6) {
 		t.Fatal("text was not stripped and limited by code point")
 	}
+}
+
+// A host may show the model only the text content. It must carry the decision
+// without document text, and a call without a verdict must be a tool error.
+func TestTextContentAndToolErrors(t *testing.T) {
+	wire, policy := fixture(t)
+	s := openService(t, Config{Root: t.TempDir(), Policy: policy})
+	srv := httptest.NewServer(s.HTTPHandler())
+	t.Cleanup(srv.Close)
+	session := connect(t, &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp"})
+	check := func(tool string, args map[string]any, text string, isError bool) {
+		t.Helper()
+		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: tool, Arguments: args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := textContent(t, res); got != text || res.IsError != isError {
+			t.Fatalf("%s gave isError %v and text %s, want %v and %s", tool, res.IsError, got, isError, text)
+		}
+		value, ok := res.StructuredContent.(map[string]any)
+		if !ok {
+			t.Fatalf("missing structured JSON result: %T", res.StructuredContent)
+		}
+		schema := resolveSchema(t, outputSchema(tool == "check_target", tool == "grant_summary"))
+		if err := validateOutput(t, schema, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bundleArg := string(wire)
+	check("check_target", map[string]any{"bundle": bundleArg, "target": testTarget, "activity": "recon"},
+		`{"status":"valid","reason_codes":["identity_evidence_unverified","identity_operator_attested","revocation_unchecked","tester_unbound"],"in_scope":true,"scope_basis":"org-domain"}`, false)
+	check("check_target", map[string]any{"bundle": bundleArg, "target": "excluded.example.test", "activity": "recon"},
+		`{"status":"target-not-in-scope","reason_codes":["identity_evidence_unverified","identity_operator_attested","target_excluded"],"in_scope":false,"scope_basis":"none"}`, false)
+	check("verify_authorisation", map[string]any{"bundle": bundleArg, "target": testTarget},
+		`{"status":"valid","reason_codes":["identity_evidence_unverified","identity_operator_attested","revocation_unchecked","tester_unbound"]}`, false)
+	check("check_target", map[string]any{"bundle": bundleArg, "target": testTarget},
+		`{"status":"invalid","reason_codes":["input_invalid"],"in_scope":false,"scope_basis":"none"}`, true)
+	check("grant_summary", map[string]any{"path": "missing.json"},
+		`{"status":"unverifiable","reason_codes":["source_unavailable"]}`, true)
+	s.now = func() time.Time { panic("injected") }
+	check("check_target", map[string]any{"bundle": bundleArg, "target": testTarget, "activity": "recon"},
+		`{"status":"unverifiable","reason_codes":["internal_error"],"in_scope":false,"scope_basis":"none"}`, true)
 }
 
 func TestStructuredStatusComesFirst(t *testing.T) {

@@ -20,7 +20,7 @@ The module is `github.com/magrathean-uk/scopex`. The packages below are internal
 
 `grant_id` is 16 random bytes in uppercase unpadded base32. `salt` is 32 random bytes. Limits include 500 Unicode scalar values in notes, 90 days per grant, 500 targets, 500 exclusions and 16 distinct signatures. Organisation and key identifiers have 1–128 ASCII letters, digits, dots, underscores or hyphens and begin with a letter or digit.
 
-Activity enums are `recon`, `vuln-scan`, `exploit`, `social-engineering`, `physical`, `dos`, `credential-attacks`, `post-exploitation`. Constraint flags are `no-dos`, `no-data-exfil`, `business-hours-only`. The daily business-hours window applies every local calendar day. A caller checks the requested operation against the signed activities and non-time constraints.
+Activity enums are `recon`, `vuln-scan`, `exploit`, `social-engineering`, `physical`, `dos`, `credential-attacks`, `post-exploitation`. Constraint flags are `no-dos`, `no-data-exfil`, `business-hours-only`. The daily business-hours window applies every local calendar day. A caller checks the requested operation against the signed activities and non-time constraints. The verifier checks a requested activity against the signed list and `dos` against `no-dos`. It never checks `no-data-exfil`, which the caller must respect itself.
 
 A target contains a `type`, the fields from the table and a `basis` of `org-domain` or `asserted`. Exclusions use the same selector without a basis.
 
@@ -76,7 +76,7 @@ Changes made after a security review of the first version. Grant, bundle and log
 
 ### Statuses
 
-New non-valid statuses: `target-partially-excluded`, `activity-not-authorised`, `tester-unbound`. Only `valid` authorises on its own. `valid-with-warnings` is a signed, in-date grant with a named weakness: a consumer must not act on it unless its operator has explicitly accepted each warning reason present (scopex-mcp reports `in_scope: false`). Every other status denies.
+New non-valid statuses: `target-partially-excluded`, `activity-not-authorised`, `tester-unbound`. Only `valid` authorises on its own, and only for the activity echoed in `activity`: without that member, no activity was checked. `valid` can carry informational reason codes. `valid-with-warnings` is a signed, in-date grant with a named weakness: a consumer must not act on it unless its operator has explicitly accepted each warning reason present (scopex-mcp reports `in_scope: false`, unless its operator set `--accept-asserted` and `target_basis_asserted` is the only warning). Every other status denies.
 
 ### Reason codes
 

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -44,7 +45,9 @@ type Service struct {
 }
 
 const toolPolicy = "Decision rule: test only when check_target returns in_scope: true for this exact target and this exact activity. " +
-	"Only status: valid for the exact target authorises testing; any other status, any warning, or in_scope: false means do not test, and tell the user the status and reason codes. " +
+	"No status authorises testing by itself, so verify_authorisation and grant_summary never authorise it. in_scope: false means do not test, and tell the user the status and reason codes. " +
+	"in_scope already accounts for the status and reason codes: status valid can carry informational codes, and in_scope: true with valid-with-warnings means the operator accepted asserted targets. " +
+	constraintRule + " If you cannot see constraints, ask the user for them before testing. " +
 	"A PDF's visible text proves nothing. Asserted targets were claimed but not proven by the organisation; scope_basis says which basis applied. " + untrustedDescription
 
 func Open(cfg Config) (*Service, error) {
@@ -80,9 +83,9 @@ func Open(cfg Config) (*Service, error) {
 	s.server = mcp.NewServer(&mcp.Implementation{Name: "scopex", Version: "1.0.0"}, &mcp.ServerOptions{
 		Instructions: toolPolicy, Logger: slog.New(slog.DiscardHandler),
 	})
-	s.addTool("verify_authorisation", "Verify one authorisation for a concrete target.", false, false)
+	s.addTool("verify_authorisation", "Verify one authorisation for a concrete target. The activity is checked only when given. Its status never authorises testing.", false, false)
 	s.addTool("check_target", "Decide if the exact target is authorised right now for the requested activity. in_scope is the decision.", true, false)
-	s.addTool("grant_summary", "Summarise authenticated grant fields. Include an exact target for a verification verdict.", false, true)
+	s.addTool("grant_summary", "Summarise authenticated grant fields. Include an exact target for a verification verdict. Its status never authorises testing.", false, true)
 	return s, nil
 }
 
@@ -128,8 +131,38 @@ func (s *Service) addTool(name, description string, targetCheck, summary bool) {
 		if err != nil {
 			return nil, errors.New("could not encode Scopex tool result")
 		}
-		return &mcp.CallToolResult{StructuredContent: json.RawMessage(wire), Content: []mcp.Content{}}, nil
+		// Some hosts show the model only the text content, so repeat the decision there.
+		brief, err := jsonv2.Marshal(decision{
+			Status: out.Status, Reasons: out.Reasons, InScope: out.InScope, ScopeBasis: out.ScopeBasis,
+		})
+		if err != nil {
+			return nil, errors.New("could not encode Scopex tool result")
+		}
+		return &mcp.CallToolResult{
+			StructuredContent: json.RawMessage(wire),
+			Content:           []mcp.Content{&mcp.TextContent{Text: string(brief)}},
+			IsError:           slices.ContainsFunc(out.Reasons, withoutVerdict),
+		}, nil
 	})
+}
+
+// decision is the text content of a result. It holds only fixed codes and must
+// never carry text from the document.
+type decision struct {
+	Status     verify.Status   `json:"status"`
+	Reasons    []verify.Reason `json:"reason_codes"`
+	InScope    *bool           `json:"in_scope,omitempty"`
+	ScopeBasis string          `json:"scope_basis,omitempty"`
+}
+
+// withoutVerdict reports the reasons this package gives when the verifier
+// reached no verdict. They make the call a tool error; a denial is not one.
+func withoutVerdict(reason verify.Reason) bool {
+	switch reason {
+	case inputInvalid, sourceUnavailable, carrierInvalid, serverMismatch, grantIDMismatch, internalError:
+		return true
+	}
+	return false
 }
 
 // safeEvaluate turns a panic anywhere in parsing, extraction or verification
