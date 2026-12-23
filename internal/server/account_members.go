@@ -110,8 +110,9 @@ func (s *Server) listMembers(w http.ResponseWriter, r *http.Request, a actor) {
 	writeJSON(w, http.StatusOK, map[string]any{"members": members, "next_cursor": cursor, "has_more": more})
 }
 
-// blockMember ends all sessions of a member and refuses new ones. New keys need
-// a session, so the member cannot enrol one either.
+// blockMember ends all sessions of a member, refuses new ones and takes back
+// their pending approvals. New keys need a session, so the member cannot enrol
+// one either. Keys already enrolled have to be revoked apart from this.
 func (s *Server) blockMember(w http.ResponseWriter, r *http.Request, a actor) {
 	principal := r.PathValue("principal")
 	if !a.admin {
@@ -135,6 +136,11 @@ func (s *Server) blockMember(w http.ResponseWriter, r *http.Request, a actor) {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM server_policy_requests WHERE org=? AND requested_by=?`, a.org, principal); err != nil {
+			return err
+		}
+		// A signature given before the block must not complete a grant after it.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM server_approvals WHERE principal=?
+			AND grant_id IN (SELECT id FROM server_drafts WHERE org=? AND published=0)`, principal, a.org); err != nil {
 			return err
 		}
 		return s.audit(ctx, tx, a, "member.block", principal)

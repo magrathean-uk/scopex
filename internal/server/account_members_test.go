@@ -184,3 +184,26 @@ func TestMembersArePaged(t *testing.T) {
 		t.Fatalf("%d members, more=%t", seen, more)
 	}
 }
+
+// A signature given before a member was blocked must not complete a grant.
+func TestBlockTakesBackPendingApprovals(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	alice, amir := f.login("alice"), f.login("amir")
+	aPrivate, bPrivate := generateSigner(t), generateSigner(t)
+	aKey, bKey := f.addSigner(alice, aPrivate, ""), f.addSigner(amir, bPrivate, "")
+	tester, _ := f.signup("x")
+	expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", map[string]int{"minimum_signers": 2}), http.StatusNoContent)
+	raw := expect(t, f.org(alice, http.MethodPost, "/v1/org/drafts", draftData(t, "", tester.TesterID)), http.StatusCreated)
+	path := "/v1/org/drafts/" + decodeValue[grant.Grant](t, raw).GrantID + "/sign"
+	expect(t, f.org(amir, http.MethodPost, path, signedGrant(t, bPrivate, bKey.KeyID, raw)), http.StatusAccepted)
+	principal := ""
+	for _, m := range f.members(alice) {
+		for _, key := range m.Keys {
+			if key.KeyID == bKey.KeyID {
+				principal = m.Principal
+			}
+		}
+	}
+	expect(t, f.org(alice, http.MethodPost, "/v1/org/members/"+principal+"/sessions/end", nil), http.StatusNoContent)
+	expect(t, f.org(alice, http.MethodPost, path, signedGrant(t, aPrivate, aKey.KeyID, raw)), http.StatusAccepted)
+}
