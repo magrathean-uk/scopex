@@ -28,17 +28,26 @@ import (
 
 func runScopex(t *testing.T, executable string, want int, args ...string) string {
 	t.Helper()
+	stdout, stderr := runCommand(t, executable, want, args...)
+	return stdout + stderr
+}
+
+func runCommand(t *testing.T, executable string, want int, args ...string) (stdout, stderr string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, executable, args...).CombinedOutput()
+	var out, errOut bytes.Buffer
+	cmd := exec.CommandContext(ctx, executable, args...)
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	err := cmd.Run()
 	var exit *exec.ExitError
 	switch {
 	case err == nil && want == 0:
 	case errors.As(err, &exit) && exit.ExitCode() == want:
 	default:
-		t.Fatalf("%s: expected exit %d, got %v: %s", args[0], want, err, out)
+		t.Fatalf("%s: expected exit %d, got %v: %s%s", args[0], want, err, &out, &errOut)
 	}
-	return string(out)
+	return out.String(), errOut.String()
 }
 
 func startWitness(t *testing.T, witness, seed, state, public string) string {
@@ -46,7 +55,7 @@ func startWitness(t *testing.T, witness, seed, state, public string) string {
 	// This process belongs to the test regardless of the readiness outcome.
 	ctx, cancel := context.WithCancel(t.Context())
 	cmd := exec.CommandContext(ctx, witness, "--name", "witness.example/test", "--seed-file", seed,
-		"--state", state, "--listen", "127.0.0.1:0", "--log-public-key", public)
+		"--state", state, "--listen", "127.0.0.1:0", "--log-public-key", public, "--init-state")
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		cancel()
@@ -152,8 +161,17 @@ func TestAnchorE2E(t *testing.T) {
 
 	watch := []string{"monitor", "follow", "--server", api.URL, "--domain", "alpha.example.test",
 		"--log-public-key", public, "--once", "--state", filepath.Join(dir, "monitor.json")}
-	if out := runScopex(t, scopex, 0, watch...); !strings.Contains(out, "key.add alpha signer") || strings.Count(out, "\n") != 1 {
+	out, status := runCommand(t, scopex, 0, watch...)
+	if !strings.Contains(out, "0 org.register alpha alpha.example.test -\n") || !strings.Contains(out, "key.add alpha signer") || strings.Count(out, "\n") != 2 {
 		t.Fatalf("initial monitor output: %q", out)
+	}
+	if !strings.Contains(status, "on trust") || !strings.Contains(status, "verified size 4") || !strings.Contains(status, "organisation alpha") {
+		t.Fatalf("initial monitor status: %q", status)
+	}
+	unknown := []string{"monitor", "follow", "--server", api.URL, "--domain", "absent.example.test",
+		"--log-public-key", public, "--once", "--state", filepath.Join(dir, "unknown.json")}
+	if out, status := runCommand(t, scopex, 3, unknown...); out != "" || !strings.Contains(status, "no registration found for this selector") {
+		t.Fatalf("monitor without a match: %q %q", out, status)
 	}
 	g := issueTestGrant(t, log, private, key, signer)
 	revokeTestGrantAndKey(t, log, private, key, signer, g)
@@ -196,10 +214,36 @@ func TestAnchorE2E(t *testing.T) {
 	if out := runScopex(t, scopex, 0, verify...); !strings.Contains(out, "Bitcoin timestamp verified") {
 		t.Fatalf("anchored bundle did not verify offline: %q", out)
 	}
+	for _, want := range []string{"log signature: verified", "witnesses: 1 verified", "delay -2m0s", "grant: not checked"} {
+		if out := runScopex(t, scopex, 0, verify...); !strings.Contains(out, want) {
+			t.Fatalf("anchor verify does not report %q: %q", want, out)
+		}
+	}
+	// The same commitment in blocks whose times do not fit the checkpoint.
+	header, err := os.ReadFile(headerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, block := range []struct {
+		offset time.Duration
+		want   int
+	}{{30 * time.Minute, 0}, {3 * time.Hour, 2}, {-3 * time.Hour, 2}} {
+		raw, err := hex.DecodeString(string(header))
+		if err != nil {
+			t.Fatal(err)
+		}
+		binary.LittleEndian.PutUint32(raw[68:72], uint32(baseTime.Add(block.offset).Unix()))
+		path := filepath.Join(dir, "other-header.hex")
+		if err := os.WriteFile(path, []byte(hex.EncodeToString(raw)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runScopex(t, scopex, block.want, "anchor", "verify", "--bundle", bundlePath, "--log-public-key", public,
+			"--header", path, "--height", strconv.Itoa(height), "--max-delay", "1h")
+	}
 	verify[len(verify)-1] = strconv.Itoa(height + 1)
 	runScopex(t, scopex, 2, verify...)
 
-	out := runScopex(t, scopex, 0, watch...)
+	out, _ = runCommand(t, scopex, 0, watch...)
 	if strings.Count(out, "\n") != 3 {
 		t.Fatalf("monitor emitted wrong number of new events: %q", out)
 	}
@@ -208,7 +252,7 @@ func TestAnchorE2E(t *testing.T) {
 			t.Fatalf("monitor omitted %q from %q", want, out)
 		}
 	}
-	if out := runScopex(t, scopex, 0, watch...); out != "" {
+	if out, _ := runCommand(t, scopex, 0, watch...); out != "" {
 		t.Fatalf("monitor replayed acknowledged events: %q", out)
 	}
 	oldLog, _ := openTestLog(t)

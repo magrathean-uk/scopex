@@ -53,13 +53,15 @@ func run(ctx context.Context, args []string) error {
 	seedPath := flags.String("seed-file", "", "private file containing the 32-byte witness seed")
 	algorithm := flags.String("algorithm", "mldsa44", "witness key algorithm (mldsa44 or ed25519)")
 	var (
-		listen *string
-		state  *string
-		keys   logKeys
+		listen    *string
+		state     *string
+		initState *bool
+		keys      logKeys
 	)
 	if !keygen {
 		listen = flags.String("listen", "127.0.0.1:8188", "HTTP listen address")
 		state = flags.String("state", "", "private SQLite witness state file")
+		initState = flags.Bool("init-state", false, "start a new state file; use it once, with a new witness key")
 		flags.Var(&keys, "log-public-key", "trusted Ed25519 signed-note log key (repeatable)")
 	}
 	if err := flags.Parse(args); err != nil {
@@ -95,12 +97,19 @@ func run(ctx context.Context, args []string) error {
 	}
 	startCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	witness, err := anchor.OpenWitness(startCtx, *state, signer, keys, time.Now)
+	open := anchor.OpenWitness
+	notes := []string{"witness verifier key " + signer.VerifierKey()}
+	if *initState {
+		open = anchor.InitWitness
+	} else if _, err := os.Lstat(*state); errors.Is(err, os.ErrNotExist) {
+		return errors.New("the witness state file is missing; restore it, or use --init-state with a new witness key")
+	}
+	witness, err := open(startCtx, *state, signer, keys, time.Now)
 	if err != nil {
 		return err
 	}
 	defer witness.Close()
-	return serve(ctx, *listen, witness.Handler())
+	return serve(ctx, *listen, witness.Handler(), notes)
 }
 
 func generate(name, algorithm, path string) error {
@@ -126,7 +135,7 @@ func generate(name, algorithm, path string) error {
 	return err
 }
 
-func serve(ctx context.Context, listen string, handler http.Handler) error {
+func serve(ctx context.Context, listen string, handler http.Handler, notes []string) error {
 	if strings.TrimSpace(listen) == "" {
 		return errors.New("witness listen address is required")
 	}
@@ -146,6 +155,9 @@ func serve(ctx context.Context, listen string, handler http.Handler) error {
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	fmt.Fprintf(os.Stderr, "witness listening on %s\n", listener.Addr())
+	for _, line := range notes {
+		fmt.Fprintln(os.Stderr, line)
+	}
 	select {
 	case err := <-done:
 		if !errors.Is(err, http.ErrServerClosed) {

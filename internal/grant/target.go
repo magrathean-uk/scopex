@@ -33,12 +33,14 @@ const (
 )
 
 // Selector is the tagged union shared by targets and exclusions.
+// Port is 0 for the default port and for every type without a port. That 0 is
+// written into the signed bytes of every selector, so the tag must not omit it.
 type Selector struct {
 	Type       TargetType `json:"type"`
 	Domain     string     `json:"domain,omitempty"`
 	Scheme     string     `json:"scheme,omitempty"`
 	Host       string     `json:"host,omitempty"`
-	Port       uint16     `json:"port,omitempty"`
+	Port       uint16     `json:"port"`
 	PathPrefix string     `json:"path_prefix,omitempty"`
 	CIDR       string     `json:"cidr,omitempty"`
 	Provider   string     `json:"provider,omitempty"`
@@ -222,6 +224,18 @@ func validPath(path string) bool {
 	return safePath(path)
 }
 
+// spacedDotSegment finds dot segments that some servers recognise only after
+// dropping trailing spaces. validPath leaves them alone, so that selectors
+// already signed stay valid.
+func spacedDotSegment(path string) bool {
+	for part := range strings.SplitSeq(path, "/") {
+		if part = strings.TrimRight(part, " "); part == "." || part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func safePath(path string) bool {
 	return len(path) <= 2048 && strings.HasPrefix(path, "/") &&
 		!strings.ContainsAny(path, "\\%?#;") && ValidText(path, 2048, false)
@@ -373,7 +387,7 @@ func parseURL(input string) (Query, error) {
 		return Query{}, errAmbiguousPath
 	}
 	return Query{kind: URL, host: host, ip: ip, scheme: scheme, port: port,
-		path: path, pathAlias: !validPath(path), MixedScript: mixed}, nil
+		path: path, pathAlias: !validPath(path) || spacedDotSegment(path), MixedScript: mixed}, nil
 }
 
 // Matches reports whether the normalised selector covers the parsed concrete target.

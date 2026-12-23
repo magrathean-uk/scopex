@@ -23,12 +23,14 @@ CREATE TABLE IF NOT EXISTS server_testers (
 	name TEXT NOT NULL,
 	public_key BLOB NOT NULL CHECK(length(public_key) = 32)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS server_testers_by_key ON server_testers(public_key);
 CREATE TABLE IF NOT EXISTS server_tokens (
 	id TEXT PRIMARY KEY,
 	tester TEXT NOT NULL REFERENCES server_testers(id),
 	digest BLOB NOT NULL UNIQUE CHECK(length(digest) = 32),
 	created_at TEXT NOT NULL
 ) STRICT;
+CREATE INDEX IF NOT EXISTS server_tokens_by_tester ON server_tokens(tester);
 CREATE TABLE IF NOT EXISTS server_keys (
 	org TEXT NOT NULL,
 	id TEXT NOT NULL,
@@ -146,6 +148,7 @@ func openState(ctx context.Context, path string) (*sql.DB, error) {
 		return nil, bad
 	}
 	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(8)
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		db.Close()
@@ -224,9 +227,12 @@ func scanDraft(row scanner) (draft, error) {
 	return d, err
 }
 
+// getDraft hides an unpublished draft after 14 days. A grant in the log stays
+// visible even when marking it as published failed.
 func (s *Server) getDraft(ctx context.Context, id string, a actor) (draft, error) {
 	d, err := scanDraft(s.state.QueryRowContext(ctx, `SELECT seq,id,org,tester,canonical,signers FROM server_drafts
-		WHERE id=? AND ((?<>'' AND tester=?) OR (?<>'' AND org=?)) AND (published=1 OR created>=?)`,
+		WHERE id=? AND ((?<>'' AND tester=?) OR (?<>'' AND org=?)) AND (published=1 OR created>=?
+		OR EXISTS (SELECT 1 FROM grants WHERE grants.id=server_drafts.id))`,
 		id, a.tester, a.tester, a.org, a.org, s.now().Add(-draftLifetime).Unix()))
 	return d, err
 }
@@ -239,6 +245,15 @@ func (s *Server) tester(ctx context.Context, id string) (grant.Tester, error) {
 		err = store.ErrNotFound
 	}
 	return tester, err
+}
+
+// reconciled completes the records of a grant that is in the log but whose
+// publication was not recorded. The caller sets the flag in the same transaction.
+func (s *Server) reconciled(ctx context.Context, tx *sql.Tx, id, org string) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM server_approvals WHERE grant_id=?", id); err != nil {
+		return err
+	}
+	return s.audit(ctx, tx, actor{org: org}, "grant.issue.reconciled", id)
 }
 
 // Reconcile the derived pending-list flag if a process was interrupted after
@@ -282,7 +297,15 @@ func (s *Server) reconcilePublication(ctx context.Context) error {
 			return err
 		}
 		for _, id := range published {
-			if _, err := s.state.ExecContext(ctx, "UPDATE server_drafts SET published=1 WHERE id=?", id); err != nil {
+			err := transact(ctx, s.state, func(tx *sql.Tx) error {
+				var org string
+				err := tx.QueryRowContext(ctx, "UPDATE server_drafts SET published=1 WHERE id=? RETURNING org", id).Scan(&org)
+				if err != nil {
+					return err
+				}
+				return s.reconciled(ctx, tx, id, org)
+			})
+			if err != nil {
 				return err
 			}
 		}

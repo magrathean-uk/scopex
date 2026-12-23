@@ -12,23 +12,30 @@ Constraints: a small testing firm cannot get DNS changed at the client for each 
 
 Parties: the **organisation** (owns targets), its **signers** (people entitled to authorise testing), the **tester** (firm or person, holds a tester key), the **verifier** (AI agent, tool or person), the **operator** (runs Scopex), **witnesses** and **monitors** (third parties watching the log).
 
-Trust goal: the operator cannot forge a grant, cannot hide one, and cannot rewrite history. Signing keys never leave the organisation's people. Everything the operator asserts is in an append-only log that others can audit.
+Trust goal: the operator cannot change a grant that a signer made and cannot use a signer's key, which is never sent to it. What the operator can still do has to be detected or refused by others:
+
+- Forging: it can enrol a key of its own for an organisation, sign a grant with it and log both. Under the default policy that grant verifies as `valid`, with `identity_operator_attested` as information only. A monitor that follows the organisation's domain reports the key and the grant. A verifier that sets both `--dns-check` and `--require-independent-identity` gives plain `valid` only when every signing key is listed in the `_scopex.<domain>` TXT record of a domain that covers the target.
+- Misleading: it serves the signing page and the revocation challenge, so it can mislead a signer about what is being signed.
+- Hiding, which means showing a verifier a log that monitors do not see: comparing checkpoints between independent readers detects it, and so do witness cosignatures checked with `scopex anchor verify`.
+- Rewriting: the consistency check against a checkpoint that a monitor or witness saved earlier detects it. A Bitcoin timestamp shows that a checkpoint existed by a given time.
+
+None of these controls is on by default, except the DNS lookup in `scopex-mcp`, which alone does not refuse an `idp-admin` key that DNS does not list. Monitors, witnesses and timestamps have to be set up, and grant verification checks neither cosignatures nor other readers' checkpoints. [LIMITATIONS.md](LIMITATIONS.md) lists what remains.
 
 ### Organisation identity (one-time, done by the organisation, not the tester)
 
-An organisation binds itself to its domain(s) once. Methods, each recorded with an assurance level:
+An organisation binds itself to its domain(s) once. `scopexd` registers organisations only through `oidc-tenant`. The level is the operator's statement. Methods, each recorded with an assurance level:
 
 | Method | How | Level |
 |---|---|---|
 | `oidc-tenant` | Signer logs in through the company identity provider (Google Workspace `hd` claim; Microsoft Entra tenant with verified domain). The provider-signed ID token is kept as evidence. | `tenant` |
-| `dns` | TXT record `_scopex.<domain>` holding an org key fingerprint. Optional, strongest, never required per engagement. | `domain-control` |
+| `dns` | TXT record `_scopex.<domain>` holding an org key fingerprint. Optional, never required per engagement. As a registration method it can be recorded only with the CLI (`scopex org add`), which does not check the record. | `domain-control` |
 | `eseal` | Qualified electronic seal or signature (eIDAS) over the org registration. Deferred past v1; keep the enum value. | `qualified` |
 
 ### Signers
 
 A signer enrols a key while authenticated through the organisation's identity provider:
 
-- WebAuthn passkey or hardware key (default; nothing to install, private key never leaves the authenticator), or
+- WebAuthn passkey or hardware key (default; nothing to install; the private key of a synced passkey can leave the device through the provider's sync, and Scopex accepts such passkeys and does not record it), or
 - a raw Ed25519 public key (automation, CLI, tests).
 
 Signer assurance is recorded per key: `idp-admin` when the provider attests an admin or security-admin role (Entra `wids` directory role claim for Global Administrator or Security Administrator; Google Workspace admin status through the Admin SDK when the scope is granted), `idp-member` for any tenant member, `domain-control` when the key fingerprint is in the DNS TXT record. Default verification policy accepts `idp-admin` or `domain-control`; `idp-member` grants verify with a warning status, so an intern cannot silently authorise a test. An organisation may set a policy requiring two signers.
@@ -51,7 +58,7 @@ An append-only Merkle tree (RFC 6962 hashing), with signed checkpoints in the C2
 
 Privacy: the log never holds targets, tester names or dates of the test window; only the salted grant digest. Anyone can see that organisation X issued a grant at time T; only holders of the grant can link it. That visibility is the point: an organisation (or anyone) can monitor the log for keys and grants issued in its name, as with Certificate Transparency.
 
-Anchoring: each checkpoint can be cosigned by independent witnesses (C2SP tlog-witness) and is periodically timestamped into Bitcoin through OpenTimestamps calendars. Both are pluggable and off by default in tests. This is what makes operator rewriting detectable by outsiders.
+Anchoring: each checkpoint can be cosigned by independent witnesses (C2SP tlog-witness) and periodically timestamped into Bitcoin through OpenTimestamps calendars. Both are pluggable and off unless they are configured. They make operator rewriting detectable by outsiders; a deployment without them relies on monitors alone.
 
 ### Bundle and PDF
 
@@ -69,12 +76,12 @@ Output: a structured verdict with `status` (`valid`, `valid-with-warnings`, `inv
 
 | Threat | Answer |
 |---|---|
-| Forged PDF | No valid signature, no log entry: `invalid`. |
+| Forged PDF | The visible text proves nothing and is never checked. Only the embedded bundle counts: without a valid signature and log entry it is `invalid`. Read the grant from the verifier, not from the page. |
 | Stolen genuine grant | Tester key proof of possession; without it `tester_bound=false` and the verdict says so. |
 | Insider without authority signs | Signer assurance levels, default policy, optional two-signer rule, org monitoring of its own log entries. |
-| Operator registers a fake org or key | Entries are public; identity evidence is provider-signed and checkable by bundle holders; DNS level cannot be faked by the operator. |
-| Operator rewrites or forks the log | Consistency proofs, witness cosignatures, Bitcoin timestamps. |
-| Use after revocation | Online revocation lookup; offline verdicts carry checkpoint age and a freshness limit. |
+| Operator registers a fake org or key | Entries are public, so a monitor sees them. `scopexd` keeps the identity evidence private and publishes only its digest, so holders of its bundles cannot check it. The independent check is DNS: `--dns-check` with `--require-independent-identity`. |
+| Operator rewrites or forks the log | Consistency proofs checked by monitors; witness cosignatures and Bitcoin timestamps where configured. |
+| Use after revocation | Only a live, signed revocation status protects. The age of the checkpoint in an offline bundle does not, because a revoked grant can be put into a fresh bundle. "Not revoked" is the operator's own signed statement. |
 | Look-alike targets | IDNA and normalisation before matching; mixed-script hostnames flagged. |
 | Prompt injection through grant text | Enumerated fields wherever possible; free text bounded and returned as labelled data. |
 
@@ -85,9 +92,26 @@ Output: a structured verdict with `status` (`valid`, `valid-with-warnings`, `inv
 - `scopex-mcp`: MCP server (stdio and HTTP) exposing `verify_authorisation`, `check_target`, `grant_summary` to AI agents; holds the tester key for proof of possession.
 - Go module, no cgo, builds and tests on Linux first; also macOS and Windows.
 
+### Dependencies
+
+The direct modules in `go.mod`, and why the standard library is not enough:
+
+| Module | Used by | Why |
+|---|---|---|
+| `filippo.io/edwards25519` | `internal/sig` | Checks that an Ed25519 public key is a canonical point in the prime subgroup; `crypto/ed25519` exposes no point arithmetic. |
+| `github.com/fxamacker/cbor/v2` | `internal/sig`, `internal/webauthnreg` | Strict CBOR decoding and CTAP2 encoding for passkeys; there is no CBOR package. |
+| `github.com/google/jsonschema-go` | `internal/mcpserver` (tests only) | Checks results against the MCP output schemas; there is no JSON Schema package. |
+| `github.com/modelcontextprotocol/go-sdk` | `internal/mcpserver` | The MCP protocol and its stdio and HTTP transports; there is no MCP package. |
+| `github.com/pdfcpu/pdfcpu` | `internal/pdfcarrier` | Writes and reads the PDF and its attachment; there is no PDF package. |
+| `golang.org/x/crypto` | `internal/anchor` | RIPEMD-160 and legacy Keccak-256, two hash operations of the OpenTimestamps proof format. `ripemd160` is deprecated but needed to verify old proofs. `crypto/sha3` has no legacy Keccak. |
+| `golang.org/x/mod` | `internal/tlog`, `internal/store`, `internal/verify`, `internal/anchor`, `internal/monitor`, `internal/mcpserver`, `cmd/scopex` | Signed notes and Merkle tree proofs; there is no package for either. |
+| `golang.org/x/net` | `internal/grant` | IDNA host names and the public suffix list; there is no public package for either. |
+| `golang.org/x/text` | `internal/pdfcarrier` | Windows-1252 encoding of the letter text; there is no character set package. |
+| `modernc.org/sqlite` | `internal/store`, `internal/anchor` | `database/sql` has no driver of its own; this one needs no cgo. |
+
 ## Non-goals (v1)
 
-Visual design, billing, eIDAS seals, Postgres, hosting and domain, being a legal contract (the grant references the real contract by digest if the parties want), authorising anything the organisation does not own.
+Visual design, billing, eIDAS seals, Postgres, hosting and domain, being a legal contract, authorising anything the organisation does not own.
 
 ## Changes since this design
 

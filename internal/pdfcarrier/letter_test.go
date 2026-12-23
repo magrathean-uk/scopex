@@ -1,12 +1,16 @@
 package pdfcarrier
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/grant"
+	"github.com/magrathean-uk/scopex/internal/sig"
 )
 
 func baseBundle(t *testing.T) bundle.Bundle {
@@ -94,6 +98,24 @@ func closingIntact(t *testing.T, pages [][]letterLine) {
 	}
 }
 
+// startsBlock reports whether a row can open a page: a heading, a field label
+// or the first row of a list entry.
+func startsBlock(l letterLine) bool {
+	if l.heading {
+		return true
+	}
+	if entry, ok := strings.CutPrefix(l.text, strings.Repeat(" ", entryIndent)); ok {
+		return entry != "" && entry[0] != ' '
+	}
+	for _, label := range []string{"Grant ID", "Organisation", "Domains", "Tester", "Tester key", "Contact", "From (UTC)", "Until (UTC)",
+		"Checkpoint", "Activities", "Constraints", "Daily hours", "Notes"} {
+		if strings.HasPrefix(l.text, label+"  ") {
+			return true
+		}
+	}
+	return false
+}
+
 func TestLetterPaginationBlocks(t *testing.T) {
 	base := baseBundle(t)
 	sawTwo := false
@@ -105,13 +127,10 @@ func TestLetterPaginationBlocks(t *testing.T) {
 			if len(pages) == 2 {
 				sawTwo = true
 				first := pages[1][0]
-				// Page two starts at a block: a heading or a field label, not
-				// a continuation row.
-				if !first.heading && !strings.HasPrefix(first.text, "  ") == false && !strings.HasPrefix(first.text, "  ") {
+				// Page two starts at a block: a heading, a field label or a
+				// list entry, not a continuation row.
+				if !startsBlock(first) {
 					t.Fatalf("page two starts mid-block: %q", first.text)
-				}
-				if strings.HasPrefix(first.text, "    ") || strings.HasPrefix(first.text, strings.Repeat(" ", fieldIndent)) {
-					t.Fatalf("page two starts with a continuation row: %q", first.text)
 				}
 				if strings.HasPrefix(first.text, "  ") && strings.Contains(first.text, "further") {
 					t.Fatalf("page two starts with a lone omission notice: %q", first.text)
@@ -187,6 +206,14 @@ func TestLetterDensestComposition(t *testing.T) {
 		}
 		b.Grant.Constraints.Flags = append(b.Grant.Constraints.Flags, b.Grant.Constraints.Flags...)
 		b.Grant.Constraints.BusinessHours = &grant.BusinessHours{Start: "09:00", End: "17:00", Timezone: strings.Repeat("Z", 100)}
+		b.Grant.Notes = strings.Repeat(long, 3)
+		// A revoked passkey gives the longest signer row and instructions.
+		key := b.Keys[0]
+		key.Enrolment.Entry.Alg = sig.WebAuthn
+		key.Enrolment.Entry.RoleTitle = long[:120]
+		key.Revocation = &bundle.EntryProof{Entry: key.Enrolment.Entry}
+		key.Revocation.Entry.RevokedAt = key.Enrolment.Entry.AddedAt.Add(time.Hour)
+		b.Keys = []bundle.KeyProof{key}
 		return b
 	}
 	url := "https://scopex.example.test/" + strings.Repeat("p", 160)
@@ -216,6 +243,53 @@ func TestLetterDensestComposition(t *testing.T) {
 		}
 	}
 	t.Logf("fullest second page: %d rows", maxRows)
+}
+
+func TestLetterStatesLimitsOfTheCheck(t *testing.T) {
+	flat := func(b bundle.Bundle) string {
+		return strings.Join(strings.Fields(strings.Join(texts(letter(b, "")), " ")), " ")
+	}
+	base := baseBundle(t)
+	fingerprint := sha256.Sum256(base.Grant.Tester.PublicKey)
+	plain := flat(base)
+	for _, want := range []string{
+		"Checkpoint 2026-12-05T12:00:00Z (UTC)", "younger than 24 hours", "ask the issuer for a fresh letter",
+		"Tester key SHA-256 " + base64.StdEncoding.EncodeToString(fingerprint[:]),
+		"Notes (free text from the grant) <fixture>",
+		"--origin ORIGIN.", "a signer key that is revoked or only idp-member",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("letter lacks %q", want)
+		}
+	}
+	for _, unwanted := range []string{"--rp-id", "key revoked"} {
+		if strings.Contains(plain, unwanted) {
+			t.Errorf("letter has %q for an active Ed25519 key", unwanted)
+		}
+	}
+
+	b := baseBundle(t)
+	b.Keys[0].Enrolment.Entry.Alg = sig.WebAuthn
+	b.Keys[0].Revocation = &bundle.EntryProof{Entry: b.Keys[0].Enrolment.Entry}
+	b.Keys[0].Revocation.Entry.RevokedAt = time.Date(2026, 12, 5, 11, 45, 0, 0, time.UTC)
+	b.Grant.Notes = strings.Repeat("call first ", 100)
+	b.Grant.Constraints.BusinessHours = &grant.BusinessHours{Start: "09:00", End: "17:00", Timezone: "Europe/London"}
+	rows := texts(letter(b, ""))
+	for i, row := range rows {
+		if strings.HasPrefix(row, "Notes ") && (!strings.Contains(rows[i+notesRows-1], "Further detail in the attached bundle.") ||
+			strings.HasPrefix(rows[i+notesRows], " ")) {
+			t.Errorf("long notes are not cut to %d rows with a marker: %q", notesRows, rows[i:i+notesRows+1])
+		}
+	}
+	changed := flat(b)
+	for _, want := range []string{
+		"--rp-id ID --allowed-origin ORIGIN", "signer-1 (idp-admin), key revoked 2026-12-05T11:45:00Z, Security",
+		"09:00 to 17:00 every day, including weekends (Europe/London)",
+	} {
+		if !strings.Contains(changed, want) {
+			t.Errorf("letter lacks %q", want)
+		}
+	}
 }
 
 func TestLetterHangingIndent(t *testing.T) {

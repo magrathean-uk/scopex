@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +33,7 @@ func requestID(ctx context.Context) string {
 type statusWriter struct {
 	http.ResponseWriter
 	status int
+	cause  error // behind an internal_error answer, for its class in the log
 }
 
 func (w *statusWriter) WriteHeader(code int) {
@@ -64,11 +67,16 @@ func (s *Server) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	// Route templates avoid logging credentials, query parameters and IDs.
 	route := "unmatched"
 	defer func() {
-		if recover() != nil {
+		// The value of a panic can hold private data: log its type only.
+		if value := recover(); value != nil {
 			if w.status == 0 {
 				problem(w, r, http.StatusInternalServerError, "internal_error")
 			}
-			s.logger.Error("request panic", "request_id", requestID(r.Context()), "route", route)
+			s.logger.Error("request panic", "request_id", requestID(r.Context()), "route", route,
+				"panic_type", fmt.Sprintf("%T", value), "stack", callStack())
+		}
+		if w.cause != nil {
+			s.logFailure(r.Context(), "request failed", w.cause, "operation", route)
 		}
 		s.logger.Info("request", "request_id", requestID(r.Context()), "route", route,
 			"status", w.status, "duration_ms", time.Since(start).Milliseconds())
@@ -109,6 +117,42 @@ func (s *Server) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	route = pattern
 	s.mux.ServeHTTP(w, r)
+}
+
+// callStack names the calling functions and lines. Unlike debug.Stack it
+// leaves out the argument words, which can hold parts of digests.
+func callStack() []string {
+	pcs := make([]uintptr, 32)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs)])
+	var stack []string
+	for {
+		frame, more := frames.Next()
+		stack = append(stack, fmt.Sprintf("%s:%d", frame.Function, frame.Line))
+		if !more {
+			return stack
+		}
+	}
+}
+
+// logFailure records the class of an error. Its text can hold private data.
+func (s *Server) logFailure(ctx context.Context, message string, err error, attrs ...any) {
+	state := "live"
+	var netErr net.Error // A lookup that timed out need not wrap DeadlineExceeded.
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded),
+		errors.As(err, &netErr) && netErr.Timeout():
+		state = "deadline"
+	case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
+		state = "cancelled"
+	}
+	s.logger.Error(message, append([]any{"request_id", requestID(ctx),
+		"error_type", fmt.Sprintf("%T", err), "context", state}, attrs...)...)
+}
+
+func keepCause(w http.ResponseWriter, err error) {
+	if out, ok := w.(*statusWriter); ok {
+		out.cause = err
+	}
 }
 
 func (s *Server) clientIP(r *http.Request) string {
@@ -162,27 +206,35 @@ func failed(w http.ResponseWriter, r *http.Request, err error) {
 		problem(w, r, http.StatusConflict, "conflict")
 	case errors.Is(err, errInvalid):
 		problem(w, r, http.StatusBadRequest, "invalid_request")
-	case errors.Is(err, errBusy):
-		problem(w, r, http.StatusServiceUnavailable, "busy")
+	case errors.Is(err, errDNS):
+		problem(w, r, http.StatusServiceUnavailable, "dns_unavailable")
 	case errors.Is(err, errQuota):
 		w.Header().Set("Retry-After", "3600")
 		problem(w, r, http.StatusTooManyRequests, "quota_exceeded")
 	case errors.Is(err, errForbidden):
 		problem(w, r, http.StatusForbidden, "forbidden")
+	case errors.Is(err, errAdminRole):
+		problem(w, r, http.StatusForbidden, "admin_role_required")
+	case errors.Is(err, errInitialDomain):
+		problem(w, r, http.StatusForbidden, "company_domain_required")
 	default:
+		keepCause(w, err)
 		problem(w, r, http.StatusInternalServerError, "internal_error")
 	}
 }
 
 var (
-	errInvalid   = errors.New("invalid request")
-	errForbidden = errors.New("forbidden")
-	errBusy      = errors.New("busy")
+	errInvalid       = errors.New("invalid request")
+	errForbidden     = errors.New("forbidden")
+	errAdminRole     = errors.New("key needs an administrator session")
+	errInitialDomain = errors.New("organisation has no domain of its own")
+	errDNS           = errors.New("DNS lookup failed")
 )
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	raw, err := canon.Marshal(value)
 	if err != nil {
+		keepCause(w, err)
 		w.Header().Set("Cache-Control", "no-store")
 		writeRaw(w, http.StatusInternalServerError, []byte(`{"error":"internal_error"}`))
 		return

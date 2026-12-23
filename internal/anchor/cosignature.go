@@ -283,21 +283,27 @@ func (p WitnessPolicy) keys() (map[keyIdentity]witnessKey, error) {
 // Verify checks cosignatures appended to the note or carried in bundle extras.
 // The caller must authenticate the checkpoint's log signature separately.
 func (p WitnessPolicy) Verify(signed []byte, extras [][]byte) error {
+	_, err := p.Count(signed, extras)
+	return err
+}
+
+// Count makes the checks of Verify and returns how many configured witnesses signed.
+func (p WitnessPolicy) Count(signed []byte, extras [][]byte) (int, error) {
 	keys, err := p.keys()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	cp, err := parseCheckpoint(signed)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if err := (tlog.Extras{Cosignatures: extras}).Validate(); err != nil {
-		return err
+		return 0, err
 	}
 	for _, wire := range extras {
 		lines, err := parseSignatureLines(wire)
 		if err != nil || len(lines) != 1 {
-			return errors.New("invalid bundle cosignature")
+			return 0, errors.New("invalid bundle cosignature")
 		}
 		cp.lines = append(cp.lines, lines[0])
 	}
@@ -308,14 +314,14 @@ func (p WitnessPolicy) Verify(signed []byte, extras [][]byte) error {
 			continue
 		}
 		if !verifyLine(key, cp, line) {
-			return errors.New("invalid cosignature from a configured witness")
+			return 0, errors.New("invalid cosignature from a configured witness")
 		}
 		good[key.keyIdentity] = true
 	}
 	if len(good) < p.Require {
-		return errors.New("witness quorum not met")
+		return 0, errors.New("witness quorum not met")
 	}
-	return nil
+	return len(good), nil
 }
 
 func verifyLine(key witnessKey, cp checkpoint, line signatureLine) bool {

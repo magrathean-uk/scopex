@@ -255,8 +255,11 @@ func TestOIDCOnboardingAndIsolation(t *testing.T) {
 	path, binder := f.startLogin("alice")
 	wrong := &http.Cookie{Name: loginCookie, Value: authz.Token()}
 	expect(t, f.call(http.MethodGet, path, nil, nil, wrong), http.StatusUnauthorized)
-	expect(t, f.call(http.MethodGet, path+"&state="+authz.Token(), nil, nil, binder), http.StatusUnauthorized)
-	expect(t, f.call(http.MethodGet, path, nil, nil, binder), http.StatusSeeOther)
+	for _, repeated := range []string{"&state=" + authz.Token(), "&code=other", "&error=a&error=b"} {
+		expect(t, f.call(http.MethodGet, path+repeated, nil, nil, binder), http.StatusUnauthorized)
+	}
+	// Providers may add response parameters at any time.
+	expect(t, f.call(http.MethodGet, path+"&later_addition=1", nil, nil, binder), http.StatusSeeOther)
 	expect(t, f.call(http.MethodGet, path, nil, nil, binder), http.StatusUnauthorized)
 	f.idp.mu.Lock()
 	exchanges := f.idp.exchanges
@@ -415,6 +418,97 @@ func TestTwoSignersPublicationAndRevocation(t *testing.T) {
 	expect(t, f.call(http.MethodPost, "/v1/verify", presenterBody, nil, nil), http.StatusNotFound)
 	verifyPrivacy(t, f, g.GrantID)
 	assertAudit(t, f, tester)
+}
+
+type issuedPage struct {
+	Grants []issuedSummary `json:"grants"`
+	Cursor int64           `json:"next_cursor"`
+	More   bool            `json:"has_more"`
+}
+
+// An organisation can list its issued grants and turn the digest of a public
+// log event into the grant ID that revocation needs.
+func TestOrganisationListsIssuedGrants(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	x := issueOne(t, f)
+	other := f.login("other")
+	list := func(c cookieHeader, params string) issuedPage {
+		t.Helper()
+		return decodeValue[issuedPage](t, expect(t, f.org(c, http.MethodGet, "/v1/org/grants"+params, nil), http.StatusOK))
+	}
+	newDraft := func() ([]byte, grant.Grant) {
+		t.Helper()
+		raw := expect(t, f.org(x.org, http.MethodPost, "/v1/org/drafts", draftData(t, "", x.tester.TesterID)), http.StatusCreated)
+		return raw, decodeValue[grant.Grant](t, raw)
+	}
+	newDraft() // stays pending between the two issued grants
+	raw, second := newDraft()
+	expect(t, f.org(x.org, http.MethodPost, "/v1/org/drafts/"+second.GrantID+"/sign",
+		signedGrant(t, x.private, x.key.KeyID, raw)), http.StatusOK)
+
+	// An issued grant is listed even if its published flag was not updated.
+	if _, err := f.app.state.ExecContext(t.Context(), "UPDATE server_drafts SET published=0 WHERE id=?", x.grant.GrantID); err != nil {
+		t.Fatal(err)
+	}
+	all := list(x.org, "")
+	if len(all.Grants) != 2 || all.More || all.Grants[0].ID != x.grant.GrantID || all.Grants[1].ID != second.GrantID {
+		t.Fatalf("unexpected issued grants %+v", all)
+	}
+	digest := x.bundle.Issue.Entry.GrantDigest
+	first := all.Grants[0]
+	if first.Digest != digest || !first.IssuedAt.Equal(x.grant.IssuedAt) || !first.NotBefore.Equal(x.grant.NotBefore) ||
+		!first.NotAfter.Equal(x.grant.NotAfter) || len(first.SignerKeyIDs) != 1 || first.SignerKeyIDs[0] != x.key.KeyID ||
+		first.RevokedAt != nil {
+		t.Fatalf("unexpected grant summary %+v", first)
+	}
+	var paged []string
+	page := issuedPage{More: true}
+	for range 3 {
+		if !page.More {
+			t.Fatal("paging ended early")
+		}
+		page = list(x.org, fmt.Sprintf("?cursor=%d&limit=1", page.Cursor))
+		for _, g := range page.Grants {
+			paged = append(paged, g.ID)
+		}
+	}
+	if page.More || len(paged) != 2 || paged[0] != x.grant.GrantID || paged[1] != second.GrantID {
+		t.Fatalf("unexpected pages %v, more=%t", paged, page.More)
+	}
+
+	// Look up the digest as the monitor prints it and as other routes take it.
+	padded := url.QueryEscape(base64.StdEncoding.EncodeToString(digest[:]))
+	for _, form := range []string{fmt.Sprintf("%x", digest), encodeURL(digest[:]), padded} {
+		if got := list(x.org, "?digest="+form); len(got.Grants) != 1 || got.Grants[0].ID != x.grant.GrantID || got.More {
+			t.Fatalf("digest %s gave %+v", form, got)
+		}
+		if got := list(other, "?digest="+form); len(got.Grants) != 0 {
+			t.Fatal("another organisation resolved the digest")
+		}
+	}
+	if got := list(other, ""); len(got.Grants) != 0 {
+		t.Fatal("another organisation can list the grants")
+	}
+	for _, params := range []string{"?digest=", "?digest=abcd", "?limit=0", "?unknown=1", "?limit=1&digest=" + encodeURL(digest[:])} {
+		expect(t, f.org(x.org, http.MethodGet, "/v1/org/grants"+params, nil), http.StatusBadRequest)
+	}
+	expect(t, f.call(http.MethodGet, "/v1/org/grants", nil, nil, nil), http.StatusUnauthorized)
+	expect(t, f.tester(x.tester, http.MethodGet, "/v1/org/grants", nil), http.StatusUnauthorized)
+
+	// The listed ID is enough to revoke, and the list then shows it.
+	uri := "/v1/org/grants/" + first.ID + "/revoke"
+	options := decodeValue[signOptionsResponse](t, expect(t,
+		f.org(x.org, http.MethodPost, uri+"/options", keySelection{x.key.KeyID}), http.StatusOK))
+	envelope, err := sig.Sign(x.key.KeyID, x.private, options.Challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, f.org(x.org, http.MethodPost, uri, signingRequest{Signature: envelope, Ceremony: options.CeremonyID}), http.StatusNoContent)
+	all = list(x.org, "")
+	if len(all.Grants) != 2 || all.Grants[0].RevokedAt == nil || !all.Grants[0].RevokedAt.Equal(options.RevokedAt) ||
+		all.Grants[1].RevokedAt != nil {
+		t.Fatalf("unexpected revocation state %+v", all)
+	}
 }
 
 func (f *httpFixture) head() checkpointResponse {

@@ -71,7 +71,7 @@ SCOPEX_FIXTURE_ACTION=calendar SCOPEX_FIXTURE_OUTPUT="$work/calendar.json" \
 calendar_pid=$!
 "$work/witness" keygen --name witness.e2e.test --algorithm ed25519 --seed-file "$work/witness.seed" >"$work/witness.pub"
 "$work/witness" --seed-file "$work/witness.seed" --algorithm ed25519 --name witness.e2e.test --listen 127.0.0.1:0 \
-    --state "$work/witness.sqlite" --log-public-key "$(cat "$work/log.pub")" 2>"$work/witness.log" &
+    --state "$work/witness.sqlite" --init-state --log-public-key "$(cat "$work/log.pub")" 2>"$work/witness.log" &
 witness_pid=$!
 witness_address=
 for ((attempt=0; attempt<100; attempt++)); do
@@ -87,23 +87,34 @@ jq -n --arg path "$work/state.sqlite" --arg origin "$origin" --arg key "$work/lo
     --arg witness "http://$witness_address" --arg wkey "$(cat "$work/witness.pub")" --arg calendar "$calendar_url" \
     --arg progress "$work/anchor.progress" '
     {listen:"127.0.0.1:0",public_origin:"http://localhost",database:$path,log_origin:$origin,log_key_file:$key,
-     allow_test_oidc:true,ip_per_minute:500,account_per_minute:500,providers:{fake:$provider[0]},
+     allow_test_oidc:true,ip_per_minute:500,account_per_minute:500,providers:{fake:$provider[0],removed:$provider[0]},
      anchoring:{witnesses:[{url:$witness,key:$wkey}],witness_quorum:1,calendars:[$calendar],
                 bitcoin_explorer:$calendar,interval_seconds:1,progress_file:$progress}}' >"$work/config.json"
 
-"$work/scopexd" -config "$work/config.json" >"$work/server.log" 2>&1 &
-daemon_pid=$!
-address=
-for ((attempt=0; attempt<100; attempt++)); do
-    address="$(jq -Rr 'fromjson? | select(.msg == "scopexd listening") | .address' "$work/server.log")"
-    [[ "$address" == 127.0.0.1:* ]] && break
-    kill -0 "$daemon_pid" 2>/dev/null || { printf '%s\n' 'scopexd exited early' >&2; exit 1; }
-    sleep 0.05
-done
-[[ "$address" == 127.0.0.1:* ]]
-# curl honours Secure cookies for localhost. Route the localhost test origin to
-# the ephemeral listener without changing either the cookie origin or DNS.
-http=(curl --silent --show-error --noproxy '*' --max-time 8 --connect-to "localhost:80:$address")
+# start_daemon <SCOPEXD_PROVIDERS value>
+start_daemon() {
+    : >"$work/server.log" # A restart must not read the previous address.
+    SCOPEXD_PROVIDERS="$1" "$work/scopexd" -config "$work/config.json" >"$work/server.log" 2>&1 &
+    daemon_pid=$!
+    address=
+    for ((attempt=0; attempt<100; attempt++)); do
+        address="$(jq -Rr 'fromjson? | select(.msg == "scopexd listening") | .address' "$work/server.log")"
+        [[ "$address" == 127.0.0.1:* ]] && break
+        kill -0 "$daemon_pid" 2>/dev/null || { printf '%s\n' 'scopexd exited early' >&2; exit 1; }
+        sleep 0.05
+    done
+    [[ "$address" == 127.0.0.1:* ]]
+    # curl honours Secure cookies for localhost. Route the localhost test origin to
+    # the ephemeral listener without changing either the cookie origin or DNS.
+    http=(curl --silent --show-error --noproxy '*' --max-time 8 --connect-to "localhost:80:$address")
+}
+stop_daemon() {
+    kill -TERM "$daemon_pid"
+    wait "$daemon_pid"
+    daemon_pid=
+    grep -q '"msg":"scopexd shut down"' "$work/server.log"
+}
+start_daemon "$(jq -c '{fake:.}' "$work/provider.json")"
 
 request() {
     local expected="$1" label="$2" url="$3" code
@@ -131,6 +142,14 @@ tcall() {
 json=(-H 'Content-Type: application/json')
 request 200 readiness http://localhost/readyz
 request 200 login-page http://localhost/login
+# The variable replaces the file's providers, so its extra entry is gone.
+request 200 providers http://localhost/v1/providers
+jq -e '.==["fake"]' "$work/body" >/dev/null
+# The page's policy must allow its style sheet, which wraps the grant text.
+request 200 passkeys-page http://localhost/passkeys
+grep -qF 'href="/passkeys.css"' "$work/body"
+grep -qF "; style-src 'self'" "$work/headers"
+request 200 passkeys-style http://localhost/passkeys.css
 for signer in alice amir; do
     request 302 login http://localhost/v1/login/fake -c "$work/$signer.jar"
     authorize="$(location)"
@@ -290,8 +309,17 @@ acall 204 revoke-key alice "/v1/org/keys/$alice_key/revoke" "$alice_csrf" -X POS
 request 200 public-key-revocation "http://localhost/v1/log/orgs/$org_id/keys/$alice_key/revocation"
 jq -e '.revoked_at != null' "$work/body" >/dev/null
 
-kill -TERM "$daemon_pid"
-wait "$daemon_pid"
-daemon_pid=
-grep -q '"msg":"scopexd shut down"' "$work/server.log"
+stop_daemon
+
+# A verifier clock behind the log still applies a proved, later grant revocation.
+verdict="$("$cli" --json bundle verify --bundle "$work/bundle.json" --log-public-key "$work/log.pub" \
+    --origin "$origin" --target "$target" --db "$work/state.sqlite" --log-key "$work/log.key" \
+    --at "$(jq -er .issued_at "$work/grant.json")" || true)"
+jq -e '.status=="revoked" and (.reason_codes | index("grant_revoked"))' <<<"$verdict" >/dev/null
+
+# An empty variable removes every provider in the file.
+start_daemon ''
+request 200 no-providers http://localhost/v1/providers
+jq -e '.==[]' "$work/body" >/dev/null
+stop_daemon
 printf '%s\n' 'Scopex server workflow passed.'

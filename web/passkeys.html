@@ -5,40 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Scopex passkeys and grants</title>
   <script src="/ceremony.js" defer></script>
-  <style>
-    :root { color-scheme: light dark; }
-    body { margin: 0; padding: 1rem; font-family: system-ui, sans-serif; line-height: 1.5; overflow-wrap: break-word; }
-    main { max-width: 88ch; margin: 0 auto; }
-    p, ul { max-width: 68ch; }
-    h1 { font-size: 1.5rem; margin: 0 0 .75rem; }
-    h2, legend { font-size: 1.15rem; font-weight: bold; margin: 0 0 .5rem; padding: 0; }
-    section, fieldset { margin: 0 0 1.5rem; }
-    section { padding: 0; }
-    fieldset { min-width: 0; border: 1px solid; border-radius: .25rem; padding: .75rem 1rem 1rem; }
-    legend { padding: 0 .4rem; font-style: italic; }
-    label { display: block; margin: .75rem 0 .25rem; font-weight: 600; }
-    input, select { display: block; max-width: 100%; box-sizing: border-box; font: inherit; }
-    #dns-domain { width: 40ch; }
-    #grant-id { width: 28ch; font-family: ui-monospace, monospace; }
-    #key { width: 44ch; }
-    .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: .75rem 0; }
-    button { font: inherit; }
-    p[role="status"], p[role="alert"] { margin: .5rem 0; }
-    p:empty, pre:empty { display: none; }
-    [hidden] { display: none !important; }
-    ul { margin: .5rem 0; padding-left: 1.5rem; }
-    li { margin: .25rem 0; overflow-wrap: anywhere; }
-    pre { margin: .25rem 0 1rem; padding: .5rem; border: 1px solid; border-radius: .25rem; max-width: 88ch; box-sizing: border-box; white-space: pre-wrap; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: .9rem; }
-    @media (max-width: 480px) {
-      ul { padding-left: 1rem; }
-      fieldset { padding: .5rem .75rem .75rem; }
-    }
-  </style>
+  <link rel="stylesheet" href="/passkeys.css">
 </head>
 <body>
   <main id="passkeys">
     <h1>Scopex passkeys and grants</h1>
     <p><a href="/login">Sign in again</a> (use this to switch account or if your session has ended)</p>
+    <p id="signed-in-as"></p>
+    <div class="actions"><button id="sign-out" disabled>Sign out</button></div>
+    <p id="sign-out-status" role="status"></p>
     <section aria-labelledby="register-heading">
       <h2 id="register-heading">Register a passkey</h2>
       <label for="dns-domain">Domain with a DNS key proof (optional)</label>
@@ -54,10 +29,22 @@
       <p id="review-status" role="status"></p>
       <p id="earlier-status" role="status"></p>
       <p id="asserted-warning" role="alert" hidden><strong>Warning:</strong> targets marked Asserted are not under a domain your organisation proved. Sign only if you own or are authorised to approve testing of each one.</p>
-      <ul id="targets"></ul>
-      <p id="tester-text" hidden>Contact and notes below were written by the tester and are not checked.</p>
       <div id="grant-box" hidden>
+        <h3>Targets</h3>
+        <ul id="targets"></ul>
+        <h3>Exclusions</h3>
+        <p>An address exclusion does not apply to host names, even to one that resolves into it. The names must be excluded too.</p>
+        <ul id="exclusions"></ul>
+        <h3>Tester</h3>
+        <p>Key fingerprint (SHA-256) of the tester's key. This page calculated it. Compare it with the one you expect for this tester:</p>
+        <pre id="fingerprint"></pre>
+        <h3>Free text, not checked</h3>
+        <p>The tester chose the name. The contact and notes were written by whoever made the draft: the tester or a member of your organisation. A fingerprint in this text means nothing.</p>
+        <ul id="tester"></ul>
+        <h3>Terms</h3>
+        <ul id="terms"></ul>
         <h3 id="grant-label">Exact grant text</h3>
+        <p>Invisible and direction-changing characters and unusual spaces are shown as codes such as \u{202E}. Your signature covers the original characters.</p>
         <pre id="grant" aria-labelledby="grant-label" tabindex="0"></pre>
       </div>
     </section>
@@ -77,6 +64,10 @@
       </div>
       <p id="revoke-status" role="status"></p>
     </fieldset>
+    <section id="signed-out" hidden>
+      <h1 id="signed-out-heading" tabindex="-1">Signed out</h1>
+      <p><a href="/login">Sign in</a></p>
+    </section>
   </main>
 </body>
 </html>

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -182,6 +183,18 @@ func TestWitnessClientAndPersistedState(t *testing.T) {
 	if _, err := AttachCosignatures(t.Context(), log, newCP, single); err != nil {
 		t.Fatal(err)
 	}
+	// A failing witness is named even when the other one meets the quorum.
+	broken := httptest.NewServer(http.NotFoundHandler())
+	defer broken.Close()
+	partial, err := NewWitnessClient([]WitnessEndpoint{routes[0], {broken.URL, keys[1]}}, 1, StoreConsistency(log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failures []string
+	partial.Report = func(err error) { failures = append(failures, err.Error()) }
+	if _, err := partial.Augment(t.Context(), newCP.Signed); err != nil || len(failures) != 1 || !strings.HasPrefix(failures[0], "witness 2: ") {
+		t.Fatalf("failing witness was not reported: %v %q", err, failures)
+	}
 	// Refreshing one witness retains evidence from the other.
 	err = log.View(t.Context(), func(r store.Reader) error {
 		saved, err := r.LatestCheckpoint()
@@ -207,6 +220,38 @@ func TestWitnessClientAndPersistedState(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestWitnessStateIdentity(t *testing.T) {
+	_, public := testLogKeys(t, logOrigin)
+	signer := signerForTest(t, "witness.example/one", "ed25519")
+	clock := func() time.Time { return testTime }
+	path := filepath.Join(t.TempDir(), "witness.sqlite")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenWitness(t.Context(), path, signer, []string{public}, clock); err == nil {
+		t.Fatal("opened a state file without a pinned identity")
+	}
+	w, err := InitWitness(t.Context(), path, signer, []string{public}, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var synchronous int
+	if err := w.db.QueryRowContext(t.Context(), "PRAGMA synchronous").Scan(&synchronous); err != nil || synchronous != 3 {
+		t.Fatalf("witness state does not use synchronous=EXTRA: %d %v", synchronous, err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InitWitness(t.Context(), path, signer, []string{public}, clock); err == nil {
+		t.Fatal("initialised a state file that already holds an identity")
+	}
+	other := signerForTest(t, "witness.example/two", "ed25519")
+	if _, err := OpenWitness(t.Context(), path, other, []string{public}, clock); err == nil {
+		t.Fatal("opened the state of another identity")
+	}
+	openTestWitness(t, path, signer, public)
 }
 
 func TestWitnessRefusesForkAndRollback(t *testing.T) {

@@ -346,6 +346,24 @@ func TestRetiredSignerWarnsEvenWhenStrong(t *testing.T) {
 	}
 }
 
+// docs/DESIGN.md states this trust boundary: an admin key that only the operator
+// vouches for is accepted, even with a DNS check, until the verifier also
+// requires independent identity.
+func TestUnlistedAdminKeyNeedsIndependentIdentityPolicy(t *testing.T) {
+	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
+	f.policy.KeyIdentity = DNSIdentity{Resolver: &fakeTXT{}}
+	for _, tc := range []struct {
+		independent bool
+		want        Status
+	}{{false, Valid}, {true, ValidWithWarnings}} {
+		f.policy.RequireIndependentIdentity = tc.independent
+		v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, nil)
+		if v.Status != tc.want || v.IdentityBasis != IdentityOperatorAttested || !hasReason(v, IdentityOperatorAttestedReason) {
+			t.Errorf("require independent identity %t: got %+v, want %s", tc.independent, v, tc.want)
+		}
+	}
+}
+
 type testRevocations struct {
 	at  time.Time
 	err error

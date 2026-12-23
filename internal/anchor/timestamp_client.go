@@ -20,6 +20,9 @@ const (
 	maxCalendarLookups = 16
 )
 
+// ErrCalendar means that a calendar lookup failed or gave an unusable answer.
+var ErrCalendar = errors.New("calendar lookup failed")
+
 // DefaultCalendars are directly addressable public calendar endpoints. Keeping
 // a fixed allowlist avoids following arbitrary URIs received in pending proofs.
 func DefaultCalendars() []string {
@@ -161,7 +164,10 @@ receive:
 }
 
 // Upgrade obtains candidate extensions from configured URLs only. An extension
-// is accepted only after it proves a path to a trusted Bitcoin header.
+// is accepted only after it proves a path to a trusted Bitcoin header. It returns
+// ErrTimestampPending only if a calendar still has the commitment waiting and no
+// header lookup failed, joined with ErrCalendar for each other calendar that
+// failed. Otherwise the error joins what went wrong.
 func (c *TimestampClient) Upgrade(ctx context.Context, proof []byte, digest [32]byte, headers HeaderSource) ([]byte, TimestampAttestation, error) {
 	if headers == nil {
 		return nil, TimestampAttestation{}, errors.New("Bitcoin header source is required")
@@ -172,8 +178,15 @@ func (c *TimestampClient) Upgrade(ctx context.Context, proof []byte, digest [32]
 	}
 	ctx, cancel := context.WithTimeout(ctx, 6*requestTimeout)
 	defer cancel()
-	if attestation, err := verifyBitcoin(ctx, root, headers); err == nil {
+	attestation, err := verifyBitcoin(ctx, root, headers)
+	if err == nil {
 		return bytes.Clone(proof), attestation, nil
+	}
+	var failures []error
+	var waiting bool
+	headerFailed := errors.Is(err, ErrHeaderSource)
+	if headerFailed {
+		failures = append(failures, err)
 	}
 	type pending struct {
 		node *otsNode
@@ -192,21 +205,38 @@ func (c *TimestampClient) Upgrade(ctx context.Context, proof []byte, digest [32]
 		return len(jobs) == maxCalendarLookups
 	})
 	for _, job := range jobs {
-		if err := ctx.Err(); err != nil {
-			return nil, TimestampAttestation{}, err
+		if ctx.Err() != nil {
+			break
 		}
 		attempt, stop := context.WithTimeout(ctx, requestTimeout)
 		raw, err := c.transport.Lookup(attempt, job.base, bytes.Clone(job.node.message))
 		stop()
-		if err != nil || len(raw) > maxCalendarReply {
+		if errors.Is(err, ErrTimestampPending) {
+			waiting = true
 			continue
 		}
-		part, err := parseTimestamp(raw, job.node.message)
+		if err == nil && len(raw) > maxCalendarReply {
+			err = errors.New("calendar reply exceeds its size limit")
+		}
+		var part *otsNode
+		if err == nil {
+			part, err = parseTimestamp(raw, job.node.message)
+		}
 		if err != nil {
+			failures = append(failures, fmt.Errorf("%w: %w", ErrCalendar, err))
 			continue
 		}
 		attestation, err := verifyBitcoin(ctx, part, headers)
-		if err != nil {
+		switch {
+		case errors.Is(err, ErrTimestampPending):
+			waiting = true
+			continue
+		case errors.Is(err, ErrHeaderSource):
+			headerFailed = true
+			failures = append(failures, err)
+			continue
+		case err != nil:
+			failures = append(failures, fmt.Errorf("%w: %w", ErrCalendar, err))
 			continue
 		}
 		job.node.merge(part)
@@ -217,12 +247,15 @@ func (c *TimestampClient) Upgrade(ctx context.Context, proof []byte, digest [32]
 		return upgraded, attestation, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, TimestampAttestation{}, err
+		return nil, TimestampAttestation{}, errors.Join(append(failures, err)...)
+	}
+	if waiting && !headerFailed {
+		return nil, TimestampAttestation{}, errors.Join(append(failures, ErrTimestampPending)...)
 	}
 	if len(jobs) == 0 {
-		return nil, TimestampAttestation{}, errors.New("no permitted pending calendar could upgrade the proof")
+		failures = append(failures, errors.New("no permitted pending calendar could upgrade the proof"))
 	}
-	return nil, TimestampAttestation{}, ErrTimestampPending
+	return nil, TimestampAttestation{}, errors.Join(failures...)
 }
 
 // Resolve pending URIs to the configured copy of an endpoint, never to a

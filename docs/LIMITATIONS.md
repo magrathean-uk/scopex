@@ -1,13 +1,24 @@
 # Known limitations
 
-- Operator trust for identity. With the default policy, the binding between an organisation and its signer keys is attested by the Scopex operator and published in the log (`identity_basis: operator-attested`). It is auditable, not operator-proof. Operator-independent proof today is the DNS record `_scopex.<domain>` checked by the verifier (`--dns-check`, `--require-independent-identity`).
+- Operator trust for identity. With the default policy, the binding between an organisation and its signer keys is attested by the Scopex operator and published in the log (`identity_basis: operator-attested`). It is auditable, not operator-proof. Operator-independent proof today is the DNS record `_scopex.<domain>` checked by the verifier (`--dns-check` and `--require-independent-identity`; in `scopex bundle verify` the first implies the second).
 - Asserted targets. An organisation can list assets outside its verified domains (IP ranges, cloud accounts, other domains). These verify as `valid-with-warnings` with `target_basis_asserted`, never plain `valid`; nobody has proved ownership.
 - Two-signer policy lives in server state, not in the log, and offline verification counts keys rather than people.
-- The passkey signing page is served by the operator. A malicious operator could show one grant and obtain a signature over another. The Ed25519 CLI path does not have this weakness.
-- The DNS check at key enrolment uses one resolver and no DNSSEC.
+- The passkey signing page is served by the operator. A malicious operator could show one grant and obtain a signature over another. Signing a grant with the CLI does not have this weakness. Revoking through `scopexd` with a raw key does: it means signing a digest that the server chose, so recompute it first from the organisation ID, the grant digest and the time, as in [WIRE.md](WIRE.md).
+- The DNS check at key enrolment uses one resolver and no DNSSEC. The verifier's DNS check (`--dns-check`) has no DNSSEC either, so use a resolver you trust.
+- The organisation's assurance level (`organisation_assurance`) is the operator's statement.
+- Offline verification does not show that a grant was revoked, whatever the age of the checkpoint: a revoked grant can be put into a fresh bundle.
+- "Not revoked" is the operator's word. Run the monitor and check that your revocation appears in the log.
+- Verifying a grant does not check witness cosignatures. `scopex anchor verify` does that separately.
 - `scopexd /v1/verify` returns the verdict without the `in_scope` decision and takes no `activity`; `scopex-mcp` does both.
 - `scopex-mcp` without `--server-url` leaves the tester proof optional and cannot check revocation live.
 - URL path exclusions are normalised conservatively but do not cover every server-specific alias (for example NTFS stream and short-name forms).
+- A URL exclusion covers one scheme and port. The same path on another port or over `http` instead of `https` is not excluded.
+- Address exclusions (`cidr`) do not apply to host names, even when a name resolves into the excluded range. Exclude the names too.
+- Tester sign-up asks for no proof of the private key. Someone who knows a tester's public key can sign up with it and use up that tester's 20 open drafts in an organisation that allows the key. The organisation can then draft for the tester itself, or discard the drafts.
+- Synced passkeys are accepted and not marked as such.
+- Authenticators that offer only RS256 cannot be enrolled.
+- On Windows, key files and databases get no owner-only protection; they keep the access rights of their folder.
+- The ID token of the first signer to sign in for an organisation is kept in the server's database.
 - Whole-script confusable hostnames are not flagged; matching is exact after IDNA normalisation.
 - The default log origin `scopex` is not unique per deployment; set your own.
 - Not yet built: eIDAS seal as an identity method, a Postgres store. Not yet tested: live Google Workspace and Microsoft Entra tenants, hardware security keys.

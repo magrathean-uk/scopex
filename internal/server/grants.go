@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json/jsontext"
 	"errors"
 	"net/http"
@@ -94,6 +96,12 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 		return nil, err
 	}
 	a.org = org
+	// Sign-up asks for no proof of the key, so drafts that others made under a
+	// tester's key must not stop the organisation from drafting for that tester.
+	keyLimit, orgLimit := maxDraftsPerOrg, maxDraftsPerOrg
+	if a.tester != "" {
+		keyLimit, orgLimit = maxDraftsPerTester, maxDraftsByTesters
+	}
 	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		if err := s.sweepDrafts(ctx, tx); err != nil {
 			return err
@@ -101,9 +109,11 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 		result, err := tx.ExecContext(ctx, `INSERT INTO server_drafts(id,org,tester,canonical,signers,expires,expires_at,created)
 			SELECT ?,?,?,?,?,?,?,?
 			WHERE (SELECT count(*) FROM server_drafts WHERE tester=? AND published=0)<?
+			AND (SELECT count(*) FROM server_drafts AS d JOIN server_testers AS t ON t.id=d.tester
+				WHERE d.org=? AND d.published=0 AND t.public_key=?)<?
 			AND (SELECT count(*) FROM server_drafts WHERE org=? AND published=0)<?`,
 			g.GrantID, org, testerID, body, required, g.NotAfter.Unix(), g.NotAfter.Format(timeFormat), s.now().Unix(),
-			testerID, maxDraftsPerTester, org, maxDraftsPerOrg)
+			testerID, maxDraftsPerTester, org, tester.PublicKey, keyLimit, org, orgLimit)
 		if err := affected(result, err); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return errQuota
@@ -113,6 +123,70 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 		return s.audit(ctx, tx, a, "grant.draft.create", g.GrantID)
 	})
 	return body, err
+}
+
+// unissued finds a draft of the caller's organisation and refuses one that is
+// in the log. The caller holds s.writes.
+func (s *Server) unissued(ctx context.Context, a actor, id string) (draft, error) {
+	d, err := s.getDraft(ctx, id, a)
+	if err != nil {
+		return d, err
+	}
+	if _, err := s.getIssued(ctx, d.id, d.org); err == nil {
+		return d, store.ErrConflict
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return d, err
+	}
+	return d, nil
+}
+
+func (s *Server) discardDraft(w http.ResponseWriter, r *http.Request, a actor) {
+	ctx := r.Context()
+	s.writes.Lock()
+	defer s.writes.Unlock()
+	if err := s.requireSigner(ctx, a); err != nil {
+		failed(w, r, err)
+		return
+	}
+	d, err := s.unissued(ctx, a, r.PathValue("grant"))
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
+		if err := deleteDrafts(ctx, tx, `SELECT ?`, d.id); err != nil {
+			return err
+		}
+		return s.audit(ctx, tx, a, "grant.draft.discard", d.id)
+	})
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) withdrawApproval(w http.ResponseWriter, r *http.Request, a actor) {
+	ctx := r.Context()
+	s.writes.Lock()
+	defer s.writes.Unlock()
+	d, err := s.unissued(ctx, a, r.PathValue("grant"))
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, "DELETE FROM server_approvals WHERE grant_id=? AND principal=?", d.id, a.principal)
+		if err := affected(result, err); err != nil {
+			return err
+		}
+		return s.audit(ctx, tx, a, "grant.sign.withdraw", d.id)
+	})
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 type draftSummary struct {
@@ -185,6 +259,116 @@ func (s *Server) pendingDrafts(w http.ResponseWriter, r *http.Request, a actor) 
 	writeJSON(w, http.StatusOK, map[string]any{"drafts": pending, "next_cursor": cursor, "has_more": more})
 }
 
+type issuedSummary struct {
+	ID           string       `json:"grant_id"`
+	Digest       canon.Digest `json:"grant_digest"`
+	IssuedAt     time.Time    `json:"issued_at"`
+	NotBefore    time.Time    `json:"not_before"`
+	NotAfter     time.Time    `json:"not_after"`
+	SignerKeyIDs []string     `json:"signer_key_ids"`
+	RevokedAt    *time.Time   `json:"revoked_at"`
+}
+
+func summariseIssued(issued store.IssuedGrant) issuedSummary {
+	summary := issuedSummary{ID: issued.Grant.GrantID, Digest: issued.Entry.GrantDigest, IssuedAt: issued.Entry.IssuedAt,
+		NotBefore: issued.Grant.NotBefore, NotAfter: issued.Grant.NotAfter, SignerKeyIDs: issued.Entry.SignerKeyIDs}
+	if issued.Revocation != nil {
+		summary.RevokedAt = &issued.Revocation.Entry.RevokedAt
+	}
+	return summary
+}
+
+// monitorDigest reads a grant digest as `scopex monitor follow` prints it (hex),
+// as JSON output, webhooks and this listing write it (padded base64), or as the
+// other routes take it (unpadded base64url).
+func monitorDigest(raw string) (canon.Digest, bool) {
+	if digest, err := hex.DecodeString(raw); err == nil && len(digest) == len(canon.Digest{}) {
+		return canon.Digest(digest), true
+	}
+	if digest, err := base64.StdEncoding.Strict().DecodeString(raw); err == nil && len(digest) == len(canon.Digest{}) {
+		return canon.Digest(digest), true
+	}
+	return pathDigest(raw)
+}
+
+// issuedGrants lists the organisation's issued grants, or the one grant with
+// the given digest, so that a public log event can be traced to a grant ID.
+func (s *Server) issuedGrants(w http.ResponseWriter, r *http.Request, a actor) {
+	q, err := query(r, "cursor", "limit", "digest")
+	cursor, limit, pageErr := pageNumbers(q.Get("cursor"), q.Get("limit"))
+	if err != nil || pageErr != nil {
+		failed(w, r, errInvalid)
+		return
+	}
+	ctx := r.Context()
+	grants := make([]issuedSummary, 0)
+	if q.Has("digest") {
+		digest, ok := monitorDigest(q.Get("digest"))
+		if !ok || q.Has("cursor") || q.Has("limit") {
+			failed(w, r, errInvalid)
+			return
+		}
+		err := s.log.View(ctx, func(reader store.Reader) error {
+			issued, err := reader.GrantByDigest(a.org, digest)
+			if err == nil {
+				grants = append(grants, summariseIssued(issued))
+			}
+			return err
+		})
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			failed(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"grants": grants, "next_cursor": cursor, "has_more": false})
+		return
+	}
+	// The log decides what is issued: the published flag can lag behind it.
+	rows, err := s.state.QueryContext(ctx, "SELECT seq,id FROM server_drafts WHERE org=? AND seq>? ORDER BY seq LIMIT ?",
+		a.org, cursor, limit+1)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	var more bool
+	ids := make([]string, 0, limit)
+	for rows.Next() {
+		if int64(len(ids)) >= limit {
+			more = true
+			break
+		}
+		var id string
+		if err := rows.Scan(&cursor, &id); err != nil {
+			rows.Close()
+			failed(w, r, err)
+			return
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		failed(w, r, err)
+		return
+	}
+	err = s.log.View(ctx, func(reader store.Reader) error {
+		for _, id := range ids {
+			issued, err := reader.Grant(id)
+			if errors.Is(err, store.ErrNotFound) {
+				continue // Still a draft.
+			}
+			if err != nil {
+				return err
+			}
+			grants = append(grants, summariseIssued(issued))
+		}
+		return nil
+	})
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"grants": grants, "next_cursor": cursor, "has_more": more})
+}
+
 func (s *Server) readGrant(w http.ResponseWriter, r *http.Request, a actor) {
 	d, err := s.getDraft(r.Context(), r.PathValue("grant"), a)
 	if err != nil {
@@ -237,7 +421,7 @@ func (s *Server) signOptions(w http.ResponseWriter, r *http.Request, a actor) {
 		failed(w, r, err)
 		return
 	}
-	owner, key, err := s.activeKey(ctx, a, input.KeyID)
+	owner, key, err := s.approvalKey(ctx, a, input.KeyID)
 	if err != nil {
 		failed(w, r, err)
 		return
@@ -399,7 +583,7 @@ func (s *Server) approve(r *http.Request, a actor, input signingRequest) (approv
 	if err != nil {
 		return result, err
 	}
-	owner, key, err := s.activeKey(ctx, a, input.Signature.KeyID)
+	owner, key, err := s.approvalKey(ctx, a, input.Signature.KeyID)
 	if err != nil {
 		return result, err
 	}
@@ -409,7 +593,10 @@ func (s *Server) approve(r *http.Request, a actor, input signingRequest) (approv
 	digest := canon.Sum(d.body)
 	if key.Entry.Alg == sig.WebAuthn {
 		c, err := s.takeCeremony(r, a, signGrant, input.Ceremony, d.id, key.Entry.KeyID)
-		if err != nil || c.challenge != digest {
+		if err != nil {
+			return result, err
+		}
+		if c.challenge != digest {
 			return result, errForbidden
 		}
 	} else if input.Ceremony != "" {
@@ -483,7 +670,8 @@ func (s *Server) recordPublication(ctx context.Context, a actor, grantID string)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditTimeout)
 	defer cancel()
 	err := transact(ctx, s.state, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, "UPDATE server_drafts SET published=1 WHERE id=?", grantID); err != nil {
+		result, err := tx.ExecContext(ctx, "UPDATE server_drafts SET published=1 WHERE id=?", grantID)
+		if err := affected(result, err); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM server_approvals WHERE grant_id=?", grantID); err != nil {

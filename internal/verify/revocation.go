@@ -141,8 +141,10 @@ func (r checkedRevocations) missingKeys(q RevocationQuery) []string {
 	return missing
 }
 
-// checkRevocations keeps authenticated positive proofs even when absence cannot
-// be authenticated for every subject. Only a complete answer renews freshness.
+// checkRevocations keeps every revocation proved under an authentic checkpoint,
+// whatever the checkpoint's age, because a revocation is permanent. Time,
+// consistency with the bundle and the absence statement decide only whether the
+// answer is complete. Only a complete answer renews freshness.
 func checkRevocations(s RevocationStatus, q RevocationQuery, old tlog.Head, issue bundle.EntryProof,
 	keys map[string]bundle.KeyProof, at time.Time, policy Policy) (checkedRevocations, bool) {
 	maxAge := policy.MaxRevocationAge
@@ -150,12 +152,12 @@ func checkRevocations(s RevocationStatus, q RevocationQuery, old tlog.Head, issu
 		maxAge = DefaultMaxRevocationAge
 	}
 	head, err := tlog.VerifyCheckpoint([]byte(s.Checkpoint), policy.LogOrigin, policy.LogVerifierKey)
-	if !s.valid() || err != nil || head.Time.Before(old.Time) || head.Time.After(at.Add(maxFutureSkew)) ||
-		at.Sub(head.Time) > maxAge || tlog.VerifyConsistency(old, head, s.Consistency) != nil {
+	if !s.valid() || err != nil {
 		return checkedRevocations{}, false
 	}
 	checked := checkedRevocations{keys: make(map[string]bundle.EntryProof, len(keys))}
-	complete := true
+	complete := !head.Time.Before(old.Time) && !head.Time.After(at.Add(maxFutureSkew)) &&
+		at.Sub(head.Time) <= maxAge && tlog.VerifyConsistency(old, head, s.Consistency) == nil
 	for _, proved := range s.Revocations {
 		e := proved.Entry
 		if e.OrgID != q.OrgID || e.RevokedAt.After(head.Time) || checkProof(head, proved) != nil {
@@ -164,7 +166,9 @@ func checkRevocations(s RevocationStatus, q RevocationQuery, old tlog.Head, issu
 		}
 		switch e.Type {
 		case tlog.GrantRevoke:
-			if checked.grant != nil || e.GrantDigest != q.GrantDigest || proved.Proof.Index <= issue.Proof.Index ||
+			// The leaf may precede the bundle's issue leaf: logging a revoked
+			// grant a second time does not bring it back.
+			if checked.grant != nil || e.GrantDigest != q.GrantDigest ||
 				e.RevokedAt.Before(issue.Entry.IssuedAt) {
 				complete = false
 				continue

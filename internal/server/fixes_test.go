@@ -154,6 +154,13 @@ func TestDraftBreadthAndAssertedTargets(t *testing.T) {
 		t.Fatalf("basis not recorded: %+v", g.Targets)
 	}
 	page := string(expect(t, f.call(http.MethodGet, "/ceremony.js", nil, nil, nil), http.StatusOK))
+	if !strings.Contains(page, `/(?! )[\p{Cf}\p{Z}\p{Cc}\p{Default_Ignorable_Code_Point}]/gu`) {
+		t.Fatal("review page leaves invisible characters in a grant's text invisible")
+	}
+	html := string(expect(t, f.call(http.MethodGet, "/passkeys", nil, nil, nil), http.StatusOK))
+	if at := strings.Index(html, `id="fingerprint"`); at < 0 || at > strings.Index(html, `id="tester"`) {
+		t.Fatal("the tester's free text stands before the calculated fingerprint, so it can imitate it")
+	}
 	if !strings.Contains(page, `target.basis === "asserted"`) || !strings.Contains(page, `"Asserted: "`) {
 		t.Fatal("review page does not flag asserted targets")
 	}

@@ -8,10 +8,12 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"time"
 
+	//lint:ignore SA1019 Historical OpenTimestamps proofs use this operation; it protects nothing on its own.
 	"golang.org/x/crypto/ripemd160"
 	"golang.org/x/crypto/sha3"
 )
@@ -41,6 +43,8 @@ const (
 var (
 	errOTSFormat        = errors.New("invalid OpenTimestamps proof format")
 	ErrTimestampPending = errors.New("OpenTimestamps proof is pending Bitcoin attestation")
+	// ErrHeaderSource means that a proof could not be checked, not that it is wrong.
+	ErrHeaderSource = errors.New("Bitcoin header lookup failed and no other attestation matches")
 )
 
 // otsNode represents all the attestations and operations branching from one
@@ -338,8 +342,10 @@ func verifyBitcoin(ctx context.Context, root *otsNode, headers HeaderSource) (Ti
 	if headers == nil {
 		return TimestampAttestation{}, errors.New("Bitcoin header source is required")
 	}
+	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, 3*requestTimeout)
 	defer cancel()
+	var lookupErr error
 	cache := make(map[uint32]BitcoinHeader)
 	attempted := make(map[uint32]bool)
 	var result TimestampAttestation
@@ -358,6 +364,8 @@ func verifyBitcoin(ctx context.Context, root *otsNode, headers HeaderSource) (Ti
 				header, err := headers.Header(ctx, item.height)
 				if err == nil {
 					cache[item.height] = header
+				} else if lookupErr == nil {
+					lookupErr = err
 				}
 			}
 			if header, ok := cache[item.height]; ok && header.MerkleRoot() == [32]byte(node.message) {
@@ -370,6 +378,10 @@ func verifyBitcoin(ctx context.Context, root *otsNode, headers HeaderSource) (Ti
 	switch {
 	case found:
 		return result, nil
+	case caller.Err() != nil:
+		return result, caller.Err()
+	case lookupErr != nil:
+		return result, fmt.Errorf("%w: %w", ErrHeaderSource, lookupErr)
 	case ctx.Err() != nil:
 		return result, ctx.Err()
 	case hasBitcoin:

@@ -80,8 +80,14 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 	for _, envelope := range b.Signatures {
 		key, exists := keys[envelope.KeyID]
 		entry := key.Enrolment.Entry
-		if !exists || entry.Alg != envelope.Alg ||
-			sig.Verify(envelope, entry.PublicKey, digest, policy.WebAuthn) != nil {
+		if !exists || entry.Alg != envelope.Alg {
+			return v.with(Invalid, SignatureInvalid)
+		}
+		if envelope.Alg == sig.WebAuthn && (policy.WebAuthn.RPID == "" || len(policy.WebAuthn.Origins) == 0) {
+			// Without these settings a genuine passkey signature cannot be told from a forged one.
+			return v.with(Unverifiable, PolicyInvalid)
+		}
+		if sig.Verify(envelope, entry.PublicKey, digest, policy.WebAuthn) != nil {
 			return v.with(Invalid, SignatureInvalid)
 		}
 		fingerprint, err := sig.KeyFingerprint(entry.Alg, entry.PublicKey)
@@ -136,19 +142,7 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 	}
 	legacyRevocations := policy.RevocationStatus == nil && (policy.Revocations != nil || policy.KeyRevocations != nil)
 
-	// Live DNS evidence is the only key-level check independent of the operator.
-	var dnsAccepted map[canon.Digest]bool
-	dnsAll := policy.KeyIdentity != nil
-	if dnsAll {
-		listed := make([]canon.Digest, 0, len(signerIDs))
-		for _, id := range signerIDs {
-			listed = append(listed, keyFingerprints[id])
-		}
-		dnsAccepted = policy.KeyIdentity.VerifyKeys(ctx, org, listed)
-	}
-
-	strong := 0
-	member := false
+	// Bind every signer key to the log before reporting anything from the grant.
 	for _, id := range signerIDs {
 		key := keys[id]
 		entry := key.Enrolment.Entry
@@ -159,21 +153,61 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 		if entry.AddedAt.After(g.IssuedAt) {
 			return v.with(Invalid, KeyNotYetEnrolled)
 		}
-		assurance := SignerAssurance{KeyID: id, Level: entry.Assurance}
-		if policy.KeyIdentity != nil && !dnsAccepted[keyFingerprints[id]] {
-			dnsAll = false
-			if assurance.Level == tlog.SignerDomainControl {
-				// A logged domain-control level that DNS no longer backs is only an operator claim.
-				assurance.Level = tlog.IDPMember
-				v.add(DomainControlUnverified)
-			}
+		if revoke := key.Revocation; revoke != nil &&
+			(!tlog.SameKey(entry, revoke.Entry) || revoke.Proof.Index <= key.Enrolment.Proof.Index ||
+				revoke.Entry.RevokedAt.After(head.Time)) {
+			return v.with(Invalid, LogBindingInvalid)
 		}
-		if key.Revocation != nil {
-			revoke := key.Revocation
-			if !tlog.SameKey(entry, revoke.Entry) || revoke.Proof.Index <= key.Enrolment.Proof.Index ||
-				revoke.Entry.RevokedAt.After(head.Time) {
-				return v.with(Invalid, LogBindingInvalid)
-			}
+	}
+
+	// The DNS check needs the matched targets. A target error is reported in its turn below.
+	match, matchErr := g.MatchTarget(target)
+
+	// Live DNS evidence is the only key-level check independent of the operator.
+	var dnsAccepted map[canon.Digest]bool
+	dnsAll := false
+	if policy.KeyIdentity != nil {
+		asked := org
+		asked.Domains, dnsAll = identityDomains(g, match.Targets, org.Domains)
+		listed := make([]canon.Digest, 0, len(signerIDs))
+		for _, id := range signerIDs {
+			listed = append(listed, keyFingerprints[id])
+		}
+		dnsAccepted = policy.KeyIdentity.VerifyKeys(ctx, asked, listed)
+		for _, fingerprint := range listed {
+			dnsAll = dnsAll && dnsAccepted[fingerprint]
+		}
+	}
+
+	// The grant is authentic from here on, so every later answer carries these fields.
+	switch {
+	case dnsAll:
+		v.IdentityBasis = IdentityDNSVerified
+	case v.IdentityEvidenceVerified:
+		v.IdentityBasis = IdentityEvidenceVerified
+	default:
+		v.IdentityBasis = IdentityOperatorAttested
+	}
+	v.Untrusted = &UntrustedText{TesterName: g.Tester.Name, Contact: g.Contact, Notes: g.Notes}
+	v.Activities = slices.Clone(g.Activities)
+	constraints := g.Constraints
+	constraints.Flags = slices.Clone(g.Constraints.Flags)
+	if constraints.Flags == nil {
+		constraints.Flags = []grant.ConstraintFlag{}
+	}
+	v.Constraints = &constraints
+
+	strong := 0
+	member := false
+	for _, id := range signerIDs {
+		key := keys[id]
+		assurance := SignerAssurance{KeyID: id, Level: key.Enrolment.Entry.Assurance}
+		if policy.KeyIdentity != nil && !dnsAccepted[keyFingerprints[id]] && assurance.Level == tlog.SignerDomainControl {
+			// A logged domain-control level that DNS no longer backs is only an operator claim.
+			assurance.Level = tlog.IDPMember
+			v.add(DomainControlUnverified)
+		}
+		if revoke := key.Revocation; revoke != nil {
 			assurance.RevokedAt = revoke.Entry.RevokedAt
 			if revoke.Proof.Index <= b.Issue.Proof.Index {
 				v.Signers = append(v.Signers, assurance)
@@ -204,13 +238,7 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 		}
 	}
 
-	switch {
-	case dnsAll:
-		v.IdentityBasis = IdentityDNSVerified
-	case v.IdentityEvidenceVerified:
-		v.IdentityBasis = IdentityEvidenceVerified
-	default:
-		v.IdentityBasis = IdentityOperatorAttested
+	if v.IdentityBasis == IdentityOperatorAttested {
 		if policy.RequireIndependentIdentity {
 			v.warn(IdentityOperatorAttestedReason)
 		} else {
@@ -228,14 +256,6 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 		v.warn(SignerMemberAssurance)
 	}
 
-	v.Untrusted = &UntrustedText{TesterName: g.Tester.Name, Contact: g.Contact, Notes: g.Notes}
-	v.Activities = slices.Clone(g.Activities)
-	constraints := g.Constraints
-	constraints.Flags = slices.Clone(g.Constraints.Flags)
-	if constraints.Flags == nil {
-		constraints.Flags = []grant.ConstraintFlag{}
-	}
-	v.Constraints = &constraints
 	if knownActivity(policy.Activity) {
 		v.Activity = policy.Activity
 	}
@@ -256,8 +276,7 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 	if !g.Constraints.AllowsTime(at) {
 		return v.with(NotYetValid, OutsideBusinessHours)
 	}
-	match, err := g.MatchTarget(target)
-	if err != nil {
+	if matchErr != nil {
 		return v.with(TargetNotInScope, TargetInvalid)
 	}
 	if match.MixedScript {
@@ -317,7 +336,8 @@ func Verify(ctx context.Context, b bundle.Bundle, target string, at time.Time, p
 				v.warn(KeyRevokedAfterIssuance)
 			}
 		}
-		if checked.grant != nil && !checked.grant.Entry.RevokedAt.After(at) {
+		// A proved revocation is final, even if the verifier's clock is behind the log's.
+		if checked.grant != nil {
 			return v.with(Revoked, GrantRevoked)
 		}
 	case legacyRevocations && policy.Revocations != nil:
@@ -360,6 +380,32 @@ func knownActivity(a grant.Activity) bool {
 		return true
 	}
 	return false
+}
+
+// identityDomains returns the logged domains whose DNS records may vouch for
+// the signer keys, and whether listing every key there earns dns-verified.
+// With matched org-domain targets these are the domains that cover all of them.
+func identityDomains(g grant.Grant, matched []int, logged []string) ([]string, bool) {
+	var selectors []grant.Selector
+	for _, i := range matched {
+		selector := g.Targets[i].Selector
+		if g.Targets[i].Basis == grant.OrgDomain && selector.Basis(logged) == grant.OrgDomain {
+			selectors = append(selectors, selector)
+		}
+	}
+	if len(selectors) == 0 {
+		// Several domains and no target to choose by: no single owner is proved.
+		return slices.Clone(logged), len(logged) == 1
+	}
+	var covering []string
+	for _, domain := range logged {
+		if !slices.ContainsFunc(selectors, func(s grant.Selector) bool {
+			return s.Basis([]string{domain}) != grant.OrgDomain
+		}) {
+			covering = append(covering, domain)
+		}
+	}
+	return covering, len(covering) != 0
 }
 
 func checkProof(head tlog.Head, proved bundle.EntryProof) error {

@@ -26,17 +26,23 @@ CREATE INDEX IF NOT EXISTS server_sessions_by_expiry ON server_sessions(expires)
 
 // Sessions are stored by the SHA-256 of their cookie secret so an organisation
 // can still revoke after a deploy; the secret itself is never stored.
-func (s *Server) loadSession(ctx context.Context, key authz.Hash) (session, bool) {
+func (s *Server) loadSession(ctx context.Context, key authz.Hash) (session, bool, error) {
 	var x session
 	var admin int
 	var stored []byte
 	err := s.state.QueryRowContext(ctx, `SELECT digest,org,principal,admin,csrf FROM server_sessions
 		WHERE digest=? AND expires>?`, key[:], s.now().Unix()).Scan(&stored, &x.org, &x.principal, &admin, &x.csrf)
-	if err != nil || !authz.Equal(stored, key[:]) {
-		return session{}, false
+	if errors.Is(err, sql.ErrNoRows) {
+		return session{}, false, nil
+	}
+	if err != nil {
+		return session{}, false, err
+	}
+	if !authz.Equal(stored, key[:]) {
+		return session{}, false, nil
 	}
 	x.admin = admin == 1
-	return x, true
+	return x, true, nil
 }
 
 func (s *Server) saveSession(ctx context.Context, key authz.Hash, x session, replaced *authz.Hash) error {

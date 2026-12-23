@@ -225,7 +225,7 @@ func TestMonitorFollowsAndResumesAllOrganisationEvents(t *testing.T) {
 	key, signer := addInitialLog(t, log, private)
 	server := httptest.NewServer(publicLog(func() *store.SQLite { return log }, public, nil))
 	defer server.Close()
-	cfg := Config{Server: server.URL, Domain: "ALPHA.EXAMPLE.TEST.", LogPublicKey: public,
+	cfg := Config{Server: server.URL, Domains: []string{"ALPHA.EXAMPLE.TEST."}, LogPublicKey: public,
 		StatePath: filepath.Join(t.TempDir(), "state.json")}
 	var events []Event
 	emit := func(_ context.Context, event Event) error {
@@ -253,12 +253,13 @@ func TestMonitorFollowsAndResumesAllOrganisationEvents(t *testing.T) {
 	if err := w.Poll(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	want := []tlog.EntryType{tlog.KeyAdd, tlog.GrantIssue, tlog.GrantRevoke, tlog.KeyRevoke}
+	want := []tlog.EntryType{tlog.OrgRegister, tlog.KeyAdd, tlog.GrantIssue, tlog.GrantRevoke, tlog.KeyRevoke}
+	indexes := []int64{0, 3, 4, 5, 6}
 	if len(events) != len(want) {
 		t.Fatalf("wrong number of matching events: %d", len(events))
 	}
 	for i, event := range events {
-		if event.Index != int64(i+3) || event.Entry.OrgID != "alpha" || event.Entry.Type != want[i] {
+		if event.Index != indexes[i] || event.Entry.OrgID != "alpha" || event.Entry.Type != want[i] {
 			t.Fatalf("unexpected event %d: %v", i, event)
 		}
 	}
@@ -268,7 +269,7 @@ func TestMonitorFollowsAndResumesAllOrganisationEvents(t *testing.T) {
 	if files, err := os.ReadDir(filepath.Dir(cfg.StatePath)); err != nil || len(files) != 1 || files[0].Name() != "state.json" {
 		t.Fatalf("monitor left extra state files: %v %v", files, err)
 	}
-	cfg.Domain = "beta.example.test"
+	cfg.Domains = []string{"beta.example.test"}
 	if _, err := Open(cfg, emit); err == nil {
 		t.Fatal("accepted a cursor belonging to a different selector")
 	}
@@ -321,12 +322,55 @@ func TestMonitorRejectsForksAndRollback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := w.Poll(t.Context()); !errors.Is(err, ErrInconsistent) {
+			accepted := w.head
+			err = w.Poll(t.Context())
+			if !errors.Is(err, ErrInconsistent) {
 				t.Fatalf("inconsistent public log was accepted: %v", err)
 			}
-			after, err := os.ReadFile(cfg.StatePath)
-			if err != nil || !slices.Equal(before, after) {
+			after, readErr := os.ReadFile(cfg.StatePath)
+			if readErr != nil || !slices.Equal(before, after) {
 				t.Fatal("inconsistent checkpoint replaced the last verified view")
+			}
+
+			// Both signed checkpoints are kept and named.
+			evidencePath := cfg.StatePath + conflictSuffix
+			evidence, readErr := os.ReadFile(evidencePath)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			var record conflictRecord
+			if err := canon.Decode(evidence, &record); err != nil {
+				t.Fatal(err)
+			}
+			saved, savedErr := tlog.VerifyCheckpoint([]byte(record.SavedCheckpoint), testOrigin, public)
+			refused, refusedErr := tlog.VerifyCheckpoint([]byte(record.Checkpoint), testOrigin, public)
+			if savedErr != nil || refusedErr != nil || saved != accepted || refused.Size != int64(len(scenario.orgs)) ||
+				(record.Consistency == nil) != (scenario.name == "rollback") {
+				t.Fatalf("wrong evidence: %v %v %+v", savedErr, refusedErr, record)
+			}
+			for _, want := range []string{evidencePath, describe(saved), describe(refused)} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("%q is missing from %q", want, err)
+				}
+			}
+
+			// An honest view is refused too, until the evidence is moved away.
+			active.Store(log)
+			w, err = Open(cfg, emit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Poll(t.Context()); !errors.Is(err, ErrInconsistent) || !strings.Contains(err.Error(), evidencePath) {
+				t.Fatalf("unresolved conflict was passed over: %v", err)
+			}
+			if again, err := os.ReadFile(evidencePath); err != nil || !slices.Equal(evidence, again) {
+				t.Fatal("evidence was overwritten")
+			}
+			if err := os.Rename(evidencePath, filepath.Join(t.TempDir(), "kept.json")); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Poll(t.Context()); err != nil {
+				t.Fatalf("could not continue after the evidence was moved: %v", err)
 			}
 		})
 	}
@@ -414,7 +458,8 @@ func TestWebhookUsesStableIdentityAndRejectsRedirects(t *testing.T) {
 		t.Fatal(err)
 	}
 	event := Event{Origin: testOrigin, Index: 3, Entry: tlog.Entry{Type: tlog.KeyAdd, OrgID: "alpha", KeyID: key}}
-	if err := hook(t.Context(), event); !errors.Is(err, ErrUnavailable) || strings.Contains(fmt.Sprint(err), "hidden") {
+	if err := hook(t.Context(), event); !errors.Is(err, ErrDelivery) || errors.Is(err, ErrUnavailable) ||
+		!strings.Contains(err.Error(), "leaf 3") || strings.Contains(err.Error(), "hidden") {
 		t.Fatalf("wrong webhook error: %v", err)
 	}
 	err = hook(t.Context(), event)
@@ -467,5 +512,306 @@ func TestMonitorAcceptsMaximumOpaqueCheckpointExtras(t *testing.T) {
 	}
 	if err := m.Poll(t.Context()); err != nil {
 		t.Fatalf("monitor rejected a checkpoint with valid-sized opaque extras: %v", err)
+	}
+}
+
+// registerDomains logs a registration without a key.
+func registerDomains(org string, domains ...string) func(store.Writer) error {
+	return func(w store.Writer) error {
+		evidence := []byte("test identity for " + org)
+		_, err := w.RegisterOrg(tlog.Entry{
+			Type: tlog.OrgRegister, OrgID: org, Domains: domains,
+			Method: tlog.DNS, Level: tlog.DomainControl, EvidenceDigest: canon.Sum(evidence),
+		}, evidence)
+		return err
+	}
+}
+
+func addTestKey(org string) func(store.Writer) error {
+	return func(w store.Writer) error {
+		seed := sha256.Sum256([]byte("monitor signing fixture " + org))
+		_, err := w.AddKey(tlog.Entry{
+			Type: tlog.KeyAdd, OrgID: org, KeyID: "signer", Alg: sig.Ed25519, Assurance: tlog.IDPAdmin, AddedAt: baseTime,
+			PublicKey: ed25519.NewKeyFromSeed(seed[:]).Public().(ed25519.PublicKey),
+		})
+		return err
+	}
+}
+
+func TestMonitorReportsRelatedRegistrations(t *testing.T) {
+	// "other" registers before or after "alpha", then enrols a key at leaf 3.
+	for _, test := range []struct {
+		name          string
+		orgID         string
+		domains       []string
+		other         string
+		otherFirst    bool
+		want          []int64
+		conflict      bool
+		organisations int
+	}{
+		{"same domain", "", []string{"example.test"}, "example.test", false, []int64{0, 1, 2, 3}, true, 2},
+		{"parent", "", []string{"shop.example.test"}, "example.test", false, []int64{0, 1, 2, 3}, true, 2},
+		{"subdomain", "", []string{"example.test"}, "app.example.test", false, []int64{0, 1, 2, 3}, true, 2},
+		{"look-alike suffix", "", []string{"example.test"}, "notexample.test", false, []int64{0, 2}, false, 1},
+		{"separate watched domains", "", []string{"example.test", "second.test"}, "second.test", false, []int64{0, 1, 2, 3}, false, 2},
+		{"ID, same domain", "alpha", nil, "example.test", false, []int64{1, 2, 3}, true, 2},
+		{"ID, subdomain", "alpha", nil, "app.example.test", false, []int64{1, 2, 3}, true, 2},
+		{"ID, look-alike suffix", "alpha", nil, "notexample.test", false, []int64{2}, false, 1},
+		{"ID, registered earlier", "alpha", nil, "app.example.test", true, []int64{0, 2, 3}, true, 2},
+		{"ID and domain", "alpha", []string{"example.test"}, "test", false, []int64{1, 2, 3}, true, 2},
+		{"ID and domain, registered earlier", "alpha", []string{"example.test"}, "app.example.test", true, []int64{0, 1, 2, 3}, true, 2},
+		{"ID with another domain", "alpha", []string{"second.test"}, "unrelated.test", false, []int64{0, 2}, true, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			log, _ := openTestLog(t)
+			private, public := logKeys(t)
+			steps := []func(store.Writer) error{registerDomains("alpha", "example.test"), registerDomains("other", test.other)}
+			if test.otherFirst {
+				slices.Reverse(steps)
+			}
+			for _, step := range append(steps, addTestKey("alpha"), addTestKey("other")) {
+				publish(t, log, private, baseTime, step)
+			}
+			server := httptest.NewServer(publicLog(func() *store.SQLite { return log }, public, nil))
+			defer server.Close()
+			var got []int64
+			m, err := Open(Config{Server: server.URL, OrgID: test.orgID, Domains: test.domains, LogPublicKey: public,
+				StatePath: filepath.Join(t.TempDir(), "state.json")}, func(_ context.Context, event Event) error {
+				got = append(got, event.Index)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := m.Poll(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !slices.Equal(got, test.want) || m.Conflict() != test.conflict || !m.Found() || len(m.state.Orgs) != test.organisations {
+				t.Fatalf("events %v, conflict %t, state %+v", got, m.Conflict(), m.state)
+			}
+		})
+	}
+}
+
+func TestMonitorRepeatsFailedRegistrationDelivery(t *testing.T) {
+	log, _ := openTestLog(t)
+	private, public := logKeys(t)
+	publish(t, log, private, baseTime, registerDomains("alpha", "example.test"))
+	server := httptest.NewServer(publicLog(func() *store.SQLite { return log }, public, nil))
+	defer server.Close()
+	attempts := 0
+	m, err := Open(Config{Server: server.URL, Domains: []string{"example.test"}, LogPublicKey: public,
+		StatePath: filepath.Join(t.TempDir(), "state.json")}, func(context.Context, Event) error {
+		attempts++
+		if attempts == 1 {
+			return ErrDelivery
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Poll(t.Context()); !errors.Is(err, ErrDelivery) {
+		t.Fatal(err)
+	}
+	if err := m.Poll(t.Context()); err != nil || attempts != 2 {
+		t.Fatalf("registration was not delivered again: %d %v", attempts, err)
+	}
+}
+
+func TestMonitorConvertsVersion1State(t *testing.T) {
+	log, _ := openTestLog(t)
+	private, public := logKeys(t)
+	for _, step := range []func(store.Writer) error{registerDomains("alpha", "example.test"),
+		registerDomains("other", "app.example.test"), addTestKey("alpha")} {
+		publish(t, log, private, baseTime, step)
+	}
+	var checkpoint string
+	if err := log.View(t.Context(), func(r store.Reader) error {
+		cp, err := r.LatestCheckpoint()
+		checkpoint = string(cp.Signed)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(publicLog(func() *store.SQLite { return log }, public, nil))
+	defer server.Close()
+	for _, test := range []struct {
+		selector string
+		config   Config
+		orgID    string
+		want     []int64
+	}{
+		{"org:alpha", Config{OrgID: "alpha"}, "alpha", []int64{1}},
+		{"domain:example.test", Config{Domains: []string{"example.test"}}, "alpha", []int64{0, 1}},
+		// Version 1 matched no organisation here, so it delivered no key event.
+		{"domain:shop.example.test", Config{Domains: []string{"shop.example.test"}}, "", []int64{0, 2}},
+	} {
+		t.Run(test.selector, func(t *testing.T) {
+			cfg := test.config
+			cfg.Server, cfg.LogPublicKey, cfg.StatePath = server.URL, public, filepath.Join(t.TempDir(), "state.json")
+			old := map[string]any{"v": 1, "selector": test.selector, "checkpoint": checkpoint, "cursor": 3}
+			if test.orgID != "" {
+				old["org_id"] = test.orgID
+			}
+			raw, err := canon.Marshal(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfg.StatePath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var got []int64
+			m, err := Open(cfg, func(_ context.Context, event Event) error {
+				got = append(got, event.Index)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.state.Checkpoint != checkpoint {
+				t.Fatal("the saved checkpoint was dropped")
+			}
+			if err := m.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			// A key event of an organisation that version 1 followed is not repeated.
+			if !slices.Equal(got, test.want) || m.state.Version != stateVersion || m.state.Cursor != 3 {
+				t.Fatalf("events %v, state %+v", got, m.state)
+			}
+			if m, err = Open(cfg, func(context.Context, Event) error { return errors.New("unexpected event") }); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Poll(t.Context()); err != nil {
+				t.Fatalf("converted state did not resume: %v", err)
+			}
+		})
+	}
+}
+
+func TestMonitorSeparatesUnusableAnswersFromInconsistency(t *testing.T) {
+	log, _ := openTestLog(t)
+	private, public := logKeys(t)
+	addInitialLog(t, log, private)
+	for _, test := range []struct {
+		name, path, want string
+		answer           http.HandlerFunc
+	}{
+		{"not found", "/v1/log/checkpoints/latest", "HTTP 404", http.NotFound},
+		{"redirect", "/v1/log/checkpoints/latest", "HTTP 307", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://other.example.test/", http.StatusTemporaryRedirect)
+		}},
+		{"web page", "/v1/log/entries/0", "HTTP 200", func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprint(w, "<html></html>")
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(publicLog(func() *store.SQLite { return log }, public,
+				func(w http.ResponseWriter, r *http.Request) bool {
+					if r.URL.Path != test.path {
+						return false
+					}
+					test.answer(w, r)
+					return true
+				}))
+			defer server.Close()
+			m, err := Open(Config{Server: server.URL, OrgID: "alpha", LogPublicKey: public, StatePath: filepath.Join(t.TempDir(), "state.json")},
+				func(context.Context, Event) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = m.Poll(t.Context())
+			if !errors.Is(err, ErrCheck) || errors.Is(err, ErrInconsistent) || errors.Is(err, ErrUnavailable) ||
+				!strings.Contains(err.Error(), test.want) || !strings.Contains(err.Error(), test.path) {
+				t.Fatalf("wrong error: %v", err)
+			}
+		})
+	}
+}
+
+func TestMonitorReadsLargestRegistration(t *testing.T) {
+	log, _ := openTestLog(t)
+	private, public := logKeys(t)
+	domains := make([]string, grant.MaxTargets)
+	for i := range domains {
+		// 253 characters, the longest valid name.
+		domains[i] = strings.Join([]string{fmt.Sprintf("a%03d", i) + strings.Repeat("a", 59), strings.Repeat("b", 63),
+			strings.Repeat("c", 63), strings.Repeat("d", 61)}, ".")
+	}
+	org := strings.Repeat("o", 128)
+	publish(t, log, private, baseTime, registerDomains(org, domains...))
+	server := httptest.NewServer(publicLog(func() *store.SQLite { return log }, public, nil))
+	defer server.Close()
+	cfg := Config{Server: server.URL, OrgID: org, LogPublicKey: public, StatePath: filepath.Join(t.TempDir(), "state.json")}
+	for range 2 { // The state that holds these domains must load again.
+		m, err := Open(cfg, func(context.Context, Event) error { return errors.New("unexpected event") })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Poll(t.Context()); err != nil {
+			t.Fatalf("monitor rejected a valid registration: %v", err)
+		}
+		if len(m.state.Domains) != len(domains) {
+			t.Fatal("domains were not taken from the registration")
+		}
+	}
+}
+
+// An operator who rewrote history can refuse the proof instead of sending a
+// wrong one. The signed checkpoint that nothing links to the saved one is still
+// reported as inconsistent, and the next run is not blocked.
+func TestMonitorReportsWithheldConsistencyProof(t *testing.T) {
+	for name, answer := range map[string]http.HandlerFunc{
+		"refused":   http.NotFound,
+		"malformed": func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "{}") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			honest, _ := openTestLog(t)
+			forged, _ := openTestLog(t)
+			private, public := logKeys(t)
+			for log, orgs := range map[*store.SQLite][]string{honest: {"alpha", "beta"}, forged: {"alpha", "evil", "third"}} {
+				publish(t, log, private, baseTime, func(w store.Writer) error {
+					for _, org := range orgs {
+						if err := register(w, org); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
+			var active atomic.Pointer[store.SQLite]
+			active.Store(honest)
+			server := httptest.NewServer(publicLog(active.Load, public, func(w http.ResponseWriter, r *http.Request) bool {
+				if active.Load() != forged || r.URL.Path != "/v1/log/proofs/consistency" {
+					return false
+				}
+				answer(w, r)
+				return true
+			}))
+			defer server.Close()
+			cfg := Config{Server: server.URL, OrgID: "alpha", LogPublicKey: public, StatePath: filepath.Join(t.TempDir(), "state.json")}
+			m, err := Open(cfg, func(context.Context, Event) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			active.Store(forged)
+			err = m.Poll(t.Context())
+			if !errors.Is(err, ErrInconsistent) || !strings.Contains(err.Error(), "scopex") {
+				t.Fatalf("a withheld proof is not reported as inconsistent: %v", err)
+			}
+			if _, err := os.Lstat(cfg.StatePath + conflictSuffix); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a withheld proof left a conflict file: %v", err)
+			}
+			active.Store(honest)
+			if err := m.Poll(t.Context()); err != nil {
+				t.Fatalf("the next run is blocked: %v", err)
+			}
+		})
 	}
 }

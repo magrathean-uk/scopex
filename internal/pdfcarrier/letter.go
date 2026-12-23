@@ -2,9 +2,11 @@ package pdfcarrier
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,7 +15,10 @@ import (
 	"golang.org/x/text/encoding/charmap"
 
 	"github.com/magrathean-uk/scopex/internal/bundle"
+	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/grant"
+	"github.com/magrathean-uk/scopex/internal/sig"
+	"github.com/magrathean-uk/scopex/internal/tlog"
 )
 
 const (
@@ -42,19 +47,21 @@ type block []letterLine
 
 // Page budget for the densest letter. Rows per page: 50, so 100 in all.
 //
-//	fields at their maxima: 1+2+3+3+3+1+1+3+2+3 = 22
+//	fields at their maxima, in the order printed:
+//	1+2+3+3+1+3+1+1+1+3+2+3+10 = 34
 //	lists: each is a heading plus at most its budget (omission notice
-//	included): (1+12) + (1+16) + (1+12) = 43
-//	Verification section: heading 1 + paragraphs 11 + URL at most 3
-//	(190 characters at 70 per row) = 15
+//	included): signers 1+12, targets 1+14, exclusions 1+12
+//	Verification section: heading 1 + paragraphs at most 15 (with a passkey
+//	signer) + URL at most 3 (190 characters at 70 per row) = 19
 //
-// 22 + 43 + 15 = 80 rows. Whole blocks move together, so page one can end
-// short by at most the largest block less one row: the first list block is a
-// heading plus at most its budget, 17 rows, so 16 rows. 80 + 16 = 96 <= 100. The densest test sweeps entry lengths and
-// observes at most 27 rows on page two.
+// Fields and signers take at most 34 + 13 = 47 rows, so they always fit on
+// page one and no page break comes before the targets. Page two then holds at
+// most targets, exclusions and the Verification section: 15 + 13 + 19 = 47
+// rows. Raising a limit is safe while both sums stay within 50.
 const (
+	notesRows        = 10
 	signersBudget    = 12
-	targetsBudget    = 16
+	targetsBudget    = 14
 	exclusionsBudget = 12
 )
 
@@ -125,9 +132,16 @@ func letter(b bundle.Bundle, verifyURL string) [][]letterLine {
 	field("Organisation  ", org, 2)
 	field("Domains       ", noneIfEmpty(g.OrgDomains), 3)
 	field("Tester        ", g.Tester.Name, 3)
+	testerKey := canon.Sum(g.Tester.PublicKey)
+	field("Tester key    ", "SHA-256 "+base64.StdEncoding.EncodeToString(testerKey[:]), 1)
 	field("Contact       ", g.Contact, 3)
 	field("From (UTC)    ", g.NotBefore.Format(time.RFC3339Nano)+" inclusive", 1)
 	field("Until (UTC)   ", g.NotAfter.Format(time.RFC3339Nano)+" exclusive", 1)
+	checkpointTime := ""
+	if head, err := tlog.ReadCheckpoint([]byte(b.Checkpoint)); err == nil {
+		checkpointTime = head.Time.Format(time.RFC3339Nano) + " (UTC)"
+	}
+	field("Checkpoint    ", checkpointTime, 1)
 	field("Activities    ", noneIfEmpty(asStrings(g.Activities)), 3)
 	field("Constraints   ", noneIfEmpty(asStrings(g.Constraints.Flags)), 2)
 	if hours := g.Constraints.BusinessHours; hours != nil {
@@ -137,8 +151,13 @@ func letter(b bundle.Bundle, verifyURL string) [][]letterLine {
 			}
 			return s
 		}
-		field("Daily hours   ", or(hours.Start)+" to "+or(hours.End)+" ("+or(hours.Timezone)+")", 3)
+		field("Daily hours   ", or(hours.Start)+" to "+or(hours.End)+" every day, including weekends ("+or(hours.Timezone)+")", 3)
 	}
+	notes := "None"
+	if strings.TrimSpace(g.Notes) != "" {
+		notes = "(free text from the grant) " + g.Notes
+	}
+	field("Notes         ", notes, notesRows)
 
 	list("Signers and assurance", len(b.Keys), func(i int) string {
 		e := b.Keys[i].Enrolment.Entry
@@ -146,7 +165,11 @@ func letter(b bundle.Bundle, verifyURL string) [][]letterLine {
 		if e.RoleTitle != "" {
 			role = e.RoleTitle
 		}
-		return e.KeyID + " (" + string(e.Assurance) + "), " + role
+		status := ""
+		if revocation := b.Keys[i].Revocation; revocation != nil {
+			status = "key revoked " + revocation.Entry.RevokedAt.Format(time.RFC3339Nano) + ", "
+		}
+		return e.KeyID + " (" + string(e.Assurance) + "), " + status + role
 	}, signersBudget)
 	list("Targets", len(g.Targets), func(i int) string {
 		t := g.Targets[i]
@@ -156,7 +179,8 @@ func letter(b bundle.Bundle, verifyURL string) [][]letterLine {
 
 	// The closing section stays whole: heading, paragraphs and the URL.
 	section := block{{text: "Verification", heading: true}}
-	for _, text := range verifyInstructions {
+	passkey := slices.ContainsFunc(b.Keys, func(k bundle.KeyProof) bool { return k.Enrolment.Entry.Alg == sig.WebAuthn })
+	for _, text := range verifyInstructions(passkey) {
 		section = append(section, textBlock(wrapHang("", text, 0))...)
 	}
 	if verifyURL != "" {
@@ -230,13 +254,21 @@ func paginate(blocks []block, section block) [][]letterLine {
 
 // verifyInstructions is fixed text, wrapped as paragraphs; it states the
 // decision rule and what the non-valid statuses of verdict v3 mean. The last
-// paragraph is the closing qualification.
-var verifyInstructions = []string{
-	"Verify the attached " + AttachmentName + " with a trusted log key: scopex pdf verify FILE --target TARGET --activity ACTIVITY --log-public-key KEY --origin ORIGIN.",
-	"Test only when the status is valid for the exact target and activity. Any other status: do not test.",
-	"valid-with-warnings: authentic, but a warning applies (asserted target, unverified revocation or identity). target-partially-excluded: the host has excluded URLs or ports. activity-not-authorised: activity not listed or forbidden by a constraint. tester-unbound: the presenter did not prove the tester key.",
-	"Basis org-domain: under a logged organisation domain. Basis asserted: the organisation claimed the asset and nobody proved it.",
-	"Visible text in this letter proves nothing.",
+// paragraph is the closing qualification. A passkey signature needs the
+// relying party settings too.
+func verifyInstructions(passkey bool) []string {
+	webAuthn := ""
+	if passkey {
+		webAuthn = " --rp-id ID --allowed-origin ORIGIN (the site used for the passkeys)"
+	}
+	return []string{
+		"Verify the attached " + AttachmentName + " with a trusted log key: scopex pdf verify FILE --target TARGET --activity ACTIVITY --log-public-key KEYFILE --origin ORIGIN" + webAuthn + ".",
+		"This check needs a checkpoint younger than 24 hours (see Checkpoint). After that, ask the issuer for a fresh letter.",
+		"Test only when the status is valid for the exact target and activity. Any other status: do not test.",
+		"valid-with-warnings: authentic, but a warning applies (asserted target, unverified revocation or identity, a signer key that is revoked or only idp-member). target-partially-excluded: the host has excluded URLs or ports. activity-not-authorised: activity not listed or forbidden by a constraint. tester-unbound: the presenter did not prove the tester key.",
+		"Basis org-domain: under a logged organisation domain. Basis asserted: the organisation claimed the asset and nobody proved it.",
+		"Visible text in this letter proves nothing.",
+	}
 }
 
 // basisText reports the basis a verifier applies: a target outside the logged

@@ -61,7 +61,7 @@ func fetch(ctx context.Context, u *url.URL, limit int64) ([]byte, error) {
 		return nil, ErrUnavailable
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("public log returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("%w: HTTP %d", ErrCheck, resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -71,7 +71,7 @@ func fetch(ctx context.Context, u *url.URL, limit int64) ([]byte, error) {
 		return nil, ErrUnavailable
 	}
 	if int64(len(raw)) > limit {
-		return nil, fmt.Errorf("%w: public log response exceeds its size limit", ErrInconsistent)
+		return nil, fmt.Errorf("%w: HTTP 200 with an answer above the size limit", ErrCheck)
 	}
 	return raw, nil
 }
@@ -99,14 +99,14 @@ func Webhook(raw string) (Sink, error) {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("%w: webhook request failed", ErrUnavailable)
+			return fmt.Errorf("%w: request failed; the event at leaf %d is waiting", ErrDelivery, event.Index)
 		}
 		defer res.Body.Close()
 		if res.StatusCode == http.StatusRequestTimeout || res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {
-			return fmt.Errorf("%w: webhook returned HTTP %d", ErrUnavailable, res.StatusCode)
+			return fmt.Errorf("%w: HTTP %d; the event at leaf %d is waiting", ErrDelivery, res.StatusCode, event.Index)
 		}
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
-			return fmt.Errorf("webhook returned HTTP %d", res.StatusCode)
+			return fmt.Errorf("webhook returned HTTP %d for the event at leaf %d", res.StatusCode, event.Index)
 		}
 		return nil
 	}, nil

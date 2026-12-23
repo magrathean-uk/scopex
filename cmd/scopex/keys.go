@@ -140,11 +140,19 @@ func (c *command) orgAdd(ctx context.Context, args []string) (int, error) {
 	if err := entry.Validate(); err != nil {
 		return 2, err
 	}
+	created := available(*path)
 	db, err := store.OpenSQLite(ctx, *path)
 	if err != nil {
 		return 2, err
 	}
 	defer db.Close()
+	if created {
+		full, err := filepath.Abs(*path)
+		if err != nil {
+			full = *path
+		}
+		fmt.Fprintf(c.err, "new database created: %s\n", full)
+	}
 	var index int64
 	err = db.Update(ctx, func(w store.Writer) error {
 		index, err = w.RegisterOrg(entry, evidence)
@@ -169,6 +177,11 @@ func (c *command) keyAdd(ctx context.Context, args []string) (int, error) {
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
+	level := tlog.SignerAssurance(*assurance)
+	if level != tlog.IDPAdmin && level != tlog.IDPMember && level != tlog.SignerDomainControl {
+		return 2, flagError(f, "assurance", fmt.Sprintf("must be %s, %s or %s",
+			tlog.IDPAdmin, tlog.IDPMember, tlog.SignerDomainControl))
+	}
 	at, err := eventTime(*rawAt)
 	if err != nil {
 		return 2, err
@@ -186,7 +199,7 @@ func (c *command) keyAdd(ctx context.Context, args []string) (int, error) {
 		return 2, err
 	}
 	entry := tlog.Entry{Type: tlog.KeyAdd, OrgID: *org, KeyID: *keyID, PublicKey: public,
-		Alg: sig.Algorithm(*alg), Assurance: tlog.SignerAssurance(*assurance), RoleTitle: *role, AddedAt: at}
+		Alg: sig.Algorithm(*alg), Assurance: level, RoleTitle: *role, AddedAt: at}
 	if err := entry.Validate(); err != nil {
 		return 2, err
 	}
@@ -202,6 +215,9 @@ func (c *command) keyAdd(ctx context.Context, args []string) (int, error) {
 	})
 	if err != nil {
 		return 2, err
+	}
+	if level == tlog.IDPMember {
+		fmt.Fprintf(c.err, "note: grants signed by %s keys, alone or with others, verify as valid-with-warnings at best\n", tlog.IDPMember)
 	}
 	return 0, c.output(resultIndex(index), fmt.Sprintf("key enrolled at leaf %d", index))
 }

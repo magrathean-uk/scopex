@@ -106,6 +106,10 @@ func chooseIdentity(user string) fakeIdentity {
 		identity.domain, identity.tenant = "two.example.test", "team-b"
 	case "impostor":
 		identity.tenant = "team-b"
+	case "alice-demoted":
+		identity.user, identity.admin = "alice", false
+	case "cloud-only":
+		identity.domain, identity.tenant = "example.onmicrosoft.com", "team-c"
 	case "consumer":
 		identity.domain, identity.tenant = "gmail.com", "consumer"
 	case "wrong-audience":

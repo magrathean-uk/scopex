@@ -68,7 +68,7 @@ func load() {
 	universe = map[canon.Digest]known{}
 	entries, err := universeFS.ReadDir("universe")
 	if err != nil || len(entries) == 0 {
-		panic("fuzz/oracle/universe is empty: run go run ./fuzz/gen")
+		panic("fuzz/oracle/universe is empty: run (cd fuzz && go run ./gen ..)")
 	}
 	for _, e := range entries {
 		wire, err := universeFS.ReadFile("universe/" + e.Name())
@@ -77,7 +77,7 @@ func load() {
 		}
 		b, err := bundle.Decode(wire)
 		if err != nil {
-			panic(fmt.Sprintf("universe %s does not decode (stale: run go run ./fuzz/gen): %v", e.Name(), err))
+			panic(fmt.Sprintf("universe %s does not decode (stale: run (cd fuzz && go run ./gen ..)): %v", e.Name(), err))
 		}
 		canonical, err := b.Grant.Canonical()
 		if err != nil {

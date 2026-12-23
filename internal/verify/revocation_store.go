@@ -2,6 +2,7 @@ package verify
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -11,6 +12,10 @@ import (
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
+
+// ErrRevocationQuery reports a query that does not describe a grant in this
+// log. Any other error is a failure of the store or of signing.
+var ErrRevocationQuery = errors.New("revocation query does not match the log")
 
 // StoreRevocations serves status from a single, consistent log snapshot. With
 // no signing key it can serve positive proofs under the latest saved checkpoint.
@@ -23,8 +28,11 @@ type StoreRevocations struct {
 
 func (s StoreRevocations) LookupRevocations(ctx context.Context, q RevocationQuery) (RevocationStatus, error) {
 	var status RevocationStatus
-	if s.Store == nil || !q.valid() {
+	if s.Store == nil {
 		return status, errRevocationStatus
+	}
+	if !q.valid() {
+		return status, ErrRevocationQuery
 	}
 	now := time.Now
 	if s.Now != nil {
@@ -42,14 +50,14 @@ func (s StoreRevocations) LookupRevocations(ctx context.Context, q RevocationQue
 // holds. A signing key allows it to sign a fresh head and the absence statement.
 func RevocationsFromSnapshot(view store.Reader, q RevocationQuery, origin, signerKey string, now time.Time) (RevocationStatus, error) {
 	if !q.valid() {
-		return RevocationStatus{}, errRevocationStatus
+		return RevocationStatus{}, ErrRevocationQuery
 	}
 	issued, err := view.GrantByDigest(q.OrgID, q.GrantDigest)
 	if err != nil {
 		return RevocationStatus{}, err
 	}
 	if !slices.Equal(issued.Entry.SignerKeyIDs, q.SignerKeyIDs) || issued.Index >= q.From {
-		return RevocationStatus{}, errRevocationStatus
+		return RevocationStatus{}, ErrRevocationQuery
 	}
 	var cp store.Checkpoint
 	if signerKey == "" {
@@ -59,6 +67,9 @@ func RevocationsFromSnapshot(view store.Reader, q RevocationQuery, origin, signe
 	}
 	if err != nil {
 		return RevocationStatus{}, err
+	}
+	if q.From > cp.Head.Size {
+		return RevocationStatus{}, ErrRevocationQuery
 	}
 	proof, err := tlog.ProveConsistency(view, q.From, cp.Head.Size)
 	if err != nil {

@@ -52,6 +52,8 @@ cmp "$work/bundle.json" "$work/extracted.json"
 pdf_verify=(--json pdf verify "$work/letter.pdf" --log-public-key "$work/log.pub")
 allowed="$("$scopex" "${pdf_verify[@]}" --target 'https://ok.example.test/status' --activity recon)"
 [[ "$allowed" == *'"status":"valid"'* ]]
+bound="$("$scopex" "${pdf_verify[@]}" --target 'https://ok.example.test/status' --tester-key "$work/tester.key" --require-tester)"
+[[ "$bound" == *'"status":"valid"'* && "$bound" == *'"tester_bound":true'* ]]
 denied=0
 activity="$("$scopex" "${pdf_verify[@]}" --target 'https://ok.example.test/status' --activity exploit)" || denied=$?
 [[ "$denied" == 1 && "$activity" == *'"status":"activity-not-authorised"'* ]]

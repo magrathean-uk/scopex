@@ -54,15 +54,38 @@ func Replace(path string, data []byte) error {
 	if err := os.Rename(file.Name(), path); err != nil {
 		return bad
 	}
-	if runtime.GOOS != "windows" {
-		parent, err := os.Open(dir)
-		if err != nil {
-			return bad
-		}
-		defer parent.Close()
-		if err := parent.Sync(); err != nil {
-			return bad
-		}
+	if syncDir(dir) != nil {
+		return bad
 	}
 	return nil
+}
+
+// Create writes and syncs a new 0600 file. It never replaces an existing one.
+func Create(path string, data []byte) error {
+	bad := errors.New("could not create state file")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return bad
+	}
+	_, writeErr := file.Write(data)
+	if errors.Join(writeErr, file.Sync(), file.Close()) != nil {
+		_ = os.Remove(path)
+		return bad
+	}
+	if syncDir(filepath.Dir(path)) != nil {
+		return bad
+	}
+	return nil
+}
+
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	parent, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	return parent.Sync()
 }

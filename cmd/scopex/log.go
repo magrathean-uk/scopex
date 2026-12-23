@@ -40,7 +40,7 @@ func checkpointIn(w store.Writer, origin, private string) (store.Checkpoint, err
 
 func (c *command) logCheckpoint(ctx context.Context, args []string) (int, error) {
 	f := flags("log checkpoint")
-	path := f.String("db", localDatabase, descDBCreated)
+	path := f.String("db", localDatabase, descDBExisting)
 	privatePath := f.String("log-key", "", descLogKey)
 	origin := f.String("origin", localOrigin, descOrigin)
 	out := f.String("out", "", newFile("checkpoint")+" Optional. See Output below for what is printed.")
@@ -54,7 +54,7 @@ func (c *command) logCheckpoint(ctx context.Context, args []string) (int, error)
 	if err != nil {
 		return 2, err
 	}
-	db, err := store.OpenSQLite(ctx, *path)
+	db, err := openExisting(ctx, *path)
 	if err != nil {
 		return 2, err
 	}
@@ -136,8 +136,11 @@ func (c *command) logVerifyConsistency(_ context.Context, args []string) (int, e
 	newPath := f.String("new", "", "Newer signed checkpoint `file`.")
 	proofPath := f.String("proof", "", "Consistency proof `file`.")
 	publicPath := f.String("log-public-key", "", descLogPublic)
-	origin := f.String("origin", localOrigin, descExpectOrig)
+	origin := f.String("origin", "", descPinnedOrig)
 	if err := c.parse(f, args); err != nil {
+		return 2, err
+	}
+	if err := refuseEmpty(f, ""); err != nil {
 		return 2, err
 	}
 	oldWire, err := readFile(*oldPath, tlog.MaxCheckpointBytes)
@@ -152,12 +155,12 @@ func (c *command) logVerifyConsistency(_ context.Context, args []string) (int, e
 	if err != nil {
 		return 2, err
 	}
-	public, err := readFile(*publicPath, 512)
+	public, name, err := logTrust(*publicPath, *origin)
 	if err != nil {
 		return 2, err
 	}
-	old, oldErr := tlog.VerifyCheckpoint(oldWire, *origin, strings.TrimSpace(string(public)))
-	current, newErr := tlog.VerifyCheckpoint(newWire, *origin, strings.TrimSpace(string(public)))
+	old, oldErr := tlog.VerifyCheckpoint(oldWire, name, public)
+	current, newErr := tlog.VerifyCheckpoint(newWire, name, public)
 	var proof tlog.ConsistencyProof
 	if oldErr != nil || newErr != nil || canon.Decode(proofWire, &proof) != nil ||
 		tlog.VerifyConsistency(old, current, proof) != nil {

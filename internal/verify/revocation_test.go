@@ -3,6 +3,7 @@ package verify
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 
 	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/sig"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
@@ -141,6 +143,66 @@ func TestSignedRevocationStatusCannotRollBack(t *testing.T) {
 		if v.Status != ValidWithWarnings || !hasReason(v, RevocationUnverified) {
 			t.Errorf("accepted an older checkpoint: %+v", v)
 		}
+	}
+}
+
+// grantRevocation signs a revocation of the fixture grant with its signer key.
+func grantRevocation(t *testing.T, f fixture, at time.Time) tlog.Entry {
+	t.Helper()
+	issue := f.bundle.Issue.Entry
+	digest, err := tlog.RevocationDigest(issue.OrgID, issue.GrantDigest, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature, err := sig.Sign("signer-1", ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize)), digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tlog.Entry{Type: tlog.GrantRevoke, OrgID: issue.OrgID, GrantDigest: issue.GrantDigest, RevokedAt: at,
+		RevocationSignature: &signature}
+}
+
+// A revocation is permanent: neither the verifier's clock nor the age of the
+// checkpoint that proves it may turn it into a weaker answer.
+func TestProvedRevocationAlwaysCounts(t *testing.T) {
+	f := makeFixtureWithRevocations(t, tlog.IDPAdmin, noKeyRevocation, false)
+	revokedAt := fixtureTime.Add(2 * time.Minute)
+	if err := f.db.Update(t.Context(), func(w store.Writer) error {
+		_, err := w.RevokeGrant(grantRevocation(t, f, revokedAt), sig.WebAuthnPolicy{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name             string
+		at, checkpointAt time.Time
+		change           func(*RevocationStatus)
+		incomplete       bool
+	}{
+		{"clock two minutes behind", fixtureTime, revokedAt, nil, false},
+		{"stale checkpoint", revokedAt.Add(DefaultMaxRevocationAge + time.Second), revokedAt, nil, true},
+		{"checkpoint too far ahead", fixtureTime, fixtureTime.Add(6 * time.Minute), nil, true},
+		{"no consistency proof", revokedAt, revokedAt, func(s *RevocationStatus) { s.Consistency.Hashes = nil }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := StoreRevocations{Store: f.db, LogOrigin: fixtureOrigin, LogSignerKey: f.logKey,
+				Now: func() time.Time { return tc.checkpointAt }}
+			policy := f.policy
+			policy.RevocationStatus = RevocationStatusFunc(func(ctx context.Context, q RevocationQuery) (RevocationStatus, error) {
+				s, err := live.LookupRevocations(ctx, q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.change != nil {
+					tc.change(&s)
+				}
+				return s, nil
+			})
+			v := VerifyBytes(t.Context(), f.wire, allowedTarget, tc.at, policy, nil)
+			if v.Status != Revoked || !hasReason(v, GrantRevoked) || hasReason(v, RevocationUnverified) != tc.incomplete {
+				t.Fatalf("proved revocation was not applied: %+v", v)
+			}
+		})
 	}
 }
 

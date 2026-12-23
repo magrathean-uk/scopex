@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -276,4 +277,35 @@ func TestEntraDomainAndAssurance(t *testing.T) {
 		return []string{"other.example"}, true, nil
 	})
 	check(values, "access", false, false)
+}
+
+func TestAuthorizationURLForEachProvider(t *testing.T) {
+	const local = "http://127.0.0.1:9"
+	for _, test := range []struct {
+		name  string
+		cfg   Config
+		scope string
+	}{
+		{"google", Config{Kind: "google", ClientSecret: "synthetic"}, "openid email"},
+		{"google with directory check", Config{Kind: "google", ClientSecret: "synthetic", GoogleAdmin: true}, "openid email " + googleScope},
+		{"entra", Config{Kind: "entra", ClientSecret: "synthetic"}, "openid email profile"},
+		{"entra with graph", Config{Kind: "entra", ClientSecret: "synthetic", EntraGraph: true}, "openid email profile " + entraScope},
+		{"generic", Config{Kind: "generic", Issuer: local, Authorization: local + "/authorize", Token: local + "/token", JWKS: local + "/jwks"}, "openid email profile"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			test.cfg.ClientID = "scopex"
+			p, err := New(test.cfg, true, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			link, err := url.Parse(p.AuthorizationURL("https://localhost/callback", "state", "nonce", "verifier"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := link.Query()
+			if q.Get("scope") != test.scope || q.Get("prompt") != "select_account" {
+				t.Fatalf("scope %q, prompt %q", q.Get("scope"), q.Get("prompt"))
+			}
+		})
+	}
 }

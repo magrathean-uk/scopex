@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -56,18 +57,24 @@ func (s *Server) ownerRoute(mutate bool, f actorHandler) http.HandlerFunc {
 	}
 }
 
-func (s *Server) currentSession(r *http.Request) (session, authz.Hash, bool) {
+// currentSession reports false without an error when there is no live session,
+// and an error when the state database could not answer.
+func (s *Server) currentSession(r *http.Request) (session, authz.Hash, bool, error) {
 	cookie, err := r.Cookie(sessionCookie)
 	if err != nil || !authz.ValidToken(cookie.Value) {
-		return session{}, authz.Hash{}, false
+		return session{}, authz.Hash{}, false, nil
 	}
 	key := authz.Digest(cookie.Value)
-	x, ok := s.loadSession(r.Context(), key)
-	return x, key, ok
+	x, ok, err := s.loadSession(r.Context(), key)
+	return x, key, ok, err
 }
 
 func (s *Server) authenticateOrg(w http.ResponseWriter, r *http.Request, mutate bool) (actor, bool) {
-	x, _, ok := s.currentSession(r)
+	x, _, ok, err := s.currentSession(r)
+	if err != nil {
+		failed(w, r, err)
+		return actor{}, false
+	}
 	if !ok {
 		problem(w, r, http.StatusUnauthorized, "session_required")
 		return actor{}, false
@@ -171,9 +178,11 @@ func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request) {
 		failed(w, r, store.ErrNotFound)
 		return
 	}
-	q, err := query(r, "state", "code", "error", "error_description", "error_uri", "iss", "session_state", "authuser", "prompt", "scope", "hd")
+	// RFC 6749 section 4.1.2: a client ignores response parameters it does not know.
+	q, err := url.ParseQuery(r.URL.RawQuery)
 	binder, cookieErr := r.Cookie(loginCookie)
-	if r.Method != http.MethodGet || err != nil || cookieErr != nil || !authz.ValidToken(q.Get("state")) {
+	if r.Method != http.MethodGet || err != nil || cookieErr != nil ||
+		len(q["state"]) != 1 || len(q["code"]) > 1 || len(q["error"]) > 1 || !authz.ValidToken(q.Get("state")) {
 		problem(w, r, http.StatusUnauthorized, "login_failed")
 		return
 	}
@@ -214,7 +223,12 @@ func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request) {
 	sessionSecret := authz.Token()
 	x := session{actor: a, csrf: authz.Token()}
 	var replaced *authz.Hash
-	if _, old, ok := s.currentSession(r); ok {
+	_, old, ok, err := s.currentSession(r)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	if ok {
 		replaced = &old
 	}
 	if err := s.saveSession(r.Context(), authz.Digest(sessionSecret), x, replaced); err != nil {
@@ -247,6 +261,11 @@ func (s *Server) onboard(ctx context.Context, a actor, id oidc.Identity) error {
 			return errForbidden
 		}
 	case errors.Is(err, store.ErrNotFound):
+		// The registered domain cannot be changed later, and no target is
+		// under the initial domain that Entra gives every tenant.
+		if strings.HasSuffix(id.Domain, ".onmicrosoft.com") {
+			return errInitialDomain
+		}
 		if err := s.audit(ctx, s.state, a, "org.register.requested", a.org); err != nil {
 			return err
 		}
@@ -285,7 +304,11 @@ func (s *Server) auditCommitted(ctx context.Context, a actor, action, resource s
 }
 
 func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request, a actor) {
-	x, _, ok := s.currentSession(r)
+	x, _, ok, err := s.currentSession(r)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
 	if !ok {
 		problem(w, r, http.StatusUnauthorized, "session_required")
 		return
@@ -301,7 +324,11 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request, a actor)
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request, a actor) {
-	_, id, _ := s.currentSession(r)
+	_, id, _, err := s.currentSession(r)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
 	if err := s.deleteSession(r.Context(), id); err != nil {
 		failed(w, r, err)
 		return

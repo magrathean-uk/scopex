@@ -9,6 +9,7 @@ import (
 	"encoding/json/jsontext"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -111,7 +112,7 @@ func TestLiveScopexProtocol(t *testing.T) {
 			}
 			var data json.RawMessage
 			if err := json.NewDecoder(r.Body).Decode(&data); err != nil ||
-				canon.Decode(data, &received) != nil || received.Target != testTarget ||
+				canon.Decode(data, &received) != nil || (received.Target != testTarget && received.Target != "https://ok.example.test/status") ||
 				!bytes.Equal(received.Bundle, bytes.TrimSpace(wire)) ||
 				!bytes.Equal(received.Proof.Nonce, nonce[:]) ||
 				!ed25519.Verify(b.Grant.Tester.PublicKey, verify.TesterMessage(nonce), received.Proof.Signature) {
@@ -167,6 +168,14 @@ func TestLiveScopexProtocol(t *testing.T) {
 	}
 	refuseProof.Store(false)
 
+	// The fixture refuses the proof if the query of a URL target reaches it.
+	withQuery := maps.Clone(byID)
+	withQuery["target"] = "https://ok.example.test/status?session=made-up"
+	out = call(t, session, "check_target", withQuery)
+	if out["tester_bound"] != true || out["in_scope"] != true {
+		t.Fatalf("a URL target with a query was not authorised: %+v", out)
+	}
+
 	mismatch := call(t, session, "verify_authorisation", map[string]any{"grant_id": "BAAAAAAAAAAAAAAAAAAAAAAAAA", "server_url": remote.URL, "target": testTarget})
 	assertStatus(t, mismatch, verify.Invalid, grantIDMismatch)
 	mismatch = call(t, session, "verify_authorisation", map[string]any{"grant_id": b.Grant.GrantID, "server_url": "https://wrong.example.test", "target": testTarget})
@@ -206,7 +215,7 @@ func TestUpstreamBounds(t *testing.T) {
 	}
 	t.Cleanup(u.client.CloseIdleConnections)
 	for _, route := range []string{"/redirect", "/large"} {
-		if _, err := u.request(t.Context(), http.MethodGet, route, nil, 1024, false); err == nil {
+		if _, err := u.request(t.Context(), http.MethodGet, route, route, nil, 1024, false); err == nil {
 			t.Fatalf("accepted an unbounded or redirected response: %s", route)
 		}
 	}
@@ -215,7 +224,7 @@ func TestUpstreamBounds(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if _, err := u.request(ctx, http.MethodGet, "/slow", nil, 1024, false); err == nil {
+	if _, err := u.request(ctx, http.MethodGet, "/slow", "/slow", nil, 1024, false); err == nil {
 		t.Fatal("accepted a request which exceeded its deadline")
 	}
 }
