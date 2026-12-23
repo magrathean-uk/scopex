@@ -1,94 +1,17 @@
 package verify
 
 import (
-	"bytes"
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
 	"errors"
 	"slices"
 	"testing"
 	"time"
 
-	"golang.org/x/mod/sumdb/note"
-
 	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/grant"
-	"github.com/magrathean-uk/scopex/internal/sig"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
-
-// memoryLog accepts leaves in any order, as a dishonest operator could write
-// them. The store refuses most of these logs.
-type memoryLog struct {
-	leaves [][]byte
-	hashes []tlog.Hash
-}
-
-func (l *memoryLog) LeafCount() (int64, error)        { return int64(len(l.leaves)), nil }
-func (l *memoryLog) Leaf(index int64) ([]byte, error) { return l.leaves[index], nil }
-
-func (l *memoryLog) ReadHashes(indices []int64) ([]tlog.Hash, error) {
-	out := make([]tlog.Hash, len(indices))
-	for i, index := range indices {
-		out[i] = l.hashes[index]
-	}
-	return out, nil
-}
-
-func (l *memoryLog) AppendLeaf(_ int64, leaf []byte, hashes []tlog.Hash) error {
-	l.leaves = append(l.leaves, leaf)
-	l.hashes = append(l.hashes, hashes...)
-	return nil
-}
-
-// madeLog lists the leaves of a log and the positions that the bundle proves.
-// A zero revoke means that the bundle carries no key revocation.
-type madeLog struct {
-	entries                 []tlog.Entry
-	org, key, issue, revoke int
-	at                      time.Time
-}
-
-func honestLog(f fixture) madeLog {
-	return madeLog{
-		entries: []tlog.Entry{f.bundle.Organisation.Entry, f.bundle.Keys[0].Enrolment.Entry, f.bundle.Issue.Entry},
-		org:     0, key: 1, issue: 2, at: fixtureTime,
-	}
-}
-
-// build returns the fixture bundle with genuine proofs from the made log, and
-// a function that proves any other leaf under the same checkpoint.
-func (l madeLog) build(t *testing.T, f fixture) (bundle.Bundle, func(int) bundle.EntryProof) {
-	t.Helper()
-	log := &memoryLog{}
-	for _, entry := range l.entries {
-		if _, err := tlog.Append(log, entry); err != nil {
-			t.Fatal(err)
-		}
-	}
-	head, signed, err := tlog.NewCheckpoint(log, fixtureOrigin, f.logKey, l.at)
-	if err != nil {
-		t.Fatal(err)
-	}
-	prove := func(index int) bundle.EntryProof {
-		t.Helper()
-		proof, err := tlog.ProveInclusion(log, head.Size, int64(index))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return bundle.EntryProof{Entry: l.entries[index], Proof: proof}
-	}
-	b := f.bundle
-	b.Organisation, b.Issue, b.Checkpoint = prove(l.org), prove(l.issue), string(signed)
-	b.Keys = []bundle.KeyProof{{Enrolment: prove(l.key)}}
-	if l.revoke != 0 {
-		revocation := prove(l.revoke)
-		b.Keys[0].Revocation = &revocation
-	}
-	return b, prove
-}
 
 type refuseIdentity struct{}
 
@@ -97,7 +20,7 @@ func (refuseIdentity) VerifyIdentity(context.Context, tlog.Entry, []byte) error 
 }
 
 func TestLogAndPolicyChecks(t *testing.T) {
-	f := makeFixtureWithRevocations(t, tlog.IDPAdmin, noKeyRevocation, false)
+	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
 	issuedAt := f.bundle.Grant.IssuedAt
 	untilEnd := f.bundle.Grant.NotAfter.Sub(fixtureTime)
 	revoked := func(l *madeLog) tlog.Entry {
@@ -159,18 +82,18 @@ func TestLogAndPolicyChecks(t *testing.T) {
 		}, status: Invalid, reason: LogBindingInvalid},
 		{name: "organisation registered after issuance", log: func(l *madeLog) {
 			l.entries = []tlog.Entry{l.entries[2], l.entries[0], l.entries[1]}
-			l.issue, l.org, l.key = 0, 1, 2
+			l.issue, l.org, l.keys = 0, 1, []int{2}
 		}, status: Invalid, reason: LogBindingInvalid},
 		{name: "another organisation's key", log: func(l *madeLog) {
 			l.entries[1].OrgID = "second-org"
 		}, status: Invalid, reason: LogBindingInvalid},
 		{name: "key logged before its organisation", log: func(l *madeLog) {
 			l.entries = []tlog.Entry{l.entries[1], l.entries[0], l.entries[2]}
-			l.key, l.org = 0, 1
+			l.keys, l.org = []int{0}, 1
 		}, status: Invalid, reason: LogBindingInvalid},
 		{name: "key logged after issuance", log: func(l *madeLog) {
 			l.entries = []tlog.Entry{l.entries[0], l.entries[2], l.entries[1]}
-			l.issue, l.key = 1, 2
+			l.issue, l.keys = 1, []int{2}
 		}, status: Invalid, reason: LogBindingInvalid},
 		{name: "key supplied twice", change: func(b *bundle.Bundle, _ *Policy) {
 			b.Keys = append(b.Keys, b.Keys[0])
@@ -182,7 +105,7 @@ func TestLogAndPolicyChecks(t *testing.T) {
 		}, status: Invalid, reason: LogBindingInvalid},
 		{name: "key revoked before enrolment", log: func(l *madeLog) {
 			l.entries = []tlog.Entry{l.entries[0], revoked(l), l.entries[1], l.entries[2]}
-			l.revoke, l.key, l.issue = 1, 2, 3
+			l.revoke, l.keys, l.issue = 1, []int{2}, 3
 		}, status: Invalid, reason: LogBindingInvalid},
 		{name: "key revocation dated after the checkpoint", log: func(l *madeLog) {
 			late := revoked(l)
@@ -234,11 +157,12 @@ func TestLogAndPolicyChecks(t *testing.T) {
 		}, at: untilEnd, status: Expired, reason: WindowEnded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			log, policy := honestLog(f), f.policy
+			log, policy := f.log.with(), f.policy
 			if tc.log != nil {
 				tc.log(&log)
 			}
-			b, _ := log.build(t, f)
+			b := log.build(t, f)
+			policy.RevocationStatus = log.status(t, log.at)
 			if tc.change != nil {
 				tc.change(&b, &policy)
 			}
@@ -246,6 +170,9 @@ func TestLogAndPolicyChecks(t *testing.T) {
 			// The reason that settles a verdict is always the last one.
 			if v.Status != tc.status || (tc.reason != "" && v.Reasons[len(v.Reasons)-1] != tc.reason) {
 				t.Fatalf("got %s %v, want %s %s", v.Status, v.Reasons, tc.status, tc.reason)
+			}
+			if v.Untrusted != nil && tc.reason == KeyRevokedAtIssuance && !hasReason(v, RevocationUnchecked) {
+				t.Fatalf("verdict does not say that revocation was not looked up: %v", v.Reasons)
 			}
 			unbound := slices.Contains([]Reason{LogProofInvalid, LogBindingInvalid, KeyNotYetEnrolled, LogTrustMissing}, tc.reason)
 			if unbound && (v.Untrusted != nil || v.Activities != nil || v.Constraints != nil || v.IdentityBasis != "") {
@@ -264,10 +191,25 @@ func TestDailyHoursInVerdict(t *testing.T) {
 		at     time.Duration
 		status Status
 	}{{-time.Second, NotYetValid}, {0, Valid}, {time.Hour - time.Second, Valid}, {time.Hour, NotYetValid}} {
-		v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime.Add(tc.at), f.policy, nil)
+		at := fixtureTime.Add(tc.at)
+		f.policy.RevocationStatus = f.log.status(t, slices.MaxFunc([]time.Time{fixtureTime, at}, time.Time.Compare))
+		v := VerifyBytes(t.Context(), f.wire, allowedTarget, at, f.policy, nil)
 		if v.Status != tc.status || hasReason(v, OutsideBusinessHours) != (tc.status == NotYetValid) {
 			t.Errorf("offset %s: got %s %v, want %s", tc.at, v.Status, v.Reasons, tc.status)
 		}
+	}
+}
+
+// A build with an older time zone list must say so instead of calling a signed
+// grant malformed or the moment forbidden.
+func TestUnknownTimezoneIsUnverifiable(t *testing.T) {
+	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation, func(g *grant.Grant) {
+		g.Constraints.Flags = append(g.Constraints.Flags, grant.BusinessHoursOnly)
+		g.Constraints.BusinessHours = &grant.BusinessHours{Timezone: "Atlantis/Capital", Start: "00:00", End: "23:59"}
+	})
+	v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, nil)
+	if v.Status != Unverifiable || !hasReason(v, TimezoneUnknown) {
+		t.Fatalf("got %+v", v)
 	}
 }
 
@@ -291,46 +233,9 @@ func TestPolicyRefusalKeepsAuthenticatedFields(t *testing.T) {
 		if v.Status != Invalid || !hasReason(v, tc.reason) {
 			t.Fatalf("got %s %v, want %s", v.Status, v.Reasons, tc.reason)
 		}
-		if len(v.Activities) == 0 || v.Constraints == nil || v.Untrusted == nil || v.IdentityBasis != IdentityOperatorAttested {
+		if len(v.Activities) == 0 || v.Constraints == nil || v.Untrusted == nil || v.IdentityBasis != IdentityOperatorAttested ||
+			!hasReason(v, RevocationUnchecked) {
 			t.Errorf("%s: verdict lacks authenticated fields: %+v", tc.reason, v)
-		}
-	}
-}
-
-func TestPasskeyGrantNeedsPolicy(t *testing.T) {
-	const rpID, origin = "example.test", "https://example.test"
-	f := makeFixtureWithRevocations(t, tlog.IDPAdmin, noKeyRevocation, false)
-	private := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, ed25519.SeedSize))
-	log := honestLog(f)
-	log.entries[1].Alg = sig.WebAuthn
-	// A COSE_Key map for Ed25519: key type 1, algorithm -8, curve 6 and the point.
-	log.entries[1].PublicKey = append([]byte{0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20}, private[32:]...)
-	b, _ := log.build(t, f)
-
-	digest := b.Issue.Entry.GrantDigest
-	client := []byte(`{"type":"webauthn.get","challenge":"` + base64.RawURLEncoding.EncodeToString(digest[:]) +
-		`","origin":"` + origin + `"}`)
-	rpHash, clientHash := canon.Sum([]byte(rpID)), canon.Sum(client)
-	authenticator := append(rpHash[:], 0x01, 0, 0, 0, 1) // User present, counter 1.
-	b.Signatures = []sig.Envelope{{KeyID: "signer-1", Alg: sig.WebAuthn, AuthenticatorData: authenticator, ClientDataJSON: client,
-		Signature: ed25519.Sign(private, append(bytes.Clone(authenticator), clientHash[:]...))}}
-
-	for _, tc := range []struct {
-		name   string
-		policy sig.WebAuthnPolicy
-		status Status
-		reason Reason
-	}{
-		{"configured", sig.WebAuthnPolicy{RPID: rpID, Origins: []string{origin}}, Valid, ""},
-		{"no RP ID", sig.WebAuthnPolicy{Origins: []string{origin}}, Unverifiable, PolicyInvalid},
-		{"no origins", sig.WebAuthnPolicy{RPID: rpID}, Unverifiable, PolicyInvalid},
-		{"other origin", sig.WebAuthnPolicy{RPID: rpID, Origins: []string{"https://other.test"}}, Invalid, SignatureInvalid},
-	} {
-		policy := f.policy
-		policy.WebAuthn = tc.policy
-		v := Verify(t.Context(), b, allowedTarget, fixtureTime, policy, nil)
-		if v.Status != tc.status || (tc.reason != "" && !hasReason(v, tc.reason)) {
-			t.Errorf("%s: got %s %v, want %s %s", tc.name, v.Status, v.Reasons, tc.status, tc.reason)
 		}
 	}
 }
@@ -338,30 +243,12 @@ func TestPasskeyGrantNeedsPolicy(t *testing.T) {
 // Logging a revoked grant a second time needs no signer, so it must not hide
 // the revocation that stands between the two issue leaves.
 func TestReissuedGrantStaysRevoked(t *testing.T) {
-	f := makeFixtureWithRevocations(t, tlog.IDPAdmin, noKeyRevocation, false)
-	log := honestLog(f)
-	log.entries = append(log.entries, grantRevocation(t, f, fixtureTime.Add(-10*time.Minute)), log.entries[2])
+	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
+	log := f.log.with(f.revocation(t, fixtureTime.Add(-10*time.Minute)), f.log.entries[2])
 	log.issue = 4
-	b, prove := log.build(t, f)
-	size := int64(len(log.entries))
+	b := log.build(t, f)
 	policy := f.policy
-	policy.RevocationStatus = RevocationStatusFunc(func(_ context.Context, q RevocationQuery) (RevocationStatus, error) {
-		text, err := absenceNote(b.Checkpoint, size, q, false, q.SignerKeyIDs)
-		if err != nil {
-			t.Fatal(err)
-		}
-		signer, err := note.NewSigner(f.logKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		signed, err := note.Sign(&note.Note{Text: text}, signer)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return RevocationStatus{V: RevocationStatusVersion, Checkpoint: b.Checkpoint,
-			Consistency: tlog.ConsistencyProof{From: size, To: size},
-			Revocations: []bundle.EntryProof{prove(3)}, NotRevoked: string(signed)}, nil
-	})
+	policy.RevocationStatus = log.status(t, fixtureTime)
 	v := Verify(t.Context(), b, allowedTarget, fixtureTime, policy, nil)
 	if v.Status != Revoked || !hasReason(v, GrantRevoked) || hasReason(v, RevocationUnverified) {
 		t.Fatalf("second issue leaf hid the revocation: %+v", v)

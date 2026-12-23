@@ -17,7 +17,7 @@ func TestActivityAuthorisation(t *testing.T) {
 		status   Status
 		reason   Reason
 	}{
-		{"", Valid, ""},
+		{"", Valid, ActivityUnchecked},
 		{grant.Recon, Valid, ""},
 		{grant.Exploit, ActivityNotAuthorised, ActivityNotListed},
 		{grant.DoS, ActivityNotAuthorised, ActivityForbidden},
@@ -29,6 +29,9 @@ func TestActivityAuthorisation(t *testing.T) {
 		if v.Status != tc.status || (tc.reason != "" && !hasReason(v, tc.reason)) ||
 			(tc.reason != ActivityInvalid && v.Activity != tc.activity) {
 			t.Errorf("activity %q: got %s %v, want %s %s", tc.activity, v.Status, v.Reasons, tc.status, tc.reason)
+		}
+		if hasReason(v, ActivityUnchecked) != (tc.activity == "") {
+			t.Errorf("activity %q: reasons %v misreport whether it was checked", tc.activity, v.Reasons)
 		}
 		if !slices.Equal(v.Activities, []grant.Activity{grant.Recon, grant.DoS}) || v.Constraints == nil ||
 			!slices.Equal(v.Constraints.Flags, []grant.ConstraintFlag{grant.NoDoS}) {

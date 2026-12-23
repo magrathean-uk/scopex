@@ -5,157 +5,16 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
-	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
-
-	"golang.org/x/mod/sumdb/note"
 
 	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/sig"
-	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
-
-var fixtureTime = time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
-
-const fixtureOrigin = "log.example.test/scopex"
-const allowedTarget = "https://ok.example.test/api"
-const noKeyRevocation = time.Duration(1<<63 - 1)
-
-type fixture struct {
-	bundle  bundle.Bundle
-	wire    []byte
-	entries [][]byte
-	policy  Policy
-	tester  ed25519.PrivateKey
-	db      store.Store
-	logKey  string
-}
-
-func makeFixture(t testing.TB, assurance tlog.SignerAssurance, revocationOffset time.Duration, customise ...func(*grant.Grant)) fixture {
-	t.Helper()
-	return makeFixtureWithRevocations(t, assurance, revocationOffset, true, customise...)
-}
-
-func makeFixtureWithRevocations(t testing.TB, assurance tlog.SignerAssurance, revocationOffset time.Duration, revokeGrant bool, customise ...func(*grant.Grant)) fixture {
-	t.Helper()
-	ctx := context.Background()
-	db, err := store.OpenSQLite(ctx, filepath.Join(t.TempDir(), "golden.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	evidence := []byte("synthetic identity evidence")
-	org := tlog.Entry{Type: tlog.OrgRegister, OrgID: "example-org", Domains: []string{"example.test"},
-		Method: tlog.OIDCTenant, Level: tlog.Tenant, EvidenceDigest: canon.Sum(evidence)}
-	signer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
-	tester := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{3}, ed25519.SeedSize))
-	key := tlog.Entry{Type: tlog.KeyAdd, OrgID: org.OrgID, KeyID: "signer-1", PublicKey: signer[32:],
-		Alg: sig.Ed25519, Assurance: assurance, RoleTitle: "Security", AddedAt: fixtureTime.Add(-time.Hour)}
-	g := grant.Grant{
-		V: 1, GrantID: "AAAAAAAAAAAAAAAAAAAAAAAAAA", OrgID: org.OrgID, OrgDomains: org.Domains,
-		Tester: grant.Tester{Name: "Fixture Tester", PublicKey: tester[32:]},
-		Targets: []grant.Target{
-			{Selector: grant.Selector{Type: grant.Domain, Domain: "*.example.test"}, Basis: grant.OrgDomain},
-			{Selector: grant.Selector{Type: grant.CIDR, CIDR: "192.0.2.0/24"}, Basis: grant.Asserted},
-		},
-		Exclusions: []grant.Exclusion{{Type: grant.Domain, Domain: "excluded.example.test"}},
-		NotBefore:  fixtureTime.Add(-time.Minute), NotAfter: fixtureTime.Add(7 * 24 * time.Hour),
-		Activities: []grant.Activity{grant.Recon}, Constraints: grant.Constraints{Flags: []grant.ConstraintFlag{grant.NoDoS}},
-		Contact: "soc@example.test", Notes: "<fixture> — free text", Salt: bytes.Repeat([]byte{0x44}, 32),
-		IssuedAt: fixtureTime.Add(-30 * time.Minute),
-	}
-	for _, change := range customise {
-		change(&g)
-	}
-	digest, err := g.Digest()
-	if err != nil {
-		t.Fatal(err)
-	}
-	signature, err := sig.Sign(key.KeyID, signer, digest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	logKey, logPub, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{4}, 32)), fixtureOrigin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := fixture{policy: Policy{LogOrigin: fixtureOrigin, LogVerifierKey: logPub}, tester: tester, db: db, logKey: logKey}
-	if err := db.Update(ctx, func(w store.Writer) error {
-		if _, err := w.RegisterOrg(org, evidence); err != nil {
-			return err
-		}
-		if _, err := w.AddKey(key); err != nil {
-			return err
-		}
-		if _, err := w.IssueGrant(g, []sig.Envelope{signature}, sig.WebAuthnPolicy{}); err != nil {
-			return err
-		}
-		if revokeGrant {
-			revokedAt := fixtureTime.Add(-10 * time.Minute)
-			revokeDigest, err := tlog.RevocationDigest(org.OrgID, digest, revokedAt)
-			if err != nil {
-				return err
-			}
-			revocationSignature, err := sig.Sign(key.KeyID, signer, revokeDigest)
-			if err != nil {
-				return err
-			}
-			revocation := tlog.Entry{Type: tlog.GrantRevoke, OrgID: org.OrgID, GrantDigest: digest, RevokedAt: revokedAt,
-				RevocationSignature: &revocationSignature}
-			if _, err := w.RevokeGrant(revocation, sig.WebAuthnPolicy{}); err != nil {
-				return err
-			}
-		}
-		if revocationOffset != noKeyRevocation {
-			key.Type, key.RevokedAt = tlog.KeyRevoke, g.IssuedAt.Add(revocationOffset)
-			if _, err := w.RevokeKey(key); err != nil {
-				return err
-			}
-		}
-		_, signed, err := tlog.NewCheckpoint(w, fixtureOrigin, logKey, fixtureTime)
-		if err != nil {
-			return err
-		}
-		return w.SaveCheckpoint(signed, tlog.Extras{
-			Cosignatures:   [][]byte{[]byte("opaque witness evidence")},
-			TimestampProof: []byte("opaque timestamp evidence"),
-		})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	out.bundle, err = bundle.Build(ctx, db, g.GrantID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	out.wire, err = out.bundle.Canonical()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.View(ctx, func(r store.Reader) error {
-		count, err := r.LeafCount()
-		if err != nil {
-			return err
-		}
-		for index := range count {
-			leaf, err := r.Leaf(index)
-			if err != nil {
-				return err
-			}
-			out.entries = append(out.entries, leaf)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return out
-}
 
 func TestURLExclusionOverlapsHostQuery(t *testing.T) {
 	exclusions := []grant.Exclusion{
@@ -206,6 +65,12 @@ func TestVerification(t *testing.T) {
 		v.Untrusted == nil || v.Untrusted.Notes != f.bundle.Grant.Notes {
 		t.Fatalf("unexpected successful verdict: %+v", v)
 	}
+	// The decoder's digest must be the digest of the typed grant.
+	fromBytes, err1 := canon.Marshal(v)
+	typed, err2 := canon.Marshal(Verify(ctx, f.bundle, allowedTarget, fixtureTime, f.policy, nil))
+	if err1 != nil || err2 != nil || !bytes.Equal(fromBytes, typed) {
+		t.Fatalf("typed and wire verification differ:\n%s\n%s", typed, fromBytes)
+	}
 	require(VerifyBytes(ctx, append([]byte("\n"), f.wire...), allowedTarget, fixtureTime, f.policy, nil), Valid, "")
 	require(VerifyBytes(ctx, f.wire, "excluded.example.test", fixtureTime, f.policy, nil), TargetNotInScope, TargetExcluded)
 	require(VerifyBytes(ctx, f.wire, "deep.ok.example.test", fixtureTime, f.policy, nil), TargetNotInScope, TargetUnmatched)
@@ -218,29 +83,18 @@ func TestVerification(t *testing.T) {
 	require(VerifyBytes(ctx, f.wire, allowedTarget, fixtureTime, differentOrigin, nil), Invalid, CheckpointInvalid)
 
 	policy := f.policy
+	policy.RevocationStatus = nil
+	require(VerifyBytes(ctx, f.wire, allowedTarget, fixtureTime, policy, nil), ValidWithWarnings, RevocationUnchecked)
 	policy.Revocations = testRevocations{at: fixtureTime}
 	require(VerifyBytes(ctx, f.wire, allowedTarget, fixtureTime, policy, nil), Revoked, GrantRevoked)
-	require(VerifyBytes(ctx, f.wire, "excluded.example.test", fixtureTime, policy, nil), TargetNotInScope, TargetExcluded)
 	policy.Revocations = testRevocations{err: errors.New("private remote error")}
 	require(VerifyBytes(ctx, f.wire, allowedTarget, fixtureTime, policy, nil), Unverifiable, RevocationLookupFailed)
-	policy.Revocations = nil
+	policy = f.policy
 	policy.MinimumSigners = 2
 	require(VerifyBytes(ctx, f.wire, allowedTarget, fixtureTime, policy, nil), Invalid, SignerCountInsufficient)
 	policy.MinimumSigners = 1
 	policy.RequireTester = true
 	require(VerifyBytes(ctx, f.wire, allowedTarget, fixtureTime, policy, nil), TesterNotBound, TesterProofRequired)
-	nonce, err := NewTesterNonce()
-	if err != nil {
-		t.Fatal(err)
-	}
-	proof := TesterProof{ExpectedNonce: nonce, Signature: ed25519.Sign(f.tester, TesterMessage(nonce))}
-	v = VerifyBytes(ctx, f.wire, allowedTarget, fixtureTime, policy, &proof)
-	require(v, Valid, "")
-	if !v.TesterBound {
-		t.Fatal("tester proof failed to bind")
-	}
-	proof.ExpectedNonce[3] ^= 1
-	require(VerifyBytes(ctx, f.wire, allowedTarget, fixtureTime, policy, &proof), Invalid, TesterProofInvalid)
 	tampered := bytes.Replace(f.wire, []byte("Fixture Tester"), []byte("Untrusted Tester"), 1)
 	require(VerifyBytes(ctx, tampered, allowedTarget, fixtureTime, f.policy, nil), Invalid, SignatureInvalid)
 	tampered = bytes.Replace(f.wire, []byte(`"grant":{`), []byte(`"grant": { `), 1)
@@ -249,7 +103,11 @@ func TestVerification(t *testing.T) {
 	require(VerifyBytes(ctx, tampered, allowedTarget, fixtureTime, f.policy, nil), Invalid, SchemaInvalid)
 	tampered = bytes.Replace(f.wire, []byte(`"checkpoint":`), []byte(`"checkpoint":"","checkpoint":`), 1)
 	require(VerifyBytes(ctx, tampered, allowedTarget, fixtureTime, f.policy, nil), Invalid, SchemaInvalid)
-	for _, leaf := range f.entries {
+	for _, entry := range makeFixtureWithRevocations(t, tlog.IDPAdmin, 25*time.Minute, true).log.entries {
+		leaf, err := entry.Canonical()
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, private := range []string{"Fixture Tester", "excluded.example.test", "192.0.2.0/24",
 			"not_before", "not_after", "Private", "soc@example.test"} {
 			if bytes.Contains(leaf, []byte(private)) {
@@ -259,9 +117,58 @@ func TestVerification(t *testing.T) {
 	}
 }
 
+func TestTesterProofBindsVerifierGrantAndTarget(t *testing.T) {
+	const audience = "https://verifier.example.test"
+	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
+	f.policy.RequireTester = true
+	digest := f.bundle.Issue.Entry.GrantDigest
+	nonce, err := NewTesterNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var otherNonce TesterNonce
+	copy(otherNonce[:], nonce[1:])
+	prove := func(nonce TesterNonce, audience string, digest canon.Digest, target string) TesterProof {
+		return TesterProof{ExpectedNonce: nonce, Audience: audience,
+			Signature: ed25519.Sign(f.tester, TesterMessage(nonce, audience, digest, target))}
+	}
+	for _, tc := range []struct {
+		name  string
+		proof TesterProof
+		bound bool
+	}{
+		{"this verifier, grant and target", prove(nonce, audience, digest, allowedTarget), true},
+		{"another nonce", prove(otherNonce, audience, digest, allowedTarget), false},
+		{"another verifier", prove(nonce, "https://other.example.test", digest, allowedTarget), false},
+		{"another grant", prove(nonce, audience, canon.Sum([]byte("another grant")), allowedTarget), false},
+		{"another target", prove(nonce, audience, digest, allowedTarget+"/users"), false},
+		{"nonce alone, as in version 1", TesterProof{ExpectedNonce: nonce, Audience: audience,
+			Signature: ed25519.Sign(f.tester, append([]byte("scopex tester proof v1\x00"), nonce[:]...))}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The verifier knows its own nonce and name, whatever the peer signed.
+			proof := tc.proof
+			proof.ExpectedNonce, proof.Audience = nonce, audience
+			v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, &proof)
+			if tc.bound {
+				if v.Status != Valid || !v.TesterBound {
+					t.Fatalf("tester proof failed to bind: %+v", v)
+				}
+			} else if v.Status != Invalid || !hasReason(v, TesterProofInvalid) || v.TesterBound {
+				t.Fatalf("accepted a proof made for something else: %+v", v)
+			}
+		})
+	}
+	unnamed := prove(nonce, "", digest, allowedTarget)
+	if v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, &unnamed); v.Status != Invalid || v.TesterBound {
+		t.Errorf("accepted a proof that names no verifier: %+v", v)
+	}
+}
+
 func TestURLExclusionsCoverPathAliases(t *testing.T) {
+	exclusion := grant.Exclusion{Type: grant.URL, Scheme: "https", Host: "ok.example.test", PathPrefix: "/admin"}
 	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation, func(g *grant.Grant) {
-		g.Exclusions = []grant.Exclusion{{Type: grant.URL, Scheme: "https", Host: "ok.example.test", PathPrefix: "/admin"}}
+		g.Exclusions = []grant.Exclusion{exclusion}
 	})
 	for _, path := range []string{"/Admin", "/admin.", "/Admin%20/child", "/%61DMIN..//child", "/public/../admin", "/public/%2e%2e/ADMIN./child", "/./admin"} {
 		t.Run(path, func(t *testing.T) {
@@ -271,43 +178,73 @@ func TestURLExclusionsCoverPathAliases(t *testing.T) {
 			}
 		})
 	}
-	for _, target := range []string{"https://ok.example.test/administrator", "https://ok.example.test:8080/Admin."} {
-		v := VerifyBytes(t.Context(), f.wire, target, fixtureTime, f.policy, nil)
-		if v.Status != Valid {
-			t.Errorf("distinct origin or segment was excluded: %+v", v)
+	// The signer fenced off a path of an application, which another scheme or
+	// port of the host may serve as well.
+	for _, tc := range []struct {
+		target string
+		status Status
+		reason Reason
+	}{
+		{"https://ok.example.test/administrator", Valid, ""},
+		{"https://ok.example.test:8080/Admin.", TargetPartiallyExcluded, TargetPartialExclusion},
+		{"http://ok.example.test/admin/users", TargetPartiallyExcluded, TargetPartialExclusion},
+		{"http://ok.example.test/administrator", Valid, ""},
+		{"https://ok.example.test/", Valid, ExclusionBelowTarget},
+		{"http://ok.example.test", Valid, ExclusionBelowTarget},
+	} {
+		v := VerifyBytes(t.Context(), f.wire, tc.target, fixtureTime, f.policy, nil)
+		if v.Status != tc.status || (tc.reason != "" && !hasReason(v, tc.reason)) {
+			t.Errorf("%s: got %s %v, want %s %s", tc.target, v.Status, v.Reasons, tc.status, tc.reason)
+		}
+		if named := slices.Equal(v.ExcludedSelectors, []grant.Exclusion{exclusion}); named != (tc.reason != "") {
+			t.Errorf("%s: verdict names the exclusions %+v", tc.target, v.ExcludedSelectors)
 		}
 	}
 }
 
 func TestTargetBreadthAtIssueAndVerification(t *testing.T) {
 	f := makeFixture(t, tlog.IDPAdmin, 25*time.Minute)
-	for _, selector := range []grant.Selector{
-		{Type: grant.Domain, Domain: "*.com"},
-		{Type: grant.Domain, Domain: "*.co.uk"},
-		{Type: grant.Domain, Domain: "co.uk"},
-		{Type: grant.CIDR, CIDR: "0.0.0.0/0"},
-		{Type: grant.CIDR, CIDR: "::/0"},
-		{Type: grant.CIDR, CIDR: "10.0.0.0/15"},
-		{Type: grant.CIDR, CIDR: "2001:db8::/47"},
+	for _, tc := range []struct {
+		selector grant.Selector
+		covered  string // a query that the selector would cover; empty when it does not decode
+	}{
+		{grant.Selector{Type: grant.Domain, Domain: "*.com"}, "example.com"},
+		{grant.Selector{Type: grant.Domain, Domain: "*.co.uk"}, "example.co.uk"},
+		{grant.Selector{Type: grant.Domain, Domain: "co.uk"}, "co.uk"},
+		{grant.Selector{Type: grant.CIDR, CIDR: "0.0.0.0/0"}, ""},
+		{grant.Selector{Type: grant.CIDR, CIDR: "::/0"}, ""},
+		{grant.Selector{Type: grant.CIDR, CIDR: "10.0.0.0/15"}, ""},
+		{grant.Selector{Type: grant.CIDR, CIDR: "2001:db8::/47"}, ""},
 	} {
-		t.Run(selector.Domain+selector.CIDR, func(t *testing.T) {
+		t.Run(tc.selector.Domain+tc.selector.CIDR, func(t *testing.T) {
+			targets := []grant.Target{{Selector: tc.selector, Basis: grant.Asserted}}
 			g := f.bundle.Grant
-			g.Targets = []grant.Target{{Selector: selector, Basis: grant.Asserted}}
+			g.Targets = targets
 			if _, err := grant.New(g, fixtureTime); err == nil {
 				t.Error("issuance accepted a target beyond the breadth limit")
+			}
+			if tc.covered != "" {
+				// What counts as a registrable domain changes with the build, so
+				// a signed grant stays readable and the wide target matches nothing.
+				wide := makeFixture(t, tlog.IDPAdmin, noKeyRevocation, func(g *grant.Grant) { g.Targets = targets })
+				v := VerifyBytes(t.Context(), wide.wire, tc.covered, fixtureTime, wide.policy, nil)
+				if v.Status != TargetNotInScope || !hasReason(v, TargetUnmatched) {
+					t.Fatalf("a target wider than a registrable domain matched: %+v", v)
+				}
+				return
 			}
 			original, err := f.bundle.Grant.Canonical()
 			if err != nil {
 				t.Fatal(err)
 			}
-			legacy, err := canon.Marshal(g)
+			changed, err := canon.Marshal(g)
 			if err != nil {
 				t.Fatal(err)
 			}
-			wire := bytes.Replace(f.wire, original, legacy, 1)
+			wire := bytes.Replace(f.wire, original, changed, 1)
 			v := VerifyBytes(t.Context(), wire, allowedTarget, fixtureTime, f.policy, nil)
 			if v.Status != Invalid || !hasReason(v, SchemaInvalid) {
-				t.Fatalf("verification did not reject the legacy selector at validation: %+v", v)
+				t.Fatalf("verification did not reject the selector at validation: %+v", v)
 			}
 		})
 	}
@@ -346,24 +283,6 @@ func TestRetiredSignerWarnsEvenWhenStrong(t *testing.T) {
 	}
 }
 
-// docs/DESIGN.md states this trust boundary: an admin key that only the operator
-// vouches for is accepted, even with a DNS check, until the verifier also
-// requires independent identity.
-func TestUnlistedAdminKeyNeedsIndependentIdentityPolicy(t *testing.T) {
-	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
-	f.policy.KeyIdentity = DNSIdentity{Resolver: &fakeTXT{}}
-	for _, tc := range []struct {
-		independent bool
-		want        Status
-	}{{false, Valid}, {true, ValidWithWarnings}} {
-		f.policy.RequireIndependentIdentity = tc.independent
-		v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, nil)
-		if v.Status != tc.want || v.IdentityBasis != IdentityOperatorAttested || !hasReason(v, IdentityOperatorAttestedReason) {
-			t.Errorf("require independent identity %t: got %+v, want %s", tc.independent, v, tc.want)
-		}
-	}
-}
-
 type testRevocations struct {
 	at  time.Time
 	err error
@@ -379,25 +298,17 @@ func (l testRevocations) KeyRevokedAt(context.Context, string, string) (time.Tim
 
 func TestUnsignedStatusDoesNotRenewBundle(t *testing.T) {
 	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
+	f.policy.RevocationStatus = nil
 	f.policy.Revocations, f.policy.KeyRevocations = testRevocations{}, testRevocations{}
 	for _, tc := range []struct {
 		at   time.Time
 		want Status
 	}{{fixtureTime, ValidWithWarnings}, {fixtureTime.Add(25 * time.Hour), Unverifiable}} {
 		v := VerifyBytes(t.Context(), f.wire, allowedTarget, tc.at, f.policy, nil)
-		if v.Status != tc.want || !hasReason(v, Reason("revocation_unverified")) {
+		if v.Status != tc.want || !hasReason(v, RevocationUnverified) {
 			t.Errorf("unsigned status at %v: got %+v, want %s with revocation_unverified", tc.at, v, tc.want)
 		}
 	}
-}
-
-func hasReason(v Verdict, reason Reason) bool {
-	for _, got := range v.Reasons {
-		if got == reason {
-			return true
-		}
-	}
-	return false
 }
 
 func TestKeyRevocationAndMemberAssurance(t *testing.T) {
@@ -422,68 +333,170 @@ func TestKeyRevocationAndMemberAssurance(t *testing.T) {
 	}
 }
 
-func TestGoldenWire(t *testing.T) {
+// A second signature may not make a grant weaker than the first one alone.
+func TestMemberSignatureBesideAdministrator(t *testing.T) {
 	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
-	retired := makeFixture(t, tlog.IDPAdmin, 25*time.Minute)
-	g, err := f.bundle.Grant.Canonical()
+	second := seededKey(6)
+	log := f.log.with()
+	key, issue := log.entries[1], log.entries[2]
+	key.KeyID, key.PublicKey, key.Assurance = "signer-2", second[32:], tlog.IDPMember
+	issue.SignerKeyIDs = []string{"signer-1", "signer-2"}
+	log.entries = []tlog.Entry{log.entries[0], log.entries[1], key, issue}
+	log.keys, log.issue = []int{1, 2}, 3
+	signature, err := sig.Sign("signer-2", second, sig.PurposeGrant, issue.GrantDigest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	verdict, err := canon.Marshal(VerifyBytes(context.Background(), f.wire, allowedTarget, fixtureTime, f.policy, nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	vectors := map[string][]byte{"grant.json": g, "bundle.json": f.wire, "verdict.json": verdict}
-	retiredVerdict, err := canon.Marshal(VerifyBytes(t.Context(), retired.wire, allowedTarget, fixtureTime, retired.policy, nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	vectors["verdict-key-revoked.json"] = retiredVerdict
-	for _, leaf := range retired.entries {
-		entry, err := tlog.DecodeEntry(leaf)
-		if err != nil {
-			t.Fatal(err)
+	f.bundle.Signatures = append(slices.Clone(f.bundle.Signatures), signature)
+	b := log.build(t, f)
+	f.policy.RevocationStatus = log.status(t, fixtureTime)
+	for _, tc := range []struct {
+		minimum int
+		strong  bool
+		status  Status
+		reason  Reason
+	}{
+		{1, false, Valid, ""},
+		{1, true, Valid, ""},
+		{2, false, ValidWithWarnings, SignerMemberAssurance},
+		{2, true, Invalid, SignerAssuranceInsufficient},
+	} {
+		policy := f.policy
+		policy.MinimumSigners, policy.RequireStrongSigners = tc.minimum, tc.strong
+		v := Verify(t.Context(), b, allowedTarget, fixtureTime, policy, nil)
+		if v.Status != tc.status || (tc.reason != "" && !hasReason(v, tc.reason)) || len(v.Signers) != 2 ||
+			hasReason(v, SignerMemberAssurance) != (tc.reason == SignerMemberAssurance) {
+			t.Errorf("minimum %d, strong %t: got %s %v, want %s %s", tc.minimum, tc.strong, v.Status, v.Reasons, tc.status, tc.reason)
 		}
-		vectors[strings.ReplaceAll(string(entry.Type), ".", "-")+".json"] = leaf
 	}
-	if len(vectors) != 9 {
-		t.Fatalf("expected nine wire fixtures, got %d", len(vectors))
+}
+
+// A grant signed for one log must not live on in another, where a revocation
+// would never arrive.
+func TestGrantNamesItsLog(t *testing.T) {
+	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation, func(g *grant.Grant) { g.LogOrigin = "other.example.test/scopex" })
+	v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, nil)
+	if v.Status != Invalid || !hasReason(v, LogOriginMismatch) || v.Untrusted != nil {
+		t.Fatalf("accepted a grant made for another log: %+v", v)
 	}
-	for name, data := range vectors {
-		path := filepath.Join("..", "..", "testdata", "golden", name)
-		if os.Getenv("SCOPEX_UPDATE_GOLDEN") == "1" {
-			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, data, 0o644); err != nil {
-				t.Fatal(err)
-			}
+}
+
+func TestSignatureForAnotherPurpose(t *testing.T) {
+	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
+	digest := f.bundle.Issue.Entry.GrantDigest
+	bare := f.bundle.Signatures[0]
+	bare.Signature = ed25519.Sign(f.signer, digest[:])
+	for name, signature := range map[string]sig.Envelope{
+		"revocation":  f.sign(t, sig.PurposeRevocation, digest),
+		"bare digest": bare,
+	} {
+		b := f.bundle
+		b.Signatures = []sig.Envelope{signature}
+		v := Verify(t.Context(), b, allowedTarget, fixtureTime, f.policy, nil)
+		if v.Status != Invalid || !hasReason(v, SignatureInvalid) {
+			t.Errorf("%s signature passed as a grant signature: %+v", name, v)
 		}
-		want, err := os.ReadFile(path)
-		if err != nil || !bytes.Equal(want, data) {
-			t.Errorf("%s changed, read error %v", name, err)
+	}
+}
+
+type fakeWitnesses struct {
+	at           time.Time
+	err          error
+	checkpoint   []byte
+	cosignatures [][]byte
+}
+
+func (w *fakeWitnesses) VerifyWitnesses(checkpoint []byte, cosignatures [][]byte) (time.Time, error) {
+	w.checkpoint, w.cosignatures = checkpoint, cosignatures
+	return w.at, w.err
+}
+
+func TestWitnessPolicy(t *testing.T) {
+	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
+	if v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, nil); v.Status != Valid || !hasReason(v, WitnessUnchecked) {
+		t.Fatalf("missing witness policy was not reported: %+v", v)
+	}
+	for _, tc := range []struct {
+		name      string
+		witnesses fakeWitnesses
+		maxAge    time.Duration
+		status    Status
+		reason    Reason
+	}{
+		{"quorum", fakeWitnesses{at: fixtureTime.Add(-time.Hour)}, 0, Valid, ""},
+		{"quorum within the age limit", fakeWitnesses{at: fixtureTime.Add(-time.Hour)}, time.Hour, Valid, ""},
+		{"quorum too old", fakeWitnesses{at: fixtureTime.Add(-time.Hour - time.Second)}, time.Hour, Unverifiable, WitnessQuorumUnmet},
+		{"quorum from the future", fakeWitnesses{at: fixtureTime.Add(time.Hour)}, time.Hour, Unverifiable, WitnessQuorumUnmet},
+		{"no quorum", fakeWitnesses{at: fixtureTime, err: errors.New("quorum not met")}, 0, Unverifiable, WitnessQuorumUnmet},
+		{"quorum of nobody", fakeWitnesses{}, 0, Unverifiable, WitnessQuorumUnmet},
+		{"negative age limit", fakeWitnesses{at: fixtureTime}, -1, Unverifiable, PolicyInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := f.policy
+			policy.Witnesses, policy.MaxWitnessAge = &tc.witnesses, tc.maxAge
+			v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, policy, nil)
+			if v.Status != tc.status || (tc.reason != "" && !hasReason(v, tc.reason)) || hasReason(v, WitnessUnchecked) {
+				t.Fatalf("got %s %v, want %s %s", v.Status, v.Reasons, tc.status, tc.reason)
+			}
+			if tc.reason != PolicyInvalid && (string(tc.witnesses.checkpoint) != f.bundle.Checkpoint ||
+				!slices.EqualFunc(tc.witnesses.cosignatures, f.bundle.Cosignatures, bytes.Equal)) {
+				t.Fatal("the witnesses were not asked about the checkpoint of the bundle")
+			}
+		})
+	}
+}
+
+func TestPasskeyBundle(t *testing.T) {
+	policy := func(rpID, origin string) sig.WebAuthnPolicy {
+		p := sig.WebAuthnPolicy{RPID: rpID}
+		if origin != "" {
+			p.Origins = []string{origin}
+		}
+		return p
+	}
+	required := policy(passkeyRPID, passkeyOrigin)
+	required.RequireUserVerification = true
+	verified, present := passkeyFixture(t, userPresent|userVerified), passkeyFixture(t, userPresent)
+	for _, tc := range []struct {
+		name   string
+		f      fixture
+		policy sig.WebAuthnPolicy
+		status Status
+		reason Reason
+	}{
+		{"configured", verified, policy(passkeyRPID, passkeyOrigin), Valid, ""},
+		{"user verification required", verified, required, Valid, ""},
+		{"user verification missing", present, required, Invalid, SignatureInvalid},
+		{"other RP ID", verified, policy("other.test", passkeyOrigin), Invalid, SignatureInvalid},
+		{"other origin", verified, policy(passkeyRPID, "https://other.test"), Invalid, SignatureInvalid},
+		{"no RP ID", verified, policy("", passkeyOrigin), Unverifiable, PolicyInvalid},
+		{"no origins", verified, policy(passkeyRPID, ""), Unverifiable, PolicyInvalid},
+	} {
+		tc.f.policy.WebAuthn = tc.policy
+		v := VerifyBytes(t.Context(), tc.f.wire, allowedTarget, fixtureTime, tc.f.policy, nil)
+		if v.Status != tc.status || (tc.reason != "" && !hasReason(v, tc.reason)) {
+			t.Errorf("%s: got %s %v, want %s %s", tc.name, v.Status, v.Reasons, tc.status, tc.reason)
 		}
 	}
 }
 
 func FuzzBundleDecodeAndVerify(f *testing.F) {
-	wire, err := os.ReadFile(filepath.Join("..", "..", "testdata", "golden", "bundle.json"))
-	if err != nil {
-		f.Fatal(err)
-	}
-	log := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{4}, ed25519.SeedSize))
-	public, err := note.NewEd25519VerifierKey(fixtureOrigin, log.Public().(ed25519.PublicKey))
-	if err != nil {
-		f.Fatal(err)
-	}
+	_, public := logKeys(f)
 	policy := Policy{LogOrigin: fixtureOrigin, LogVerifierKey: public}
-	f.Add(wire, allowedTarget)
+	for _, name := range []string{"v1/bundle.json", "bundle.json"} {
+		f.Add(readGolden(f, name), allowedTarget)
+	}
 	f.Add([]byte(`{"v":1}`), "")
 	f.Add([]byte{}, "http://[::1]/")
 	f.Fuzz(func(t *testing.T, wire []byte, target string) {
 		v := VerifyBytes(context.Background(), wire, target, fixtureTime, policy, nil)
 		if v.V != VerdictVersion || v.Status == "" {
 			t.Fatal("verification returned an incomplete verdict")
+		}
+		if b, err := bundle.Decode(wire); err == nil {
+			if typed := Verify(context.Background(), b, target, fixtureTime, policy, nil); typed.Status != v.Status {
+				t.Fatalf("typed and wire verification differ: %s and %s", typed.Status, v.Status)
+			}
 		}
 	})
 }
