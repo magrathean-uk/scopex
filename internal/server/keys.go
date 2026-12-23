@@ -312,13 +312,10 @@ func (s *Server) addKey(w http.ResponseWriter, r *http.Request, a actor, alg sig
 	}
 	entry := tlog.Entry{Type: tlog.KeyAdd, OrgID: a.org, KeyID: keyID, Alg: alg,
 		PublicKey: public, Assurance: level, AddedAt: s.now()}
-	err = s.log.Update(ctx, func(writer store.Writer) error {
-		if _, err := writer.AddKey(entry); err != nil {
-			return err
-		}
-		_, err := s.publish(writer)
+	err = s.appendLog(ctx, func(writer store.Writer) error {
+		_, err := writer.AddKey(entry)
 		return err
-	})
+	}, nil)
 	if err != nil {
 		failed(w, r, err)
 		return
@@ -382,7 +379,7 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request, a actor) {
 		failed(w, r, err)
 		return
 	}
-	err = s.log.Update(ctx, func(writer store.Writer) error {
+	err = s.appendLog(ctx, func(writer store.Writer) error {
 		key, err := writer.Key(a.org, id)
 		if err != nil {
 			return err
@@ -396,12 +393,9 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request, a actor) {
 		if entry.RevokedAt.Before(entry.AddedAt) {
 			entry.RevokedAt = entry.AddedAt
 		}
-		if _, err := writer.RevokeKey(entry); err != nil {
-			return err
-		}
-		_, err = s.publish(writer)
+		_, err = writer.RevokeKey(entry)
 		return err
-	})
+	}, nil)
 	if err != nil {
 		failed(w, r, err)
 		return

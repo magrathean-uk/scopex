@@ -643,18 +643,15 @@ func (s *Server) approve(r *http.Request, a actor, input signingRequest) (approv
 	if err := s.audit(ctx, s.state, a, "grant.issue.requested", d.id); err != nil {
 		return result, err
 	}
-	err = s.log.Update(ctx, func(writer store.Writer) error {
+	err = s.appendLog(ctx, func(writer store.Writer) error {
 		if !s.now().Before(g.NotAfter) {
 			return store.ErrConflict
 		}
-		if _, err := writer.IssueGrant(g, envelopes, s.webPolicy); err != nil {
-			return err
-		}
-		cp, err := s.publish(writer)
-		if err != nil {
-			return err
-		}
-		result.bundle, err = privateBundle(writer, d.id, cp)
+		_, err := writer.IssueGrant(g, envelopes, s.webPolicy)
+		return err
+	}, func(reader store.Reader, cp store.Checkpoint) error {
+		var err error
+		result.bundle, err = privateBundle(reader, d.id, cp)
 		return err
 	})
 	if err != nil {
@@ -807,13 +804,10 @@ func (s *Server) applyRevocation(r *http.Request, a actor, input signingRequest)
 	if err := s.audit(ctx, s.state, a, "grant.revoke.requested", d.id); err != nil {
 		return err
 	}
-	err = s.log.Update(ctx, func(writer store.Writer) error {
-		if _, err := writer.RevokeGrant(entry, s.webPolicy); err != nil {
-			return err
-		}
-		_, err := s.publish(writer)
+	err = s.appendLog(ctx, func(writer store.Writer) error {
+		_, err := writer.RevokeGrant(entry, s.webPolicy)
 		return err
-	})
+	}, nil)
 	if err == nil {
 		s.auditCommitted(ctx, a, "grant.revoke", d.id)
 	}

@@ -57,6 +57,7 @@ type Server struct {
 	logger              *slog.Logger
 	resolver            Resolver
 	signer              *logsign.Signer
+	highWater           logsign.HighWater
 	webPolicy           sig.WebAuthnPolicy
 	providers           map[string]*oidc.Provider
 	proxies             []netip.Prefix
@@ -144,7 +145,7 @@ func New(ctx context.Context, cfg Config, opts Options) (*Server, error) {
 	}
 	s := &Server{
 		cfg: cfg, log: nudgingStore{log, anchors.wake}, closeLog: log.Close, anchoring: anchors, state: state, unlock: unlock, logger: opts.Logger,
-		resolver: opts.Resolver, loginAEAD: loginAEAD, signer: signer, providers: providers, proxies: proxies,
+		resolver: opts.Resolver, loginAEAD: loginAEAD, signer: signer, highWater: logsign.HighWaterFor(cfg.Database), providers: providers, proxies: proxies,
 		webPolicy: sig.WebAuthnPolicy{RPID: cfg.RPID, Origins: []string{cfg.PublicOrigin}, RequireUserVerification: true},
 		inflight:  make(chan struct{}, 128), ipRate: authz.NewLimiter(cfg.IPPerMinute, 65536),
 		accountRate:   authz.NewLimiter(cfg.AccountPerMinute, 65536),

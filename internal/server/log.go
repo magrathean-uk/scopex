@@ -13,66 +13,95 @@ import (
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
 
+// initialiseLog refuses a database that is older than the last published head,
+// that does not match its newest checkpoint, or that holds no log unless the
+// operator asked for a new one. A record without its log means that the database
+// is lost or somewhere else, so it stops a new log as well.
 func (s *Server) initialiseLog(ctx context.Context) error {
+	var cp store.Checkpoint
 	err := s.log.Update(ctx, func(w store.Writer) error {
-		_, err := w.LatestCheckpoint()
-		if errors.Is(err, store.ErrNotFound) {
-			count, err := w.LeafCount()
-			if err != nil {
-				return err
-			}
-			if count != 0 {
-				return store.ErrConflict
-			}
-			if !s.cfg.InitLog {
-				return errors.New("the database holds no log yet; start once with -init-log to create one")
-			}
-			_, err = s.publish(w)
+		if err := s.highWater.Check(w, s.signer.Origin()); err != nil {
 			return err
 		}
+		var err error
+		cp, err = s.signer.CheckHead(w)
+		if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		size, err := w.LeafCount()
+		switch {
+		case err != nil:
+			return err
+		case size != 0:
+			return errors.New("the log has entries and no checkpoint; run scopex log checkpoint first")
+		case !s.cfg.InitLog:
+			return errors.New("the database holds no log yet; start once with -init-log to create one")
+		}
+		cp, err = s.signer.Publish(w, s.now())
 		return err
 	})
 	if err != nil {
 		return err
 	}
+	if err := s.highWater.Record(cp.Head); err != nil {
+		return err
+	}
 	return s.log.View(ctx, func(r store.Reader) error {
-		checkpoint, err := s.signer.CheckHead(r)
+		registrations, err := r.Registrations()
 		if err != nil {
 			return err
 		}
-		for i := int64(0); i < checkpoint.Head.Size; i++ {
-			raw, err := r.Leaf(i)
+		for _, record := range registrations {
+			proof, err := tlog.ProveInclusion(r, cp.Head.Size, record.Index)
 			if err != nil {
 				return err
 			}
-			entry, err := tlog.DecodeEntry(raw)
-			if err != nil {
+			if err := tlog.VerifyInclusion(cp.Head, record.Entry, proof); err != nil {
 				return err
 			}
-			if entry.Type != tlog.OrgRegister {
-				continue
-			}
-			proof, err := tlog.ProveInclusion(r, checkpoint.Head.Size, i)
-			if err != nil {
-				return err
-			}
-			if err := tlog.VerifyInclusion(checkpoint.Head, entry, proof); err != nil {
-				return err
-			}
-			for _, domain := range entry.Domains {
-				if _, exists := s.domains[domain]; exists {
-					return store.ErrConflict
+			for _, domain := range record.Entry.Domains {
+				// Earlier builds let two organisations register one domain. The
+				// leaf cannot be taken back, so the first keeps the domain.
+				if held, exists := s.domains[domain]; exists {
+					s.logger.Warn("a domain is registered twice; the first registration counts",
+						"first_leaf", held.Index, "ignored_leaf", record.Index)
+					continue
 				}
-				s.domains[domain] = store.Record{Index: i, Entry: entry}
+				s.domains[domain] = record
 			}
 		}
 		return nil
 	})
 }
 
-// publish runs inside the same write transaction as the new public leaf.
-func (s *Server) publish(w store.Writer) (store.Checkpoint, error) {
-	return s.signer.Publish(w, s.now())
+// appendLog is the only way scopexd adds to the log. In one transaction it
+// refuses a database that was replaced by an older one or changed behind the
+// server's back, runs change, signs the new head, and lets answer, if there is
+// one, read under that head. The head is recorded outside the database before
+// the caller can answer the client. The caller holds s.writes.
+func (s *Server) appendLog(ctx context.Context, change func(store.Writer) error,
+	answer func(store.Reader, store.Checkpoint) error) error {
+	var cp store.Checkpoint
+	err := s.log.Update(ctx, func(w store.Writer) error {
+		if err := s.highWater.Check(w, s.signer.Origin()); err != nil {
+			return err
+		}
+		var err error
+		cp, err = s.signer.Append(w, s.now(), change)
+		if err != nil || answer == nil {
+			return err
+		}
+		return answer(w, cp)
+	})
+	if err != nil {
+		return err
+	}
+	// The entry is public now, so a failure here cannot undo it. The next write
+	// records the head again.
+	if err := s.highWater.Record(cp.Head); err != nil {
+		s.logFailure(ctx, "the published head was not recorded", err)
+	}
+	return nil
 }
 
 type checkpointResponse struct {

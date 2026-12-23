@@ -330,13 +330,10 @@ func TestInitialEntraDomainIsNotRegistered(t *testing.T) {
 	evidence := []byte("synthetic evidence")
 	entry := tlog.Entry{Type: tlog.OrgRegister, OrgID: stableID("org", "fake", f.idp.server.URL, "team-c"),
 		Domains: []string{"example.onmicrosoft.com"}, Method: tlog.OIDCTenant, Level: tlog.Tenant, EvidenceDigest: canon.Sum(evidence)}
-	if err := f.app.log.Update(t.Context(), func(w store.Writer) error {
-		if _, err := w.RegisterOrg(entry, evidence); err != nil {
-			return err
-		}
-		_, err := f.app.publish(w)
+	if err := f.app.appendLog(t.Context(), func(w store.Writer) error {
+		_, err := w.RegisterOrg(entry, evidence)
 		return err
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.login("cloud-only"); got.org != entry.OrgID {

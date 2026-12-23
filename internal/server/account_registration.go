@@ -206,18 +206,14 @@ func (s *Server) registerOrg(ctx context.Context, held heldRegistration, key aut
 	entry := tlog.Entry{Type: tlog.OrgRegister, OrgID: held.org, Domains: held.domains,
 		Method: tlog.OIDCTenant, Level: tlog.Tenant, EvidenceDigest: held.evidence}
 	var leaf int64
-	err = s.log.Update(ctx, func(w store.Writer) error {
+	err = s.appendLog(ctx, func(w store.Writer) error {
 		var err error
 		// The log names the digest of the ID token. The token itself holds
 		// personal data and cannot be checked once the provider changes its
 		// keys, so it is not kept.
 		leaf, err = w.RegisterOrg(entry, nil)
-		if err != nil {
-			return err
-		}
-		_, err = s.publish(w)
 		return err
-	})
+	}, nil)
 	if err != nil {
 		return err
 	}
