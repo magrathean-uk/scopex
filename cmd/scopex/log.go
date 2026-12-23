@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,34 +9,23 @@ import (
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/logsign"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
-func checkpointIn(w store.Writer, origin, private string) (store.Checkpoint, error) {
-	public, err := tlog.VerifierKey(private)
+// logSigner loads the log key and binds it to the origin it was made for.
+func logSigner(path, origin string) (*logsign.Signer, error) {
+	private, err := privateBytes(path)
 	if err != nil {
-		return store.Checkpoint{}, err
+		return nil, err
 	}
-	latest, err := w.LatestCheckpoint()
-	switch {
-	case err == nil:
-		if _, err := tlog.VerifyCheckpoint(latest.Signed, origin, public); err != nil {
-			return store.Checkpoint{}, errors.New("signing key or origin differs from the recorded log")
-		}
-	case !errors.Is(err, store.ErrNotFound):
-		return store.Checkpoint{}, err
-	}
-	head, signed, err := tlog.NewCheckpoint(w, origin, private, time.Now().UTC())
+	signer, err := logsign.New(origin, strings.TrimSpace(string(private)))
 	if err != nil {
-		return store.Checkpoint{}, err
+		return nil, fmt.Errorf("%w; -log-key and -origin must belong together", err)
 	}
-	if len(latest.Signed) > 0 && latest.Head == head {
-		return latest, nil
-	}
-	cp := store.Checkpoint{Head: head, Signed: signed}
-	return cp, w.SaveCheckpoint(cp.Signed, cp.Extras)
+	return signer, nil
 }
 
 func (c *command) logCheckpoint(ctx context.Context, args []string) (int, error) {
@@ -43,33 +33,43 @@ func (c *command) logCheckpoint(ctx context.Context, args []string) (int, error)
 	path := f.String("db", localDatabase, descDBExisting)
 	privatePath := f.String("log-key", "", descLogKey)
 	origin := f.String("origin", localOrigin, descOrigin)
+	refresh := f.Bool("refresh", false, "Sign a new checkpoint with the current time even if the log has not grown. "+
+		"It starts without witness cosignatures and Bitcoin timestamp, so collect them again. Default: off.")
 	out := f.String("out", "", newFile("checkpoint")+" Optional. See Output below for what is printed.")
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
-	if *out != "" && !available(*out) {
-		return 2, errors.New("choose an unused checkpoint output path")
+	if *out != "" {
+		if err := checkOutput(f, "out", *out, false); err != nil {
+			return 2, err
+		}
 	}
-	private, err := privateBytes(*privatePath)
+	if err := flagsRequired(f, "log-key"); err != nil {
+		return 2, err
+	}
+	signer, err := logSigner(*privatePath, *origin)
 	if err != nil {
 		return 2, err
 	}
-	db, err := openExisting(ctx, *path)
-	if err != nil {
-		return 2, err
-	}
-	defer db.Close()
 	var cp store.Checkpoint
-	err = db.Update(ctx, func(w store.Writer) error {
-		cp, err = checkpointIn(w, *origin, strings.TrimSpace(string(private)))
-		return err
+	err = c.appendLog(ctx, *path, store.Existing, func(w store.Writer) (store.Checkpoint, error) {
+		now := time.Now().UTC()
+		cp, err = signer.Publish(w, now)
+		if err != nil || !*refresh || !cp.Head.Time.Before(now) {
+			return cp, err
+		}
+		cp, err = signer.Fresh(w, now)
+		if err != nil {
+			return cp, err
+		}
+		return cp, w.SaveCheckpoint(cp.Signed, cp.Extras)
 	})
 	if err != nil {
 		return 2, err
 	}
 	if *out != "" {
 		if err := writeFile(*out, cp.Signed, 0o644); err != nil {
-			return 2, err
+			return 2, fmt.Errorf("checkpoint saved in the log; run log checkpoint again without -refresh to write the same one to an unused path: %w", err)
 		}
 	}
 	plain := strings.TrimSuffix(string(cp.Signed), "\n")
@@ -84,13 +84,24 @@ func (c *command) logProve(ctx context.Context, args []string) (int, error) {
 	path := f.String("db", localDatabase, descDBExisting)
 	from := f.Int64("from", -1, "Old tree `size` for a consistency proof. Use this or -index.")
 	index := f.Int64("index", -1, "Leaf `number` for an inclusion proof. Use this or -from.")
-	to := f.Int64("to", -1, "New tree `size`. Default: the current leaf count.")
+	to := f.Int64("to", -1, "New tree `size`. Default: the size of the latest saved checkpoint, which standard error then names.")
 	out := f.String("out", "", newFile("proof")+" Optional. The proof is printed in full either way.")
+	entryOut := f.String("entry-out", "", newFile("log entry")+" Optional, only with -index. It gets the entry that the proof is about, as log verify-inclusion needs it.")
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
 	if (*from >= 0) == (*index >= 0) || *from < -1 || *index < -1 || *to < -1 {
 		return 2, errors.New("specify either --from or --index and an optional --to")
+	}
+	if *entryOut != "" && *index < 0 {
+		return 2, flagError(f, "entry-out", "needs -index")
+	}
+	for name, path := range map[string]string{"out": *out, "entry-out": *entryOut} {
+		if path != "" {
+			if err := checkOutput(f, name, path, false); err != nil {
+				return 2, err
+			}
+		}
 	}
 	db, err := openExisting(ctx, *path)
 	if err != nil {
@@ -98,21 +109,44 @@ func (c *command) logProve(ctx context.Context, args []string) (int, error) {
 	}
 	defer db.Close()
 	var proof any
+	var entry []byte
+	size := *to
 	err = db.View(ctx, func(r store.Reader) error {
-		size := *to
+		count, err := r.LeafCount()
+		if err != nil {
+			return err
+		}
 		if size == -1 {
-			n, err := r.LeafCount()
+			// Only a signed size can be compared with anything. The leaf count
+			// runs ahead of it after each change that signed no checkpoint.
+			cp, err := r.LatestCheckpoint()
+			if errors.Is(err, store.ErrNotFound) {
+				return errors.New("the log has no checkpoint yet; run 'scopex log checkpoint' first, or give -to")
+			}
 			if err != nil {
 				return err
 			}
-			size = n
+			size = cp.Head.Size
+			fmt.Fprintf(c.err, "note: proof for the latest checkpoint, size %d\n", size)
+			if count > size {
+				fmt.Fprintf(c.err, "note: newer entries that no checkpoint covers yet: %d; run 'scopex log checkpoint'\n", count-size)
+			}
 		}
-		var err error
-		if *from >= 0 {
+		switch {
+		case size > count:
+			return fmt.Errorf("the log has %d entries, fewer than -to asks for", count)
+		case *from > size:
+			return fmt.Errorf("-from is larger than the new tree size %d", size)
+		case *from >= 0:
 			proof, err = tlog.ProveConsistency(r, *from, size)
-		} else {
-			proof, err = tlog.ProveInclusion(r, size, *index)
+			return err
+		case *index >= size:
+			return fmt.Errorf("a tree of size %d has no entry with that -index; entries are numbered from 0", size)
 		}
+		if entry, err = r.Leaf(*index); err != nil {
+			return err
+		}
+		proof, err = tlog.ProveInclusion(r, size, *index)
 		return err
 	})
 	if err != nil {
@@ -124,6 +158,11 @@ func (c *command) logProve(ctx context.Context, args []string) (int, error) {
 	}
 	if *out != "" {
 		if err := writeFile(*out, data, 0o644); err != nil {
+			return 2, err
+		}
+	}
+	if *entryOut != "" {
+		if err := writeFile(*entryOut, entry, 0o644); err != nil {
 			return 2, err
 		}
 	}
@@ -159,21 +198,110 @@ func (c *command) logVerifyConsistency(_ context.Context, args []string) (int, e
 	if err != nil {
 		return 2, err
 	}
-	old, oldErr := tlog.VerifyCheckpoint(oldWire, name, public)
-	current, newErr := tlog.VerifyCheckpoint(newWire, name, public)
-	var proof tlog.ConsistencyProof
-	if oldErr != nil || newErr != nil || canon.Decode(proofWire, &proof) != nil ||
-		tlog.VerifyConsistency(old, current, proof) != nil {
-		return 1, c.output(map[string]verify.Status{"status": verify.Invalid}, string(verify.Invalid))
+	old, err := tlog.VerifyCheckpoint(oldWire, name, public)
+	if err != nil {
+		return c.proofResult("the older checkpoint is not signed by this log key")
 	}
-	return 0, c.output(map[string]verify.Status{"status": verify.Valid}, string(verify.Valid))
+	current, err := tlog.VerifyCheckpoint(newWire, name, public)
+	if err != nil {
+		return c.proofResult("the newer checkpoint is not signed by this log key")
+	}
+	if old.Size == current.Size && old.Root != current.Root {
+		// Two signed histories of one length are a fork, whatever the proof says.
+		return c.proofResult("the two checkpoints have the same size but different content: the log signed two histories")
+	}
+	var proof tlog.ConsistencyProof
+	if err := canon.Decode(proofWire, &proof); err != nil {
+		if canon.Decode(proofWire, new(tlog.InclusionProof)) == nil {
+			return 2, errors.New("the -proof file holds an inclusion proof; check it with 'scopex log verify-inclusion'")
+		}
+		return 2, errors.New("the -proof file does not hold a consistency proof")
+	}
+	if old.Size > current.Size {
+		return 2, fmt.Errorf("the -old checkpoint (size %d) is larger than the -new one (size %d); swap them", old.Size, current.Size)
+	}
+	if proof.From != old.Size || proof.To != current.Size {
+		return 2, fmt.Errorf("the proof covers sizes %d to %d, but the checkpoints have sizes %d and %d; make a proof with 'scopex log prove -from %d -to %d'",
+			proof.From, proof.To, old.Size, current.Size, old.Size, current.Size)
+	}
+	if tlog.VerifyConsistency(old, current, proof) != nil {
+		return c.proofResult("the proof does not show that the newer checkpoint extends the older one")
+	}
+	return c.proofResult("")
+}
+
+// proofResult prints the outcome of a check that ran. A problem makes it invalid.
+func (c *command) proofResult(problem string) (int, error) {
+	if problem == "" {
+		return 0, c.output(map[string]verify.Status{"status": verify.Valid}, string(verify.Valid))
+	}
+	if !c.json {
+		fmt.Fprintln(c.err, problem)
+	}
+	return 1, c.output(map[string]string{"status": string(verify.Invalid), "reason": problem}, string(verify.Invalid))
+}
+
+func (c *command) logVerifyInclusion(_ context.Context, args []string) (int, error) {
+	f := flags("log verify-inclusion")
+	checkpointPath := f.String("checkpoint", "", "Signed checkpoint `file`. Its size must be the size that the proof was made for. Required.")
+	entryPath := f.String("entry", "", "Log entry `file`: from log prove -entry-out, or as scopexd serves it at /v1/log/entries/N. Required.")
+	proofPath := f.String("proof", "", "Inclusion proof `file`. Required.")
+	publicPath := f.String("log-public-key", "", descLogPublic+" Required.")
+	origin := f.String("origin", "", descPinnedOrig)
+	if err := c.parse(f, args); err != nil {
+		return 2, err
+	}
+	if err := refuseEmpty(f, ""); err != nil {
+		return 2, err
+	}
+	if err := flagsRequired(f, "checkpoint", "entry", "proof", "log-public-key"); err != nil {
+		return 2, err
+	}
+	signed, err := readFile(*checkpointPath, tlog.MaxCheckpointBytes)
+	if err != nil {
+		return 2, err
+	}
+	leaf, err := readFile(*entryPath, canon.MaxJSONBytes)
+	if err != nil {
+		return 2, err
+	}
+	proofWire, err := readFile(*proofPath, 8<<10)
+	if err != nil {
+		return 2, err
+	}
+	public, name, err := logTrust(*publicPath, *origin)
+	if err != nil {
+		return 2, err
+	}
+	entry, err := tlog.DecodeEntry(bytes.TrimSpace(leaf))
+	if err != nil {
+		return 2, errors.New("the -entry file does not hold a log entry in its exact form")
+	}
+	var proof tlog.InclusionProof
+	if err := canon.Decode(proofWire, &proof); err != nil {
+		if canon.Decode(proofWire, new(tlog.ConsistencyProof)) == nil {
+			return 2, errors.New("the -proof file holds a consistency proof; check it with 'scopex log verify-consistency'")
+		}
+		return 2, errors.New("the -proof file does not hold an inclusion proof")
+	}
+	head, err := tlog.VerifyCheckpoint(signed, name, public)
+	if err != nil {
+		return c.proofResult("the checkpoint is not signed by this log key")
+	}
+	if proof.Index < 0 || proof.Index >= head.Size {
+		return 2, fmt.Errorf("the proof is for entry %d, but the checkpoint covers only the first %d entries", proof.Index, head.Size)
+	}
+	if tlog.VerifyInclusion(head, entry, proof) != nil {
+		return c.proofResult(fmt.Sprintf("the proof does not show this entry in the tree of size %d; it must have been made for exactly that size", head.Size))
+	}
+	return c.proofResult("")
 }
 
 func init() {
 	addHelp(map[string]cmdHelp{
 		"log checkpoint": {
-			summary: "Sign a checkpoint of the log, reusing the latest one if the log has not grown. " +
-				"The database must already exist.",
+			summary: "Sign a checkpoint of the log. If the log has not grown, the saved checkpoint is given again, " +
+				"with its witness cosignatures and Bitcoin timestamp kept. The database must already exist." + oneWriter,
 			output: "Without -out, the signed checkpoint itself is printed on standard output. It has several lines.\n" +
 				"With -out, the checkpoint is written to the file and standard output carries only the " +
 				"summary 'checkpoint saved at size N', where N is the tree size.\n" +
@@ -184,13 +312,21 @@ func init() {
 				"Give exactly one of -index and -from.",
 			output: "The proof is always printed in full on standard output, as one line of JSON.\n" +
 				"With -out the same proof is also written to the file; nothing on standard output is " +
-				"shortened or replaced by a summary.",
+				"shortened or replaced by a summary.\n" +
+				"Without -to, standard error names the checkpoint size used and says if newer entries have no checkpoint yet.",
 		},
 		"log verify-consistency": {
 			summary: "Check that a newer signed checkpoint extends an older one, using a consistency proof.",
-			output: "Final outcome: the word valid or invalid on standard output. The exit status is 0 for valid " +
-				"and 1 for invalid. Status 2 means the check could not run: the reason is on standard error.\n" +
-				"With --json the word is printed as JSON.",
+			output:  proofOutput,
+		},
+		"log verify-inclusion": {
+			summary: "Check that a log entry is in the log that a signed checkpoint covers, using an inclusion proof.",
+			output:  proofOutput,
 		},
 	})
 }
+
+const proofOutput = "Final outcome: the word valid or invalid on standard output. The exit status is 0 for valid " +
+	"and 1 for invalid: a signature or a hash is wrong, and standard error says which. Status 2 means the check " +
+	"could not run, for example because the proof is for other sizes: the reason is on standard error.\n" +
+	"With --json the word, and the reason for invalid, are printed as JSON."

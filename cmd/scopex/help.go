@@ -22,8 +22,6 @@ const helpWidth = 80
 // once, in words. The numeric sentinels some flags use internally (-1, 0) are
 // never shown as defaults.
 var (
-	descDB         = "SQLite database `file`. Default: " + localDatabase + "."
-	descDBCreated  = descDB + " Created if it does not exist; its full path is then printed on standard error."
 	descDBExisting = "Existing SQLite database `file`. Default: " + localDatabase + "."
 	descLogKey     = "Private signed-note log key `file`."
 	descOrigin     = "Log origin. Default: " + localOrigin + "."
@@ -41,10 +39,12 @@ var (
 	descDNS        = "Check each signing key against the _scopex TXT records of the organisation's domain, using the system resolver. Implies -require-independent-identity, so a key that is not found there gives valid-with-warnings. -dns-check=false does not imply it."
 	descIndep      = "Give valid-with-warnings when only the log operator vouches for the signers. Here only a successful -dns-check shows more than that. Already implied by -dns-check."
 	descRevokeAt   = "Revocation `time` in RFC 3339. Default: now. Must not be in the future."
-	descOrg        = "Organisation `ID`."
-	descSignerKey  = "Signer key `ID`."
+	descOrg        = "Organisation `ID`. Required."
+	descSignerKey  = "Signer key `ID`. Required."
 	descEd25519Key = "Private Ed25519 signer key `file`."
-	descGrantFile  = "Canonical grant `file`."
+	descGrantFile  = "Canonical grant `file`. Required."
+	descServer     = "Public `origin` of the server, such as https://scopex.example.test. Type it yourself, never copy it from the server's answer. Required."
+	descUserVerify = "Refuse a passkey signature that was made without a PIN or biometric check. Default: on. Turn it off with -require-user-verification=false."
 	descJSON       = "Print each result as JSON instead of plain text. Accepted anywhere on the command line."
 )
 
@@ -54,15 +54,17 @@ func newFile(what string) string {
 }
 
 var (
-	descMethods = "Identity method: " + string(tlog.OIDCTenant) + ", " + string(tlog.DNS) +
-		" or " + string(tlog.ESeal) + ". Default: " + string(tlog.OIDCTenant) + "."
+	descMethods = "Identity method: " + string(tlog.OIDCTenant) + " or " + string(tlog.DNS) +
+		". Default: " + string(tlog.OIDCTenant) + ". The command checks neither the evidence nor the domain's DNS record: " +
+		"the level goes into the log for good, on your word."
 	descAlgs = "Signature algorithm: " + string(sig.Ed25519) + " or " + string(sig.WebAuthn) +
 		". Default: " + string(sig.Ed25519) + "."
 	descAssurance = "Signer assurance level, fixed once logged. Default: " + string(tlog.IDPMember) + ". " +
 		string(tlog.IDPAdmin) + ": counts as a strong signer and adds no warning. " +
 		string(tlog.SignerDomainControl) + ": the same, but treated as " + string(tlog.IDPMember) +
-		" when -dns-check does not find the key. " +
-		string(tlog.IDPMember) + ": a grant with such a signer verifies as valid-with-warnings at best, with exit status 1."
+		" unless -dns-check finds the key. " +
+		string(tlog.IDPMember) + ": not a strong signer. A grant without enough strong signers verifies as " +
+		"valid-with-warnings at best, with exit status 1."
 
 	// verdictWords lists every result word of a verification, spelled as printed.
 	verdictWords = strings.Join([]string{
@@ -80,10 +82,21 @@ const verifyOutput = "Final outcome: one result word on standard output, " +
 	"(for example an unreadable file or a bad flag): the reason is on standard error " +
 	"and nothing is printed on standard output.\n" +
 	"Without --json the verdict's reason codes follow on one line of standard error, if there are any. " +
-	"Read them for valid too: revocation_unchecked means that no revocation check ran, and " +
-	"tester_unbound that nobody proved to hold the tester key. Without -activity no activity is " +
-	"checked, and no code says so.\n" +
+	"Read them for valid too, because some name a check that did not run: tester_unbound means that nobody " +
+	"proved to hold the tester key, activity_unchecked that no -activity was given, and witness_unchecked " +
+	"that no witness key was given. Without a source for revocation the code is revocation_unchecked and " +
+	"the result is valid-with-warnings at best.\n" +
 	"With --json the whole verdict is printed, with reasons and warnings, instead of the word alone."
+
+// flagsRequired reports the first of the named flags that has no value.
+func flagsRequired(f *flag.FlagSet, names ...string) error {
+	for _, name := range names {
+		if f.Lookup(name).Value.String() == "" {
+			return flagError(f, name, "is required")
+		}
+	}
+	return nil
+}
 
 const windowsNote = "\nOn Windows key files and databases get no owner-only protection. They keep the access " +
 	"rights of their folder, so choose a private one."
