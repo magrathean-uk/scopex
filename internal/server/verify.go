@@ -139,6 +139,12 @@ func (s *Server) validatePresenter(ctx context.Context, grantID, token string) e
 func (s *Server) createPresenter(w http.ResponseWriter, r *http.Request, a actor) {
 	id := r.PathValue("grant")
 	ctx := r.Context()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	d, err := s.getDraft(ctx, id, a)
 	if err != nil {
 		failed(w, r, err)
@@ -183,11 +189,17 @@ func (s *Server) createPresenter(w http.ResponseWriter, r *http.Request, a actor
 func (s *Server) revokePresenter(w http.ResponseWriter, r *http.Request, a actor) {
 	id := r.PathValue("grant")
 	ctx := r.Context()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if _, err := s.getDraft(ctx, id, a); err != nil {
 		failed(w, r, err)
 		return
 	}
-	err := transact(ctx, s.state, func(tx *sql.Tx) error {
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, "DELETE FROM server_presenters WHERE grant_id=? AND id=?",
 			id, r.PathValue("token_id"))
 		if err := affected(result, err); err != nil {

@@ -111,8 +111,9 @@ func (s *Server) listMembers(w http.ResponseWriter, r *http.Request, a actor) {
 }
 
 // blockMember ends all sessions of a member, refuses new ones and takes back
-// their pending approvals. New keys need a session, so the member cannot enrol
-// one either. Keys already enrolled have to be revoked apart from this.
+// their pending approvals and open invitations. New keys need a session, so the
+// member cannot enrol one either. Keys already enrolled have to be revoked apart
+// from this.
 func (s *Server) blockMember(w http.ResponseWriter, r *http.Request, a actor) {
 	principal := r.PathValue("principal")
 	if !a.admin {
@@ -124,10 +125,13 @@ func (s *Server) blockMember(w http.ResponseWriter, r *http.Request, a actor) {
 		return
 	}
 	ctx := r.Context()
-	// A key enrolment or policy change under way holds the lock.
-	s.writes.Lock()
-	defer s.writes.Unlock()
-	err := transact(ctx, s.state, func(tx *sql.Tx) error {
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `UPDATE server_members SET blocked=1 WHERE org=? AND principal=?`, a.org, principal)
 		if err := affected(result, err); err != nil {
 			return err
@@ -136,6 +140,9 @@ func (s *Server) blockMember(w http.ResponseWriter, r *http.Request, a actor) {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM server_policy_requests WHERE org=? AND requested_by=?`, a.org, principal); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM server_invitations WHERE org=? AND created_by=?`, a.org, principal); err != nil {
 			return err
 		}
 		// A signature given before the block must not complete a grant after it.
@@ -159,7 +166,13 @@ func (s *Server) unblockMember(w http.ResponseWriter, r *http.Request, a actor) 
 		return
 	}
 	ctx := r.Context()
-	err := transact(ctx, s.state, func(tx *sql.Tx) error {
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `UPDATE server_members SET blocked=0 WHERE org=? AND principal=? AND blocked=1`, a.org, principal)
 		if err := affected(result, err); err != nil {
 			return err
@@ -175,9 +188,13 @@ func (s *Server) unblockMember(w http.ResponseWriter, r *http.Request, a actor) 
 
 func (s *Server) endOwnSessions(w http.ResponseWriter, r *http.Request, a actor) {
 	ctx := r.Context()
-	s.writes.Lock()
-	defer s.writes.Unlock()
-	err := transact(ctx, s.state, func(tx *sql.Tx) error {
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM server_sessions WHERE org=? AND principal=?`, a.org, a.principal); err != nil {
 			return err
 		}

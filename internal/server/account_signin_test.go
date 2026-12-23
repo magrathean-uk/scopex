@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -252,5 +253,54 @@ func TestDatabaseOfAnEarlierBuild(t *testing.T) {
 	members := f.members(alice)
 	if len(members) != 1 || members[0].Account != "" || len(members[0].Keys) != 1 || members[0].Keys[0].KeyID != key.KeyID {
 		t.Fatalf("the known member is not listed: %+v", members)
+	}
+}
+
+// Deleting a stored ID token from its row leaves the copies that earlier writes
+// left in the file, also when an earlier start was interrupted after that.
+func TestStoredIdentityTokensLeaveTheFile(t *testing.T) {
+	for name, row := range map[string][]byte{"stored": []byte("synthetic-identity-token"), "interrupted": {}} {
+		t.Run(name, func(t *testing.T) {
+			f := newServer(t, nil, Options{})
+			alice := f.signInAs("alice")
+			// As an earlier build did, without overwriting what is freed.
+			early, err := f.app.state.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, value := range [][]byte{bytes.Repeat([]byte("synthetic-identity-token"), 1000), row} {
+				if _, err := early.ExecContext(t.Context(), `PRAGMA secure_delete=OFF; UPDATE organisations SET evidence=?`, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			early.Close()
+			holdsToken := func() bool {
+				t.Helper()
+				if err := f.app.Close(); err != nil {
+					t.Fatal(err)
+				}
+				f.app = nil
+				raw, err := os.ReadFile(f.config.Database)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return bytes.Contains(raw, []byte("synthetic-identity-token"))
+			}
+			if !holdsToken() {
+				t.Fatal("the fixture leaves no copy in the file")
+			}
+			app, err := New(t.Context(), f.config, f.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.app = app
+			if f.count(`SELECT count(*) FROM organisations WHERE evidence IS NOT NULL`) != 0 {
+				t.Fatal("the row still holds a value")
+			}
+			expect(t, f.org(alice, http.MethodGet, "/v1/org/members", nil), http.StatusOK)
+			if holdsToken() {
+				t.Fatal("the database file still holds an ID token")
+			}
+		})
 	}
 }

@@ -155,10 +155,14 @@ func scanDraft(row scanner) (draft, error) {
 }
 
 // getDraft hides an unpublished draft after 14 days. A grant in the log stays
-// visible even when marking it as published failed.
+// visible even when marking it as published failed. A tester account that proved
+// its key also reads what names the same key under an account from before that
+// proof was asked for.
 func (s *Server) getDraft(ctx context.Context, id string, a actor) (draft, error) {
 	d, err := scanDraft(s.state.QueryRowContext(ctx, `SELECT seq,id,org,tester,canonical,signers FROM server_drafts
-		WHERE id=? AND ((?<>'' AND tester=?) OR (?<>'' AND org=?)) AND (published=1 OR created>=?
+		WHERE id=? AND ((?<>'' AND tester IN (SELECT x.id FROM server_testers AS own JOIN server_testers AS x
+			ON x.id=own.id OR (own.fingerprint IS NOT NULL AND x.public_key=own.public_key) WHERE own.id=?))
+			OR (?<>'' AND org=?)) AND (published=1 OR created>=?
 		OR EXISTS (SELECT 1 FROM grants WHERE grants.id=server_drafts.id))`,
 		id, a.tester, a.tester, a.org, a.org, s.now().Add(-draftLifetime).Unix()))
 	return d, err

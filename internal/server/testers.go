@@ -179,6 +179,12 @@ func (s *Server) requireSigner(ctx context.Context, a actor) error {
 
 func (s *Server) createInvitation(w http.ResponseWriter, r *http.Request, a actor) {
 	ctx := r.Context()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if err := s.requireSigner(ctx, a); err != nil {
 		failed(w, r, err)
 		return
@@ -186,9 +192,7 @@ func (s *Server) createInvitation(w http.ResponseWriter, r *http.Request, a acto
 	code := authz.Token()
 	digest := authz.Digest(code)
 	expires := s.now().Add(invitationTTL).Truncate(time.Second)
-	s.writes.Lock()
-	defer s.writes.Unlock()
-	err := transact(ctx, s.state, func(tx *sql.Tx) error {
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		if err := s.sweepDrafts(ctx, tx); err != nil {
 			return err
 		}
@@ -227,11 +231,17 @@ func (s *Server) allowTester(w http.ResponseWriter, r *http.Request, a actor) {
 		return
 	}
 	ctx := r.Context()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if err := s.requireSigner(ctx, a); err != nil {
 		failed(w, r, err)
 		return
 	}
-	err := transact(ctx, s.state, func(tx *sql.Tx) error {
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		return s.insertAllow(ctx, tx, a, a.org, a.principal, input.Fingerprint)
 	})
 	if err != nil {
@@ -271,13 +281,17 @@ func (s *Server) disallowTester(w http.ResponseWriter, r *http.Request, a actor)
 		return
 	}
 	ctx := r.Context()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if err := s.requireSigner(ctx, a); err != nil {
 		failed(w, r, err)
 		return
 	}
-	s.writes.Lock()
-	defer s.writes.Unlock()
-	err := transact(ctx, s.state, func(tx *sql.Tx) error {
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `DELETE FROM server_tester_allows WHERE org=? AND fingerprint=?`, a.org, fingerprint[:])
 		if err := affected(result, err); err != nil {
 			return err
@@ -342,6 +356,12 @@ func (s *Server) redeemInvitation(w http.ResponseWriter, r *http.Request, a acto
 		return
 	}
 	ctx := r.Context()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	tester, err := s.tester(ctx, a.tester)
 	if err != nil {
 		failed(w, r, err)

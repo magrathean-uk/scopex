@@ -299,6 +299,12 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request, a actor)
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request, a actor) {
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	_, id, _, err := s.currentSession(r)
 	if err != nil {
 		failed(w, r, err)
@@ -348,8 +354,9 @@ func (s *Server) signupNonce(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// signup creates an account for the holder of a tester key. The public key
-// stands in every grant, so it proves nothing: the private key has to sign.
+// signup creates an account for the holder of a tester key, or gives the holder
+// back the one they have and ends its other tokens. The public key stands in
+// every grant, so it proves nothing: the private key has to sign.
 func (s *Server) signup(w http.ResponseWriter, r *http.Request) {
 	if !s.signupRate.Allow(clientKey(s.clientIP(r)), s.now()) {
 		rateLimited(w, r)
@@ -381,19 +388,31 @@ func (s *Server) signup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	a := actor{tester: opaqueID("tester")}
+	var a actor
 	var token issuedToken
+	s.writes.Lock()
+	defer s.writes.Unlock()
 	err = transact(ctx, s.state, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO server_testers(id,name,public_key,fingerprint) VALUES (?,?,?,?)",
-			a.tester, input.Name, input.PublicKey, fingerprint[:]); err != nil {
+		action := "tester.sign-in"
+		err := tx.QueryRowContext(ctx, `UPDATE server_testers SET name=? WHERE rowid=
+			(SELECT max(rowid) FROM server_testers WHERE fingerprint=?) RETURNING id`, input.Name, fingerprint[:]).Scan(&a.tester)
+		if errors.Is(err, sql.ErrNoRows) {
+			action, a.tester = "tester.register", opaqueID("tester")
+			_, err = tx.ExecContext(ctx, "INSERT INTO server_testers(id,name,public_key,fingerprint) VALUES (?,?,?,?)",
+				a.tester, input.Name, input.PublicKey, fingerprint[:])
+		}
+		if err != nil {
 			return err
 		}
-		var err error
+		if _, err := tx.ExecContext(ctx, `DELETE FROM server_tokens WHERE tester IN
+			(SELECT id FROM server_testers WHERE public_key=?)`, input.PublicKey); err != nil {
+			return err
+		}
 		token, err = s.insertTesterToken(ctx, tx, a)
 		if err != nil {
 			return err
 		}
-		return s.audit(ctx, tx, a, "tester.register", a.tester)
+		return s.audit(ctx, tx, a, action, a.tester)
 	})
 	if err != nil {
 		failed(w, r, err)
@@ -426,7 +445,13 @@ func (s *Server) insertTesterToken(ctx context.Context, tx *sql.Tx, a actor) (is
 
 func (s *Server) newTesterToken(w http.ResponseWriter, r *http.Request, a actor) {
 	var token issuedToken
-	err := transact(r.Context(), s.state, func(tx *sql.Tx) error {
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
+	err = transact(r.Context(), s.state, func(tx *sql.Tx) error {
 		var err error
 		token, err = s.insertTesterToken(r.Context(), tx, a)
 		return err
@@ -441,7 +466,13 @@ func (s *Server) newTesterToken(w http.ResponseWriter, r *http.Request, a actor)
 func (s *Server) revokeTesterToken(w http.ResponseWriter, r *http.Request, a actor) {
 	token := r.PathValue("token_id")
 	ctx := r.Context()
-	err := transact(ctx, s.state, func(tx *sql.Tx) error {
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, "DELETE FROM server_tokens WHERE tester=? AND id=?", a.tester, token)
 		if err := affected(result, err); err != nil {
 			return err

@@ -107,8 +107,12 @@ func (s *Server) setPolicy(w http.ResponseWriter, r *http.Request, a actor) {
 		return
 	}
 	ctx := r.Context()
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if err := s.recentSignIn(r); err != nil {
 		failed(w, r, err)
 		return

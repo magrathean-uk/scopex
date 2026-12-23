@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 
 	"github.com/magrathean-uk/scopex/internal/authz"
@@ -31,6 +32,8 @@ type refusal struct {
 func (e refusal) Error() string { return e.code }
 
 var (
+	errSessionEnded        = refusal{http.StatusUnauthorized, "session_required"}
+	errTokenEnded          = refusal{http.StatusUnauthorized, "tester_token_required"}
 	errSignInAgain         = refusal{http.StatusForbidden, "recent_sign_in_required"}
 	errBlocked             = refusal{http.StatusForbidden, "account_blocked"}
 	errSignerKey           = refusal{http.StatusForbidden, "signer_key_required"}
@@ -75,8 +78,10 @@ func migrateAccounts(ctx context.Context, tx *sql.Tx) error {
 }
 
 // dropIdentityTokens deletes the ID tokens that earlier builds kept. Their
-// digest stays in the log. The deleted pages are overwritten, so the database
-// file holds no copy; old backups still do.
+// digest stays in the log. Older page splits can have left copies outside the
+// rows, so the file is written anew and then holds none; old backups still do.
+// Until that is done an empty value marks the rows, so that a start that was
+// interrupted is made up for by the next one.
 func (s *Server) dropIdentityTokens(ctx context.Context) error {
 	conn, err := s.state.Conn(ctx)
 	if err != nil {
@@ -86,7 +91,26 @@ func (s *Server) dropIdentityTokens(ctx context.Context) error {
 	if _, err := conn.ExecContext(ctx, `PRAGMA secure_delete=ON`); err != nil {
 		return err
 	}
-	_, err = conn.ExecContext(ctx, `UPDATE organisations SET evidence=NULL WHERE evidence IS NOT NULL
+	result, err := conn.ExecContext(ctx, `UPDATE organisations SET evidence=x'' WHERE evidence IS NOT NULL
 		AND (SELECT json_extract(CAST(body AS TEXT),'$.method') FROM leaves WHERE idx=register_idx)='oidc-tenant'`)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	// The container image has no folder for temporary files.
+	if _, err := conn.ExecContext(ctx, `PRAGMA temp_store=MEMORY; VACUUM`); err != nil {
+		return err
+	}
+	// The write-ahead log can still hold old pages.
+	var busy, frames, moved int
+	if err := conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &frames, &moved); err != nil {
+		return err
+	}
+	if busy != 0 {
+		return errors.New("another program reads the database")
+	}
+	_, err = conn.ExecContext(ctx, `UPDATE organisations SET evidence=NULL WHERE evidence=x''`)
 	return err
 }

@@ -61,7 +61,13 @@ func (s *Server) listTesterTokens(w http.ResponseWriter, r *http.Request, a acto
 func (s *Server) revokeOtherTokens(w http.ResponseWriter, r *http.Request, a actor) {
 	current := authz.Digest(bearerToken(r))
 	ctx := r.Context()
-	err := transact(ctx, s.state, func(tx *sql.Tx) error {
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
+	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM server_tokens WHERE tester=? AND digest<>?`, a.tester, current[:]); err != nil {
 			return err
 		}
@@ -168,6 +174,12 @@ func (s *Server) cancelInvitation(w http.ResponseWriter, r *http.Request, a acto
 		return
 	}
 	ctx := r.Context()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if err := s.requireManager(ctx, a); err != nil {
 		failed(w, r, err)
 		return

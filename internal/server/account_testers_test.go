@@ -208,3 +208,39 @@ func TestCredentialsEndByTime(t *testing.T) {
 		}
 	}
 }
+
+// The key is what a tester keeps when every token has ended or was stolen.
+func TestProofOfTheKeyGivesTheAccountBack(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	x := issueOne(t, f)
+	uri := "/v1/grants/" + x.grant.GrantID + "/bundle"
+	private := generateSigner(t)
+	first := f.signUpWith("first name", private)
+	f.exec(`UPDATE server_drafts SET tester=?`, first.TesterID)
+	expect(t, f.tester(first, http.MethodGet, uri, nil), http.StatusOK)
+
+	again := f.signUpWith("second name", private)
+	if again.TesterID != first.TesterID ||
+		f.count(`SELECT count(*) FROM server_testers WHERE id=? AND name='second name'`, first.TesterID) != 1 {
+		t.Fatal("the same key gave another account")
+	}
+	expect(t, f.tester(first, http.MethodGet, uri, nil), http.StatusUnauthorized)
+	expect(t, f.tester(again, http.MethodGet, uri, nil), http.StatusOK)
+	stranger := f.signUpWith("stranger", generateSigner(t))
+	expect(t, f.tester(stranger, http.MethodGet, uri, nil), http.StatusNotFound)
+
+	// An account from before sign-up asked for the proof stays as it is. Who
+	// proves its key gets a new one that reads the same grants.
+	f.exec(`UPDATE server_testers SET fingerprint=NULL WHERE id=?`, first.TesterID)
+	proved := f.signUpWith("proved", private)
+	if proved.TesterID == first.TesterID {
+		t.Fatal("an account without proof was taken over")
+	}
+	expect(t, f.tester(proved, http.MethodGet, uri, nil), http.StatusOK)
+	expect(t, f.tester(stranger, http.MethodGet, uri, nil), http.StatusNotFound)
+
+	// It does not work the other way round.
+	f.exec(`UPDATE server_drafts SET tester=?`, proved.TesterID)
+	f.exec(`UPDATE server_tokens SET tester=? WHERE id=?`, first.TesterID, proved.ID)
+	expect(t, f.tester(proved, http.MethodGet, uri, nil), http.StatusNotFound)
+}

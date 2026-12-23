@@ -15,6 +15,8 @@ const advice = {
   admin_role_required: "This key needs an administrator account. Ask an administrator of your organisation to sign, or have the role restored and sign in again.",
   company_domain_required: "Your organisation is still on its initial provider domain. Verify a domain of your own with the provider, then sign in again.",
   dns_unavailable: "The server could not look up your DNS record. Try again shortly.",
+  recent_sign_in_required: "Your sign-in is too old for this. Use \u201cSign in again\u201d, then retry within 15 minutes.",
+  account_blocked: "An administrator of your organisation has blocked your account. Ask them to lift the block.",
   not_found: "Nothing was found for that request. Check the grant ID and try again.",
   conflict: "The grant is not in a state that allows this (for example it was already signed or revoked, or it changed). Review the grant again.",
   invalid_request: "The server did not accept the request. Check the details and try again.",

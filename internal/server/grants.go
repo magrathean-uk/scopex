@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"errors"
+	"math"
 	"net/http"
 	"time"
 
@@ -36,7 +37,7 @@ func (s *Server) createDraft(w http.ResponseWriter, r *http.Request, a actor) {
 	if !readJSON(w, r, &input) {
 		return
 	}
-	body, err := s.saveDraft(r.Context(), a, input)
+	body, err := s.saveDraft(r, a, input)
 	if err != nil {
 		failed(w, r, err)
 		return
@@ -44,7 +45,8 @@ func (s *Server) createDraft(w http.ResponseWriter, r *http.Request, a actor) {
 	writeRaw(w, http.StatusCreated, body)
 }
 
-func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]byte, error) {
+func (s *Server) saveDraft(r *http.Request, a actor, input draftRequest) ([]byte, error) {
+	ctx := r.Context()
 	org, testerID := a.org, a.tester
 	if org == "" {
 		if input.TesterID != "" || !grant.ValidID(input.OrgID) {
@@ -57,8 +59,11 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 		}
 		testerID = input.TesterID
 	}
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	tester, err := s.tester(ctx, testerID)
 	if err != nil {
 		return nil, err
@@ -98,9 +103,9 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 	a.org = org
 	// The drafts that a tester made must not stop the organisation from drafting
 	// for that tester.
-	keyLimit, orgLimit := maxDraftsPerOrg, maxDraftsPerOrg
+	accountLimit, keyLimit, orgLimit := math.MaxInt, maxDraftsPerOrg, maxDraftsPerOrg
 	if a.tester != "" {
-		keyLimit, orgLimit = maxDraftsPerTester, maxDraftsByTesters
+		accountLimit, keyLimit, orgLimit = maxDraftsPerTester, maxDraftsPerTester, maxDraftsByTesters
 	}
 	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		if err := s.sweepDrafts(ctx, tx); err != nil {
@@ -113,7 +118,7 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 				WHERE d.org=? AND d.published=0 AND t.public_key=?)<?
 			AND (SELECT count(*) FROM server_drafts WHERE org=? AND published=0)<?`,
 			g.GrantID, org, testerID, body, required, g.NotAfter.Unix(), g.NotAfter.Format(timeFormat), s.now().Unix(),
-			testerID, maxDraftsPerTester, org, tester.PublicKey, keyLimit, org, orgLimit)
+			testerID, accountLimit, org, tester.PublicKey, keyLimit, org, orgLimit)
 		if err := affected(result, err); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return errQuota
@@ -142,8 +147,12 @@ func (s *Server) unissued(ctx context.Context, a actor, id string) (draft, error
 
 func (s *Server) discardDraft(w http.ResponseWriter, r *http.Request, a actor) {
 	ctx := r.Context()
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if err := s.requireSigner(ctx, a); err != nil {
 		failed(w, r, err)
 		return
@@ -168,8 +177,12 @@ func (s *Server) discardDraft(w http.ResponseWriter, r *http.Request, a actor) {
 
 func (s *Server) withdrawApproval(w http.ResponseWriter, r *http.Request, a actor) {
 	ctx := r.Context()
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	d, err := s.unissued(ctx, a, r.PathValue("grant"))
 	if err != nil {
 		failed(w, r, err)
@@ -578,8 +591,11 @@ func (s *Server) validApprovals(ctx context.Context, d draft) ([]priorApproval, 
 func (s *Server) approve(r *http.Request, a actor, input signingRequest) (approvalResult, error) {
 	var result approvalResult
 	ctx := r.Context()
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		return result, err
+	}
+	defer unlock()
 	d, g, err := s.pending(ctx, a, r.PathValue("grant"))
 	if err != nil {
 		return result, err
@@ -751,8 +767,11 @@ func (s *Server) revokeGrant(w http.ResponseWriter, r *http.Request, a actor) {
 
 func (s *Server) applyRevocation(r *http.Request, a actor, input signingRequest) error {
 	ctx := r.Context()
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	d, err := s.getDraft(ctx, r.PathValue("grant"), a)
 	if err != nil {
 		return err

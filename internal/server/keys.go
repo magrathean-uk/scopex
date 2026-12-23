@@ -212,6 +212,12 @@ func (s *Server) registrationOptions(w http.ResponseWriter, r *http.Request, a a
 	if hasBody(r) && !readJSON(w, r, &struct{}{}) {
 		return
 	}
+	// Checked again at the enrolment. Without this check the authenticator would
+	// first store a passkey that the server then refuses.
+	if err := s.recentSignIn(r); err != nil {
+		failed(w, r, err)
+		return
+	}
 	c := ceremony{purpose: registerPasskey}
 	rand.Read(c.challenge[:])
 	if err := s.giveCeremony(r, a, &c); err != nil {
@@ -267,8 +273,12 @@ func (s *Server) addKey(w http.ResponseWriter, r *http.Request, a actor, alg sig
 		level = tlog.SignerDomainControl
 	}
 	keyID := "key-" + encodeURL(fingerprint[:])
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if err := s.recentSignIn(r); err != nil {
 		failed(w, r, err)
 		return
@@ -356,8 +366,12 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request, a actor) {
 		return
 	}
 	ctx := r.Context()
-	s.writes.Lock()
-	defer s.writes.Unlock()
+	unlock, err := s.lockChange(r, a)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	if !a.admin {
 		if _, err := s.ownedKey(ctx, a, id); err != nil {
 			failed(w, r, err)
@@ -368,7 +382,7 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request, a actor) {
 		failed(w, r, err)
 		return
 	}
-	err := s.log.Update(ctx, func(writer store.Writer) error {
+	err = s.log.Update(ctx, func(writer store.Writer) error {
 		key, err := writer.Key(a.org, id)
 		if err != nil {
 			return err

@@ -53,16 +53,51 @@ func (s *Server) loadSession(ctx context.Context, key authz.Hash) (session, bool
 	return x, true, nil
 }
 
+// lockChange takes s.writes for a change that r asks for, and checks again that
+// the caller's session or token is live and has the same role. A request is
+// authenticated when its headers arrive; its body and the lock can come much
+// later. What ends access holds the same lock, so a change that was under way
+// cannot finish after it. Every organisation and tester route that changes
+// stored state starts here, and calls unlock when it is done.
+func (s *Server) lockChange(r *http.Request, a actor) (unlock func(), err error) {
+	s.writes.Lock()
+	if a.tester != "" {
+		err = s.liveToken(r, a)
+	} else {
+		var x session
+		var ok bool
+		x, _, ok, err = s.currentSession(r)
+		if err == nil && (!ok || x.actor != a) {
+			err = errSessionEnded
+		}
+	}
+	if err != nil {
+		s.writes.Unlock()
+		return nil, err
+	}
+	return s.writes.Unlock, nil
+}
+
+func (s *Server) liveToken(r *http.Request, a actor) error {
+	digest := authz.Digest(bearerToken(r))
+	var one int
+	err := s.state.QueryRowContext(r.Context(), `SELECT 1 FROM server_tokens WHERE digest=? AND tester=? AND expires>?`,
+		digest[:], a.tester, s.now().Unix()).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errTokenEnded
+	}
+	return err
+}
+
 // recentSignIn refuses a request whose session is gone or began more than 15
-// minutes ago. Call it with s.writes held: blockMember ends sessions under the
-// same lock, so a blocked member cannot finish a change that was under way.
+// minutes ago.
 func (s *Server) recentSignIn(r *http.Request) error {
 	x, _, ok, err := s.currentSession(r)
 	switch {
 	case err != nil:
 		return err
 	case !ok:
-		return errForbidden
+		return errSessionEnded
 	case s.now().Sub(x.created) > recentSignInAge:
 		return errSignInAgain
 	}
@@ -70,13 +105,16 @@ func (s *Server) recentSignIn(r *http.Request) error {
 }
 
 // saveSession records the member and the sign-in with the new session. It
-// refuses a blocked member.
+// refuses a blocked member. A member who comes back without the administrator
+// role loses it in older sessions too, and with it an open policy request.
 func (s *Server) saveSession(ctx context.Context, key authz.Hash, x session, label string, replaced *authz.Hash) error {
 	now := s.now()
 	admin := 0
 	if x.admin {
 		admin = 1
 	}
+	s.writes.Lock()
+	defer s.writes.Unlock()
 	return transact(ctx, s.state, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `INSERT INTO server_members(org,principal,label,admin,last_login) VALUES (?,?,?,?,?)
 			ON CONFLICT(org,principal) DO UPDATE SET label=excluded.label,admin=excluded.admin,last_login=excluded.last_login
@@ -92,6 +130,14 @@ func (s *Server) saveSession(ctx context.Context, key authz.Hash, x session, lab
 		}
 		if replaced != nil {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM server_sessions WHERE digest=?`, replaced[:]); err != nil {
+				return err
+			}
+		}
+		if !x.admin {
+			if _, err := tx.ExecContext(ctx, `UPDATE server_sessions SET admin=0 WHERE org=? AND principal=?`, x.org, x.principal); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM server_policy_requests WHERE org=? AND requested_by=?`, x.org, x.principal); err != nil {
 				return err
 			}
 		}

@@ -4,10 +4,18 @@ import (
 	"crypto/ed25519"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/magrathean-uk/scopex/internal/authz"
 	"github.com/magrathean-uk/scopex/internal/grant"
+	"github.com/magrathean-uk/scopex/internal/sig"
 )
 
 func (f *httpFixture) members(c cookieHeader) []member {
@@ -35,6 +43,7 @@ func TestAdministratorEndsAMembersAccess(t *testing.T) {
 	f := newServer(t, nil, Options{})
 	alice, member, other := f.signInAs("alice"), f.signInAs("member"), f.signInAs("other")
 	key := f.addSigner(member, generateSigner(t), "")
+	expect(t, f.org(member, http.MethodPost, "/v1/org/testers/invitations", nil), http.StatusCreated)
 	expectCode(t, f.org(member, http.MethodGet, "/v1/org/members", nil), http.StatusForbidden, "admin_role_required")
 	target := f.memberNamed(alice, "member@one.example.test")
 	if target.Admin || target.Sessions != 1 || target.Blocked || target.LastSignIn.IsZero() ||
@@ -56,6 +65,9 @@ func TestAdministratorEndsAMembersAccess(t *testing.T) {
 	expectCode(t, f.callback("member"), http.StatusForbidden, "account_blocked")
 	if got := f.memberNamed(alice, "member@one.example.test"); !got.Blocked || got.Sessions != 0 {
 		t.Fatalf("unexpected blocked member %+v", got)
+	}
+	if f.count(`SELECT count(*) FROM server_invitations`) != 0 {
+		t.Fatal("an invitation of the blocked member is still open")
 	}
 
 	expect(t, f.org(alice, http.MethodDelete, path+"/block", nil), http.StatusNoContent)
@@ -164,6 +176,114 @@ func TestPolicyChangeNeedsARecentSignIn(t *testing.T) {
 	expect(t, f.org(alice, http.MethodGet, "/v1/org/policy", nil), http.StatusOK)
 	f.setClock(start.Add(recentSignInAge))
 	expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", body), http.StatusNoContent)
+}
+
+// The first of the two administrators has to hold the role still.
+func TestPolicyRequestEndsWithTheRole(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	alice, amir := f.signInAs("alice"), f.signInAs("amir")
+	f.addSigner(amir, generateSigner(t), "")
+	lower := map[string]int{"minimum_signers": 1}
+	expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", map[string]int{"minimum_signers": 2}), http.StatusNoContent)
+	expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", lower), http.StatusAccepted)
+	f.signInAs("alice-demoted")
+	expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", lower), http.StatusForbidden) // the older session
+	expect(t, f.org(amir, http.MethodPut, "/v1/org/policy", lower), http.StatusAccepted)
+	if got := f.policy(amir); got.Signers != 2 || got.Pending == nil || got.Pending.RequestedBy != "amir@one.example.test" {
+		t.Fatalf("unexpected policy %+v", got)
+	}
+}
+
+// A request is authenticated when its headers arrive. If the session or token
+// ends before the change is made, the change must not happen. The routes come
+// from the source, so that a new one cannot be left out.
+func TestNoChangeAfterAccessEnded(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	alice := f.signInAs("alice")
+	tester := f.signUpWith("late", generateSigner(t))
+	digest := make([]byte, 32)
+	signature := signingRequest{Signature: sig.Envelope{KeyID: "key-x", Alg: sig.Ed25519, Signature: digest}}
+	bodies := map[string]any{
+		"PUT /v1/org/policy":                 map[string]int{"minimum_signers": 2},
+		"POST /v1/org/testers":               map[string]any{"fingerprint": digest},
+		"POST /v1/tester/invitations":        map[string]string{"invitation_code": authz.Token()},
+		"POST /v1/org/keys/ed25519":          map[string]any{"public_key": []byte(generateSigner(t).Public().(ed25519.PublicKey))},
+		"POST /v1/org/drafts":                draftData(t, "", tester.TesterID),
+		"POST /v1/tester/drafts":             draftData(t, alice.org, ""),
+		"POST /v1/org/drafts/{grant}/sign":   signature,
+		"POST /v1/org/grants/{grant}/revoke": signature,
+	}
+	// These store nothing. The first takes a ceremony before it goes on like
+	// the enrolment of a raw key.
+	exempt := map[string]bool{
+		"POST /v1/org/keys/webauthn":                 true,
+		"POST /v1/org/keys/webauthn/options":         true,
+		"POST /v1/org/drafts/{grant}/sign/options":   true,
+		"POST /v1/org/grants/{grant}/revoke/options": true,
+	}
+	fill := strings.NewReplacer("{principal}", "principal-x", "{id}", encodeURL(digest[:invitationIDSize]),
+		"{fingerprint}", encodeURL(digest), "{key}", "key-x", "{grant}", strings.Repeat("A", 26), "{token_id}", "token-x")
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type request struct {
+		route, caller string
+		answer        *httptest.ResponseRecorder
+	}
+	var requests []*request
+	for _, file := range files {
+		source, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range regexp.MustCompile(`HandleFunc\("((?:POST|PUT|PATCH|DELETE) [^"]+)", (withoutBody\()?s\.(org|tester|owner)Route`).
+			FindAllStringSubmatch(string(source), -1) {
+			route, bodiless, caller := m[1], m[2] != "", m[3]
+			if exempt[route] {
+				continue
+			}
+			if !bodiless && bodies[route] == nil {
+				t.Errorf("%s has no body in this test", route)
+			}
+			if caller != "tester" {
+				requests = append(requests, &request{route: route, caller: "org"})
+			}
+			if caller != "org" {
+				requests = append(requests, &request{route: route, caller: "tester"})
+			}
+		}
+	}
+	if len(requests) < 20 {
+		t.Fatalf("found only %d changing routes", len(requests))
+	}
+
+	size, audited := f.head().Size, f.count(`SELECT count(*) FROM server_audit`)
+	f.app.writes.Lock()
+	var done sync.WaitGroup
+	for _, x := range requests {
+		done.Go(func() {
+			method, path, _ := strings.Cut(fill.Replace(x.route), " ")
+			if x.caller == "org" {
+				x.answer = f.org(alice, method, path, bodies[x.route])
+			} else {
+				x.answer = f.tester(tester, method, path, bodies[x.route])
+			}
+		})
+	}
+	time.Sleep(300 * time.Millisecond) // until all of them wait for the lock
+	f.exec(`DELETE FROM server_sessions`)
+	f.exec(`DELETE FROM server_tokens`)
+	f.app.writes.Unlock()
+	done.Wait()
+	for _, x := range requests {
+		if x.answer.Code != http.StatusUnauthorized {
+			t.Errorf("%s as %s: HTTP %d %s", x.route, x.caller, x.answer.Code, x.answer.Body)
+		}
+	}
+	if f.head().Size != size || f.count(`SELECT count(*) FROM server_audit`) != audited {
+		t.Error("a request changed something after the access had ended")
+	}
 }
 
 func TestMembersArePaged(t *testing.T) {
