@@ -195,6 +195,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/org/drafts", s.orgRoute(false, s.pendingDrafts))
 	s.mux.HandleFunc("DELETE /v1/org/drafts/{grant}", withoutBody(s.orgRoute(true, s.discardDraft)))
 	s.mux.HandleFunc("DELETE /v1/org/drafts/{grant}/approval", withoutBody(s.orgRoute(true, s.withdrawApproval)))
+	s.mux.HandleFunc("GET /v1/org/grants", s.orgRoute(false, s.issuedGrants))
 	s.mux.HandleFunc("GET /v1/grants/{grant}", s.ownerRoute(false, s.readGrant))
 	s.mux.HandleFunc("GET /v1/grants/{grant}/bundle", s.ownerRoute(false, s.readBundle))
 	s.mux.HandleFunc("POST /v1/grants/{grant}/presenters", withoutBody(s.ownerRoute(true, s.createPresenter)))

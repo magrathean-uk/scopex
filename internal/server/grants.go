@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json/jsontext"
 	"errors"
 	"net/http"
@@ -253,6 +255,116 @@ func (s *Server) pendingDrafts(w http.ResponseWriter, r *http.Request, a actor) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"drafts": pending, "next_cursor": cursor, "has_more": more})
+}
+
+type issuedSummary struct {
+	ID           string       `json:"grant_id"`
+	Digest       canon.Digest `json:"grant_digest"`
+	IssuedAt     time.Time    `json:"issued_at"`
+	NotBefore    time.Time    `json:"not_before"`
+	NotAfter     time.Time    `json:"not_after"`
+	SignerKeyIDs []string     `json:"signer_key_ids"`
+	RevokedAt    *time.Time   `json:"revoked_at"`
+}
+
+func summariseIssued(issued store.IssuedGrant) issuedSummary {
+	summary := issuedSummary{ID: issued.Grant.GrantID, Digest: issued.Entry.GrantDigest, IssuedAt: issued.Entry.IssuedAt,
+		NotBefore: issued.Grant.NotBefore, NotAfter: issued.Grant.NotAfter, SignerKeyIDs: issued.Entry.SignerKeyIDs}
+	if issued.Revocation != nil {
+		summary.RevokedAt = &issued.Revocation.Entry.RevokedAt
+	}
+	return summary
+}
+
+// monitorDigest reads a grant digest as `scopex monitor follow` prints it (hex),
+// as JSON output, webhooks and this listing write it (padded base64), or as the
+// other routes take it (unpadded base64url).
+func monitorDigest(raw string) (canon.Digest, bool) {
+	if digest, err := hex.DecodeString(raw); err == nil && len(digest) == len(canon.Digest{}) {
+		return canon.Digest(digest), true
+	}
+	if digest, err := base64.StdEncoding.Strict().DecodeString(raw); err == nil && len(digest) == len(canon.Digest{}) {
+		return canon.Digest(digest), true
+	}
+	return pathDigest(raw)
+}
+
+// issuedGrants lists the organisation's issued grants, or the one grant with
+// the given digest, so that a public log event can be traced to a grant ID.
+func (s *Server) issuedGrants(w http.ResponseWriter, r *http.Request, a actor) {
+	q, err := query(r, "cursor", "limit", "digest")
+	cursor, limit, pageErr := pageNumbers(q.Get("cursor"), q.Get("limit"))
+	if err != nil || pageErr != nil {
+		failed(w, r, errInvalid)
+		return
+	}
+	ctx := r.Context()
+	grants := make([]issuedSummary, 0)
+	if q.Has("digest") {
+		digest, ok := monitorDigest(q.Get("digest"))
+		if !ok || q.Has("cursor") || q.Has("limit") {
+			failed(w, r, errInvalid)
+			return
+		}
+		err := s.log.View(ctx, func(reader store.Reader) error {
+			issued, err := reader.GrantByDigest(a.org, digest)
+			if err == nil {
+				grants = append(grants, summariseIssued(issued))
+			}
+			return err
+		})
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			failed(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"grants": grants, "next_cursor": cursor, "has_more": false})
+		return
+	}
+	// The log decides what is issued: the published flag can lag behind it.
+	rows, err := s.state.QueryContext(ctx, "SELECT seq,id FROM server_drafts WHERE org=? AND seq>? ORDER BY seq LIMIT ?",
+		a.org, cursor, limit+1)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	var more bool
+	ids := make([]string, 0, limit)
+	for rows.Next() {
+		if int64(len(ids)) >= limit {
+			more = true
+			break
+		}
+		var id string
+		if err := rows.Scan(&cursor, &id); err != nil {
+			rows.Close()
+			failed(w, r, err)
+			return
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		failed(w, r, err)
+		return
+	}
+	err = s.log.View(ctx, func(reader store.Reader) error {
+		for _, id := range ids {
+			issued, err := reader.Grant(id)
+			if errors.Is(err, store.ErrNotFound) {
+				continue // Still a draft.
+			}
+			if err != nil {
+				return err
+			}
+			grants = append(grants, summariseIssued(issued))
+		}
+		return nil
+	})
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"grants": grants, "next_cursor": cursor, "has_more": more})
 }
 
 func (s *Server) readGrant(w http.ResponseWriter, r *http.Request, a actor) {
