@@ -7,7 +7,7 @@ The module is `github.com/magrathean-uk/scopex`. The packages below are internal
 - Grants and public leaves use UTF-8 RFC 8785 JSON. Hash the complete canonical bytes with SHA-256. Pass exact grant bytes, including when extracting the grant member from a bundle. Bundle encoders emit canonical JSON.
 - Byte strings, SHA-256 digests and proof hashes are padded standard base64. Checkpoint notes are JSON strings preserving the exact signed-note bytes. WebAuthn's inner challenge uses unpadded base64url.
 - Timestamps use UTC RFC 3339, with fractional seconds when needed. Grant and daily windows are inclusive at the start and exclusive at the end. Tree sizes and leaf indices are exact integers. Leaf indices start at zero.
-- Wire objects reject unknown or duplicate members. Optional members are omitted. Empty list fields are `[]`. Wire version fields are `v:1`. Public leaves inherit the log's v1 schema.
+- Wire objects reject unknown or duplicate members. Optional members are omitted. The `port` of a selector is not optional: it is always present. Empty list fields are `[]`. Wire version fields are `v:1`. Public leaves inherit the log's v1 schema.
 
 ## Grant and signatures
 
@@ -24,10 +24,12 @@ Activity enums are `recon`, `vuln-scan`, `exploit`, `social-engineering`, `physi
 
 A target contains a `type`, the fields from the table and a `basis` of `org-domain` or `asserted`. Exclusions use the same selector without a basis.
 
+Every selector of every type also contains `port`. It is `0` for a `url` selector on the default port of its scheme, and for every other type, for example `{"basis":"asserted","cidr":"192.0.2.0/24","port":0,"type":"cidr"}`. These bytes are signed, so a grant that omits `port` is rejected as not canonical. `testdata/golden/grant.json` is a complete example.
+
 | Type | Selector fields and matching |
 |---|---|
 | `domain` | `domain`, ASCII IDNA, lower case, no trailing dot. `*.` matches exactly one subdomain label. Matches a DNS hostname or the DNS host of a URL. |
-| `url` | `scheme`, `host`, optional `port`, `path_prefix`. Scheme and effective port must agree. Path prefixes match whole segments. Default HTTP/HTTPS ports are omitted. |
+| `url` | `scheme`, `host`, `port`, `path_prefix`. Scheme and effective port must agree. Path prefixes match whole segments. Default HTTP/HTTPS ports are written as `0`. |
 | `cidr` | `cidr`, masked IPv4/IPv6 prefix. IPv4-mapped literals use IPv4 matching. Applies to IP literals and URL IP hosts. Basis is always `asserted`. |
 | `cloud-account` | `provider`, `account_id`. Query spelling is `cloud-account:provider:id`. |
 | `app` | `store`, `bundle_id`. Query spelling is `app:store:bundle-id`. |
@@ -148,6 +150,6 @@ New flags: `--log-key` (with `--db`, sign a fresh status in-process), `--dns-che
 | `bundle` | `Build(ctx, store, grantID)`, `FromSnapshot(reader, grantID, checkpoint)`, `Bundle.Canonical`, `Decode`. PDF/MCP should pass the original bundle bytes to verification. |
 | `verify` | `VerifyBytes(ctx, wire, target, at, Policy, *TesterProof)`, `Verify` for typed bundles, `NewTesterNonce`, `TesterMessage`, `VerifyTesterProof`. Implement `RevocationStatusLookup` for signed live status (legacy unsigned `RevocationLookup` and `KeyRevocationLookup` only warn), `IdentityVerifier` for organisation evidence and `KeyIdentityVerifier` (`DNSIdentity`) for live key checks. |
 
-`scopex <group> <command> -h` lists CLI flags. Log keys are signed-note strings and signer/tester key files use standard base64. Provide `--log-public-key` and `--origin` for bundle verification. Provide `--db` to query live revocations locally. With `--json`, verification emits a verdict and exits 0 for `valid`, 1 for other verdicts and 2 for invocation or I/O errors. `scripts/e2e.sh` gives a complete local invocation sequence.
+`scopex <group> <command> -h` lists CLI flags. Log keys are signed-note strings and signer/tester key files use standard base64. Provide `--log-public-key` for bundle verification. The expected origin is the name of that key; an explicit `--origin` must equal it. An unusable log key file or a differing origin exits 2. Provide `--db` to query live revocations locally. With `--json`, verification emits a verdict and exits 0 for `valid`, 1 for other verdicts and 2 for invocation or I/O errors. `scripts/e2e.sh` gives a complete local invocation sequence.
 
 References: [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785.html), [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962.html), [C2SP checkpoints](https://c2sp.org/tlog-checkpoint), [WebAuthn assertions](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion).

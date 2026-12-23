@@ -169,6 +169,13 @@ func (c *command) keyAdd(ctx context.Context, args []string) (int, error) {
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
+	level := tlog.SignerAssurance(*assurance)
+	switch level {
+	case tlog.IDPAdmin, tlog.IDPMember, tlog.SignerDomainControl:
+	default:
+		return 2, fmt.Errorf("unknown signer assurance level; use %s, %s or %s",
+			tlog.IDPAdmin, tlog.IDPMember, tlog.SignerDomainControl)
+	}
 	at, err := eventTime(*rawAt)
 	if err != nil {
 		return 2, err
@@ -186,7 +193,7 @@ func (c *command) keyAdd(ctx context.Context, args []string) (int, error) {
 		return 2, err
 	}
 	entry := tlog.Entry{Type: tlog.KeyAdd, OrgID: *org, KeyID: *keyID, PublicKey: public,
-		Alg: sig.Algorithm(*alg), Assurance: tlog.SignerAssurance(*assurance), RoleTitle: *role, AddedAt: at}
+		Alg: sig.Algorithm(*alg), Assurance: level, RoleTitle: *role, AddedAt: at}
 	if err := entry.Validate(); err != nil {
 		return 2, err
 	}
@@ -202,6 +209,9 @@ func (c *command) keyAdd(ctx context.Context, args []string) (int, error) {
 	})
 	if err != nil {
 		return 2, err
+	}
+	if level == tlog.IDPMember {
+		fmt.Fprintln(c.err, "note: a grant signed by an idp-member key verifies at best as valid-with-warnings (exit status 1), not valid")
 	}
 	return 0, c.output(resultIndex(index), fmt.Sprintf("key enrolled at leaf %d", index))
 }

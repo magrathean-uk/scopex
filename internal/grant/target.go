@@ -34,17 +34,20 @@ const (
 
 // Selector is the tagged union shared by targets and exclusions.
 type Selector struct {
-	Type       TargetType `json:"type"`
-	Domain     string     `json:"domain,omitempty"`
-	Scheme     string     `json:"scheme,omitempty"`
-	Host       string     `json:"host,omitempty"`
-	Port       uint16     `json:"port,omitempty"`
-	PathPrefix string     `json:"path_prefix,omitempty"`
-	CIDR       string     `json:"cidr,omitempty"`
-	Provider   string     `json:"provider,omitempty"`
-	AccountID  string     `json:"account_id,omitempty"`
-	Store      string     `json:"store,omitempty"`
-	BundleID   string     `json:"bundle_id,omitempty"`
+	Type   TargetType `json:"type"`
+	Domain string     `json:"domain,omitempty"`
+	Scheme string     `json:"scheme,omitempty"`
+	Host   string     `json:"host,omitempty"`
+	// Port is always encoded, as 0 for a default port and for every other
+	// selector type. Signed v1 grants contain these bytes: omitting a zero port
+	// (omitzero) would invalidate all of them.
+	Port       uint16 `json:"port"`
+	PathPrefix string `json:"path_prefix,omitempty"`
+	CIDR       string `json:"cidr,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	AccountID  string `json:"account_id,omitempty"`
+	Store      string `json:"store,omitempty"`
+	BundleID   string `json:"bundle_id,omitempty"`
 }
 
 type Target struct {

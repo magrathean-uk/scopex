@@ -2,16 +2,53 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"golang.org/x/mod/sumdb/note"
+
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/grant"
+	"github.com/magrathean-uk/scopex/internal/sig"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
+
+// logTrust reads a pinned log public key file and settles the expected origin:
+// the key's own name, which an explicit origin must equal. It applies the key
+// and origin checks of tlog.VerifyCheckpoint, so that a bad key file or origin
+// is an invocation error and never looks like invalid evidence.
+func logTrust(path, origin string) (key, expected string, err error) {
+	data, err := readFile(path, 512)
+	if err != nil {
+		return "", "", err
+	}
+	bad := errors.New("invalid log public key file")
+	key = strings.TrimSpace(string(data))
+	verifier, err := note.NewVerifier(key)
+	if err != nil {
+		return "", "", bad
+	}
+	name := verifier.Name()
+	parts := strings.SplitN(key, "+", 3)
+	if len(parts) != 3 || len(name) > 253 || !grant.ValidText(name, 253, false) {
+		return "", "", bad
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(parts[2])
+	if err != nil || len(raw) != 1+ed25519.PublicKeySize || raw[0] != 1 ||
+		base64.StdEncoding.EncodeToString(raw) != parts[2] || !sig.ValidEd25519PublicKey(raw[1:]) {
+		return "", "", bad
+	}
+	if origin != "" && origin != name {
+		return "", "", errors.New("--origin differs from the name of the log public key")
+	}
+	return key, name, nil
+}
 
 func checkpointIn(w store.Writer, origin, private string) (store.Checkpoint, error) {
 	public, err := tlog.VerifierKey(private)
@@ -136,8 +173,12 @@ func (c *command) logVerifyConsistency(_ context.Context, args []string) (int, e
 	newPath := f.String("new", "", "Newer signed checkpoint `file`.")
 	proofPath := f.String("proof", "", "Consistency proof `file`.")
 	publicPath := f.String("log-public-key", "", descLogPublic)
-	origin := f.String("origin", localOrigin, descExpectOrig)
+	origin := f.String("origin", "", descPinnedOrig)
 	if err := c.parse(f, args); err != nil {
+		return 2, err
+	}
+	public, expected, err := logTrust(*publicPath, *origin)
+	if err != nil {
 		return 2, err
 	}
 	oldWire, err := readFile(*oldPath, tlog.MaxCheckpointBytes)
@@ -152,12 +193,8 @@ func (c *command) logVerifyConsistency(_ context.Context, args []string) (int, e
 	if err != nil {
 		return 2, err
 	}
-	public, err := readFile(*publicPath, 512)
-	if err != nil {
-		return 2, err
-	}
-	old, oldErr := tlog.VerifyCheckpoint(oldWire, *origin, strings.TrimSpace(string(public)))
-	current, newErr := tlog.VerifyCheckpoint(newWire, *origin, strings.TrimSpace(string(public)))
+	old, oldErr := tlog.VerifyCheckpoint(oldWire, expected, public)
+	current, newErr := tlog.VerifyCheckpoint(newWire, expected, public)
 	var proof tlog.ConsistencyProof
 	if oldErr != nil || newErr != nil || canon.Decode(proofWire, &proof) != nil ||
 		tlog.VerifyConsistency(old, current, proof) != nil {

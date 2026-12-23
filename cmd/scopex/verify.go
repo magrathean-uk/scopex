@@ -50,7 +50,7 @@ func (c *command) bundleVerify(ctx context.Context, args []string) (int, error) 
 	rawAt := f.String("at", "", descEvalTime)
 	tester := f.String("tester-key", "", "Private Ed25519 tester key `file`, used to prove the tester holds the key. Default: no proof.")
 	public := f.String("log-public-key", "", descLogPublic)
-	origin := f.String("origin", localOrigin, descExpectOrig)
+	origin := f.String("origin", "", descPinnedOrig)
 	dbPath := f.String("db", "", "SQLite database `file` for live revocation checks. Default: none, so no live check.")
 	logKey := f.String("log-key", "", "Private signed-note log key `file` that signs live revocation status. Needs -db.")
 	age := f.Duration("max-checkpoint-age", 0, descMaxAge)
@@ -81,11 +81,10 @@ func (c *command) bundleVerify(ctx context.Context, args []string) (int, error) 
 		RequireStrongSigners: *strong, RequireTester: *requireTester,
 		WebAuthn: sig.WebAuthnPolicy{RPID: *rp, Origins: origins}}
 	if *public != "" {
-		trust, err := readFile(*public, 512)
+		policy.LogVerifierKey, policy.LogOrigin, err = logTrust(*public, *origin)
 		if err != nil {
 			return 2, err
 		}
-		policy.LogVerifierKey = strings.TrimSpace(string(trust))
 	}
 	if *dbPath != "" {
 		db, err := openExisting(ctx, *dbPath)
@@ -98,7 +97,7 @@ func (c *command) bundleVerify(ctx context.Context, args []string) (int, error) 
 			if err != nil {
 				return 2, err
 			}
-			policy.RevocationStatus = verify.StoreRevocations{Store: db, LogOrigin: *origin,
+			policy.RevocationStatus = verify.StoreRevocations{Store: db, LogOrigin: policy.LogOrigin,
 				LogSignerKey: strings.TrimSpace(string(private))}
 		} else {
 			live := dbRevocations{db}

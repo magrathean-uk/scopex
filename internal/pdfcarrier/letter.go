@@ -2,6 +2,7 @@ package pdfcarrier
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"golang.org/x/text/encoding/charmap"
 
 	"github.com/magrathean-uk/scopex/internal/bundle"
+	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/grant"
 )
 
@@ -42,17 +44,18 @@ type block []letterLine
 
 // Page budget for the densest letter. Rows per page: 50, so 100 in all.
 //
-//	fields at their maxima: 1+2+3+3+3+1+1+3+2+3 = 22
+//	fields at their maxima: 1+2+3+3+1+3+1+1+3+2+3+10 = 33
 //	lists: each is a heading plus at most its budget (omission notice
 //	included): (1+12) + (1+16) + (1+12) = 43
 //	Verification section: heading 1 + paragraphs 11 + URL at most 3
 //	(190 characters at 70 per row) = 15
 //
-// 22 + 43 + 15 = 80 rows. Whole blocks move together, so page one can end
-// short by at most the largest block less one row: the first list block is a
-// heading plus at most its budget, 17 rows, so 16 rows. 80 + 16 = 96 <= 100. The densest test sweeps entry lengths and
-// observes at most 27 rows on page two.
+// Fields and signers take at most 33 + 13 = 46 rows, so they always fit on
+// page one and no page break comes before the targets. Page two then holds at
+// most targets, exclusions and the Verification section: 17 + 13 + 15 = 45
+// rows. Raising a field limit is safe while fields and signers fit in 50.
 const (
+	notesRows        = 10
 	signersBudget    = 12
 	targetsBudget    = 16
 	exclusionsBudget = 12
@@ -125,6 +128,9 @@ func letter(b bundle.Bundle, verifyURL string) [][]letterLine {
 	field("Organisation  ", org, 2)
 	field("Domains       ", noneIfEmpty(g.OrgDomains), 3)
 	field("Tester        ", g.Tester.Name, 3)
+	// The same value as sig.KeyFingerprint, which also requires a valid point.
+	fingerprint := canon.Sum(g.Tester.PublicKey)
+	field("Tester key    ", "SHA-256 "+base64.StdEncoding.EncodeToString(fingerprint[:]), 1)
 	field("Contact       ", g.Contact, 3)
 	field("From (UTC)    ", g.NotBefore.Format(time.RFC3339Nano)+" inclusive", 1)
 	field("Until (UTC)   ", g.NotAfter.Format(time.RFC3339Nano)+" exclusive", 1)
@@ -139,6 +145,13 @@ func letter(b bundle.Bundle, verifyURL string) [][]letterLine {
 		}
 		field("Daily hours   ", or(hours.Start)+" to "+or(hours.End)+" ("+or(hours.Timezone)+")", 3)
 	}
+	// Notes can hold conditions no other field expresses, so the letter always
+	// says whether there are any.
+	notes := "None"
+	if strings.TrimSpace(g.Notes) != "" {
+		notes = "(free text from the grant) " + g.Notes
+	}
+	field("Notes         ", notes, notesRows)
 
 	list("Signers and assurance", len(b.Keys), func(i int) string {
 		e := b.Keys[i].Enrolment.Entry

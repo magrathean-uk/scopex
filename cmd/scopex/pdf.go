@@ -82,7 +82,7 @@ func (c *command) pdfVerify(ctx context.Context, args []string) (int, error) {
 	input := f.String("pdf", "", "Input PDF `file`, or give FILE first.")
 	target := f.String("target", "", descTarget+" Required.")
 	public := f.String("log-public-key", "", descLogPublic)
-	origin := f.String("origin", localOrigin, descExpectOrig)
+	origin := f.String("origin", "", descPinnedOrig)
 	rawAt := f.String("at", "", descEvalTime)
 	dbPath := f.String("db", "", "SQLite database `file` for live revocation checks. Default: none, so no live check.")
 	age := f.Duration("max-checkpoint-age", 0, descMaxAge)
@@ -117,11 +117,10 @@ func (c *command) pdfVerify(ctx context.Context, args []string) (int, error) {
 		policy.KeyIdentity = verify.DNSIdentity{Resolver: net.DefaultResolver, Timeout: verify.DefaultDNSTimeout}
 	}
 	if *public != "" {
-		trust, err := readFile(*public, 512)
+		policy.LogVerifierKey, policy.LogOrigin, err = logTrust(*public, *origin)
 		if err != nil {
 			return 2, err
 		}
-		policy.LogVerifierKey = strings.TrimSpace(string(trust))
 	}
 	if *dbPath != "" {
 		db, err := openExisting(ctx, *dbPath)

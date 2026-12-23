@@ -25,7 +25,6 @@ var (
 	descDBExisting = "Existing SQLite database `file`. Default: " + localDatabase + "."
 	descLogKey     = "Private signed-note log key `file`."
 	descOrigin     = "Log origin. Default: " + localOrigin + "."
-	descExpectOrig = "Expected log origin. Default: " + localOrigin + "."
 	descPinnedOrig = "Expected log origin. Default: the name of the pinned log key."
 	descLogPublic  = "Trusted signed-note log public key `file`."
 	descPinnedKey  = "Independently obtained signed-note log verifier `key` (the key text, not a file)."
@@ -57,7 +56,12 @@ var (
 		" or " + string(tlog.ESeal) + ". Default: " + string(tlog.OIDCTenant) + "."
 	descAlgs = "Signature algorithm: " + string(sig.Ed25519) + " or " + string(sig.WebAuthn) +
 		". Default: " + string(sig.Ed25519) + "."
-	descAssurance = "Signer assurance level. Default: " + string(tlog.IDPMember) + "."
+	descAssurance = "Signer assurance level: " + string(tlog.IDPAdmin) + ", " + string(tlog.IDPMember) +
+		" or " + string(tlog.SignerDomainControl) + ". Default: " + string(tlog.IDPMember) + ". " +
+		"A grant signed by an " + string(tlog.IDPMember) + " key verifies at best as " +
+		string(verify.ValidWithWarnings) + ", with exit status 1. The other two levels allow " +
+		string(verify.Valid) + ", but a " + string(tlog.SignerDomainControl) + " key that fails a DNS check counts as " +
+		string(tlog.IDPMember) + ". The level cannot be changed after enrolment."
 
 	// verdictWords lists every result word of a verification, spelled as printed.
 	verdictWords = strings.Join([]string{
@@ -97,7 +101,8 @@ var helpTable = map[string]cmdHelp{
 	},
 	"key add": {
 		summary: "Enrol a signer's public key for an organisation. The database must already exist.",
-		output:  "Final outcome: 'key enrolled at leaf N' on standard output. " + leafNote,
+		output: "Final outcome: 'key enrolled at leaf N' on standard output. " + leafNote +
+			"\nFor an idp-member key, standard error also carries a note on how its grants verify.",
 	},
 	"key revoke": {
 		summary: "Revoke an enrolled signer key. The database must already exist.",
