@@ -41,13 +41,13 @@ func newLoginAEAD(key []byte) (cipher.AEAD, error) {
 
 // loginKey reads the configured key (standard base64 of 32 bytes) or creates a
 // random one, which rotates at every restart and cancels flows in progress.
-func loginKey(path string) ([]byte, error) {
-	if path == "" {
+func loginKey(cfg *Config) ([]byte, error) {
+	if cfg.LoginKeyFile == "" {
 		key := make([]byte, 32)
 		_, err := rand.Read(key)
 		return key, err
 	}
-	raw, err := readFile(path, 256, true)
+	raw, err := cfg.readSecret("login_key_file", cfg.LoginKeyFile, 256)
 	if err != nil {
 		return nil, err
 	}

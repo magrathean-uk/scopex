@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/evidence"
 	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/verify"
@@ -127,10 +128,10 @@ func (s *Server) signedStatus(w http.ResponseWriter, r *http.Request, q verify.R
 	var status verify.RevocationStatus
 	err := s.log.View(r.Context(), func(view store.Reader) error {
 		var err error
-		status, err = verify.RevocationsFromSnapshot(view, q, s.cfg.LogOrigin, s.signer, s.now())
+		status, err = evidence.Status(view, q, s.signer, s.now())
 		return err
 	})
-	if errors.Is(err, verify.ErrRevocationQuery) {
+	if errors.Is(err, evidence.ErrRevocationQuery) {
 		// Mismatched signers, a tree size before the issuance leaf or beyond
 		// the head: the query does not describe a logged grant.
 		err = errInvalid

@@ -83,7 +83,7 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 		return nil, err
 	}
 	g, err := grant.New(grant.Grant{
-		OrgID: org, OrgDomains: orgDomains, Tester: tester,
+		LogOrigin: s.cfg.LogOrigin, OrgID: org, OrgDomains: orgDomains, Tester: tester,
 		Targets: input.Targets, Exclusions: input.Exclusions, NotBefore: input.NotBefore,
 		NotAfter: input.NotAfter, Activities: input.Activities, Constraints: input.Constraints,
 		Contact: input.Contact, Notes: input.Notes,
@@ -96,8 +96,8 @@ func (s *Server) saveDraft(ctx context.Context, a actor, input draftRequest) ([]
 		return nil, err
 	}
 	a.org = org
-	// Sign-up asks for no proof of the key, so drafts that others made under a
-	// tester's key must not stop the organisation from drafting for that tester.
+	// The drafts that a tester made must not stop the organisation from drafting
+	// for that tester.
 	keyLimit, orgLimit := maxDraftsPerOrg, maxDraftsPerOrg
 	if a.tester != "" {
 		keyLimit, orgLimit = maxDraftsPerTester, maxDraftsByTesters
@@ -430,7 +430,7 @@ func (s *Server) signOptions(w http.ResponseWriter, r *http.Request, a actor) {
 		failed(w, r, store.ErrConflict)
 		return
 	}
-	c := ceremony{purpose: signGrant, grantID: d.id, keyID: key.Entry.KeyID, challenge: canon.Sum(d.body)}
+	c := ceremony{purpose: signGrant, grantID: d.id, keyID: key.Entry.KeyID, challenge: sig.PurposeGrant.Challenge(canon.Sum(d.body))}
 	s.sendSignOptions(w, r, a, c, owner)
 }
 
@@ -443,7 +443,8 @@ func (s *Server) pending(ctx context.Context, a actor, id string) (draft, grant.
 	if err != nil {
 		return d, g, err
 	}
-	if !s.now().Before(g.NotAfter) {
+	// A draft of an older format cannot be signed any more: it has to be made again.
+	if g.V != grant.Version || !s.now().Before(g.NotAfter) {
 		return d, g, store.ErrConflict
 	}
 	if _, err := s.getIssued(ctx, d.id, d.org); err == nil {
@@ -477,7 +478,7 @@ func (s *Server) sendSignOptions(w http.ResponseWriter, r *http.Request, a actor
 	writeJSON(w, http.StatusOK, result)
 }
 
-func (s *Server) signatureFor(input signingRequest, owner keyOwner, key store.Key, digest canon.Digest) (sig.Envelope, error) {
+func (s *Server) signatureFor(input signingRequest, owner keyOwner, key store.Key, purpose sig.Purpose, digest canon.Digest) (sig.Envelope, error) {
 	env := input.Signature
 	if env.Alg != key.Entry.Alg || env.KeyID != owner.keyID {
 		return sig.Envelope{}, errInvalid
@@ -486,7 +487,7 @@ func (s *Server) signatureFor(input signingRequest, owner keyOwner, key store.Ke
 		if len(input.CredentialID) == 0 || !authz.Equal(input.CredentialID, owner.credential) {
 			return sig.Envelope{}, errInvalid
 		}
-		if sig.Verify(env, key.Entry.PublicKey, digest, s.webPolicy) == nil {
+		if sig.Verify(env, key.Entry.PublicKey, purpose, digest, s.webPolicy) == nil {
 			return env, nil
 		}
 		normal, err := sig.CanonicalES256Signature(env.Signature)
@@ -497,7 +498,7 @@ func (s *Server) signatureFor(input signingRequest, owner keyOwner, key store.Ke
 	} else if len(input.CredentialID) != 0 {
 		return sig.Envelope{}, errInvalid
 	}
-	if sig.Verify(env, key.Entry.PublicKey, digest, s.webPolicy) != nil {
+	if sig.Verify(env, key.Entry.PublicKey, purpose, digest, s.webPolicy) != nil {
 		return sig.Envelope{}, errInvalid
 	}
 	return env, nil
@@ -596,13 +597,13 @@ func (s *Server) approve(r *http.Request, a actor, input signingRequest) (approv
 		if err != nil {
 			return result, err
 		}
-		if c.challenge != digest {
+		if c.challenge != sig.PurposeGrant.Challenge(digest) {
 			return result, errForbidden
 		}
 	} else if input.Ceremony != "" {
 		return result, errInvalid
 	}
-	signature, err := s.signatureFor(input, owner, key, digest)
+	signature, err := s.signatureFor(input, owner, key, sig.PurposeGrant, digest)
 	if err != nil {
 		return result, err
 	}
@@ -722,7 +723,18 @@ func (s *Server) revocationOptions(w http.ResponseWriter, r *http.Request, a act
 		failed(w, r, err)
 		return
 	}
-	s.sendSignOptions(w, r, a, ceremony{purpose: revokeGrant, grantID: d.id, keyID: key.Entry.KeyID, challenge: digest, at: at}, owner)
+	s.sendSignOptions(w, r, a, ceremony{purpose: revokeGrant, grantID: d.id, keyID: key.Entry.KeyID,
+		challenge: revocationChallenge(key.Entry.Alg, digest), at: at}, owner)
+}
+
+// revocationChallenge is what the options answer. An authenticator signs the
+// challenge as it is. The holder of a raw key gets the plain revocation digest
+// to compare with their own and signs it for sig.PurposeRevocation.
+func revocationChallenge(alg sig.Algorithm, digest canon.Digest) canon.Digest {
+	if alg == sig.WebAuthn {
+		return sig.PurposeRevocation.Challenge(digest)
+	}
+	return digest
 }
 
 func (s *Server) revokeGrant(w http.ResponseWriter, r *http.Request, a actor) {
@@ -761,10 +773,10 @@ func (s *Server) applyRevocation(r *http.Request, a actor, input signingRequest)
 		return err
 	}
 	digest, err := tlog.RevocationDigest(a.org, g.Entry.GrantDigest, c.at)
-	if err != nil || c.challenge != digest || c.at.After(s.now()) {
+	if err != nil || c.challenge != revocationChallenge(key.Entry.Alg, digest) || c.at.After(s.now()) {
 		return errInvalid
 	}
-	signature, err := s.signatureFor(input, owner, key, digest)
+	signature, err := s.signatureFor(input, owner, key, sig.PurposeRevocation, digest)
 	if err != nil {
 		return err
 	}

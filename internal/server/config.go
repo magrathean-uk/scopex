@@ -318,10 +318,6 @@ func (c *Config) readSecret(setting, path string, limit int64) ([]byte, error) {
 	return readSetting(setting, path, c.SecretFilesDir, limit, true)
 }
 
-func readFile(path string, limit int64, private bool) ([]byte, error) {
-	return readSetting("configured file", path, "", limit, private)
-}
-
 // readSetting reads a configured file. A private file must be closed to every
 // user but its owner. Two places may also let the group read it, because there
 // the service that supplies the secret decides who is in the group: the folder

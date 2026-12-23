@@ -240,12 +240,12 @@ func (s *Server) registerKey(w http.ResponseWriter, r *http.Request, a actor) {
 		failed(w, r, err)
 		return
 	}
-	public, err := webauthnreg.Register(input.Response, c.challenge, s.webPolicy)
+	credential, err := webauthnreg.Register(input.Response, c.challenge, s.webPolicy)
 	if err != nil {
 		failed(w, r, errInvalid)
 		return
 	}
-	s.addKey(w, r, a, sig.WebAuthn, public, input.Response.ID, input.DNSDomain)
+	s.addKey(w, r, a, sig.WebAuthn, credential.PublicKey, input.Response.ID, input.DNSDomain)
 }
 
 func (s *Server) addKey(w http.ResponseWriter, r *http.Request, a actor, alg sig.Algorithm, public, credential []byte, domain string) {
@@ -269,6 +269,10 @@ func (s *Server) addKey(w http.ResponseWriter, r *http.Request, a actor, alg sig
 	keyID := "key-" + encodeURL(fingerprint[:])
 	s.writes.Lock()
 	defer s.writes.Unlock()
+	if err := s.recentSignIn(r); err != nil {
+		failed(w, r, err)
+		return
+	}
 	err = transact(ctx, s.state, func(tx *sql.Tx) error {
 		// Stage ownership first so a committed log entry can always be traced
 		// to the enrolling principal, including across an interrupted request.

@@ -10,7 +10,8 @@ func (s *Server) browserRoutes() {
 	for route, name := range map[string]string{
 		"/login": "login.html", "/login/complete": "complete.html",
 		"/passkeys": "passkeys.html", "/passkeys.css": "passkeys.css",
-		"/ceremony.js": "ceremony.js",
+		"/ceremony.js":    "ceremony.js",
+		"/login/register": "register.html", "/register.js": "register.js",
 	} {
 		s.mux.HandleFunc("GET "+route, func(w http.ResponseWriter, r *http.Request) {
 			data, err := web.Assets.ReadFile(name)
@@ -20,7 +21,7 @@ func (s *Server) browserRoutes() {
 			}
 			contentType := "text/html; charset=utf-8"
 			switch name {
-			case "ceremony.js":
+			case "ceremony.js", "register.js":
 				contentType = "text/javascript; charset=utf-8"
 			case "passkeys.css":
 				contentType = "text/css; charset=utf-8"

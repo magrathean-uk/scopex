@@ -5,9 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/url"
-	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -63,48 +61,6 @@ func dbURI(path string, q url.Values) (string, error) {
 	return u.String(), nil
 }
 
-// A separate SQLite write lock makes a second scopexd instance fail closed.
-// It is released by SQLite on process death and does not lock the log database.
-func lockDatabase(ctx context.Context, path string) (func() error, error) {
-	bad := errors.New("could not acquire exclusive scopexd database lease")
-	// Resolve directory aliases before deriving the lock filename.
-	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
-	if err != nil {
-		return nil, bad
-	}
-	path = filepath.Join(dir, filepath.Base(path)+".scopexd-lease")
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err == nil {
-		if file.Close() != nil {
-			return nil, bad
-		}
-	} else if !errors.Is(err, os.ErrExist) {
-		return nil, bad
-	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0) {
-		return nil, bad
-	}
-	uri, err := dbURI(path, url.Values{"_txlock": {"immediate"}, "_pragma": {"busy_timeout(0)"}})
-	if err != nil {
-		return nil, bad
-	}
-	db, err := sql.Open("sqlite", uri)
-	if err != nil {
-		return nil, bad
-	}
-	if err := db.PingContext(ctx); err != nil {
-		db.Close()
-		return nil, bad
-	}
-	lease, err := db.BeginTx(context.Background(), nil)
-	if err != nil {
-		db.Close()
-		return nil, bad
-	}
-	return func() error { return errors.Join(lease.Rollback(), db.Close()) }, nil
-}
-
 func openState(ctx context.Context, path string) (*sql.DB, error) {
 	bad := errors.New("could not initialise private server state")
 	uri, err := dbURI(path, url.Values{"_pragma": {"busy_timeout(5000)", "foreign_keys(1)"}})
@@ -124,6 +80,9 @@ func openState(ctx context.Context, path string) (*sql.DB, error) {
 	}
 	if _, err = tx.ExecContext(ctx, accountSchema+keySchema+schema+presenterSchema+testerAccessSchema+sessionSchema); err == nil {
 		err = migrateDrafts(ctx, tx)
+	}
+	if err == nil {
+		err = migrateAccounts(ctx, tx)
 	}
 	if err != nil {
 		tx.Rollback()

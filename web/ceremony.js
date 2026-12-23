@@ -459,6 +459,17 @@ async function passkeys() {
     }, howToCheck);
   }
 
+  // The challenge covers the purpose and the digest of the reviewed text, so a
+  // challenge for another grant or for a revocation never matches.
+  async function grantChallenge(canonical) {
+    const purpose = new TextEncoder().encode("scopex grant v2\u0000");
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical)));
+    const message = new Uint8Array(purpose.length + digest.length);
+    message.set(purpose);
+    message.set(digest, purpose.length);
+    return encode(await crypto.subtle.digest("SHA-256", message));
+  }
+
   onClick("sign", "Signing...", "sign-status", async (context) => {
     context.nothing = "Nothing was signed.";
     const {id, canonical} = reviewed;
@@ -468,8 +479,7 @@ async function passkeys() {
     const path = "/v1/org/drafts/" + id + "/sign";
     say("sign-status", "Preparing signature for grant " + id + "...");
     const options = await (await request(path + "/options", csrf, {key_id: key})).json();
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical));
-    if (encode(digest) !== options.challenge) {
+    if (await grantChallenge(canonical) !== options.challenge) {
       if (token.generation === generation) {
         resetReview("The grant changed since you reviewed it, so nothing was signed. Review it again.");
       } else {

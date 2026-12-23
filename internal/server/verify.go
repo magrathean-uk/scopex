@@ -10,6 +10,7 @@ import (
 
 	"github.com/magrathean-uk/scopex/internal/authz"
 	"github.com/magrathean-uk/scopex/internal/bundle"
+	"github.com/magrathean-uk/scopex/internal/evidence"
 	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/verify"
@@ -39,7 +40,7 @@ func (s *Server) useTesterNonce(input *testerResponse) *verify.TesterProof {
 	if input == nil {
 		return nil
 	}
-	proof := &verify.TesterProof{Signature: input.Signature}
+	proof := &verify.TesterProof{Audience: s.cfg.PublicOrigin, Signature: input.Signature}
 	if len(input.Nonce) == len(verify.TesterNonce{}) {
 		nonce, ok := s.nonces.Take(authz.Hash(input.Nonce), s.now(), func(verify.TesterNonce) bool { return true })
 		if ok {
@@ -96,16 +97,16 @@ func (s *Server) verifyGrant(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return err
 			}
-			supplied, err = bundle.FromSnapshot(view, input.GrantID, cp)
+			supplied, err = evidence.FromSnapshot(view, input.GrantID, cp)
 			if err != nil {
 				return err
 			}
 		}
 		now := s.now()
 		policy := verify.Policy{
-			LogOrigin: s.cfg.LogOrigin, LogVerifierKey: s.verifier, WebAuthn: s.webPolicy,
+			LogOrigin: s.cfg.LogOrigin, LogVerifierKey: s.signer.VerifierKey(), WebAuthn: s.webPolicy,
 			RevocationStatus: verify.RevocationStatusFunc(func(_ context.Context, q verify.RevocationQuery) (verify.RevocationStatus, error) {
-				return verify.RevocationsFromSnapshot(view, q, s.cfg.LogOrigin, s.signer, now)
+				return evidence.Status(view, q, s.signer, now)
 			}),
 		}
 		if presenter {
@@ -215,7 +216,7 @@ func (s *Server) getIssued(ctx context.Context, id, org string) (store.IssuedGra
 }
 
 func privateBundle(reader store.Reader, id string, cp store.Checkpoint) ([]byte, error) {
-	b, err := bundle.FromSnapshot(reader, id, cp)
+	b, err := evidence.FromSnapshot(reader, id, cp)
 	if err != nil {
 		return nil, err
 	}

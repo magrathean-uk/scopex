@@ -199,7 +199,10 @@ func problem(w http.ResponseWriter, r *http.Request, status int, code string) {
 }
 
 func failed(w http.ResponseWriter, r *http.Request, err error) {
+	var refused refusal
 	switch {
+	case errors.As(err, &refused):
+		problem(w, r, refused.status, refused.code)
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, sql.ErrNoRows):
 		problem(w, r, http.StatusNotFound, "not_found")
 	case errors.Is(err, store.ErrConflict):

@@ -63,7 +63,9 @@ func newServer(t *testing.T, update func(*Config), opts Options) *httpFixture {
 	}
 	logs := &bytes.Buffer{}
 	opts.Logger = slog.New(slog.NewJSONHandler(logs, nil))
-	app, err := New(t.Context(), cfg, opts)
+	first := cfg
+	first.InitLog = true
+	app, err := New(t.Context(), first, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,22 +174,7 @@ func (f *httpFixture) startLogin(user string) (string, *http.Cookie) {
 
 func (f *httpFixture) login(user string) cookieHeader {
 	f.t.Helper()
-	path, binder := f.startLogin(user)
-	w := f.call(http.MethodGet, path, nil, nil, binder)
-	expect(f.t, w, http.StatusSeeOther)
-	for _, cookie := range w.Result().Cookies() {
-		if cookie.Name != sessionCookie {
-			continue
-		}
-		if !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteLaxMode || cookie.Path != "/" || cookie.Domain != "" {
-			f.t.Fatal("invalid session cookie")
-		}
-		data := expect(f.t, f.call(http.MethodGet, "/v1/session", nil, nil, cookie), http.StatusOK)
-		details := decodeValue[map[string]jsontext.Value](f.t, data)
-		return cookieHeader{cookie, decodeValue[string](f.t, details["csrf_token"]), decodeValue[string](f.t, details["org_id"])}
-	}
-	f.t.Fatal("no session cookie")
-	return cookieHeader{}
+	return f.signInAs(user)
 }
 
 func (f *httpFixture) org(c cookieHeader, method, path string, data any) *httptest.ResponseRecorder {
@@ -200,12 +187,8 @@ func (f *httpFixture) tester(t testerHeader, method, path string, data any) *htt
 
 func (f *httpFixture) signup(name string) (testerHeader, ed25519.PrivateKey) {
 	f.t.Helper()
-	public, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	raw := expect(f.t, f.call(http.MethodPost, "/v1/testers", grant.Tester{Name: name, PublicKey: public}, nil, nil), http.StatusCreated)
-	return decodeValue[testerHeader](f.t, raw), private
+	private := generateSigner(f.t)
+	return f.signUpWith(name, private), private
 }
 
 func (f *httpFixture) addSigner(c cookieHeader, private ed25519.PrivateKey, dns string) listedKey {
@@ -243,7 +226,7 @@ func signedGrant(t *testing.T, private ed25519.PrivateKey, keyID string, raw []b
 	if _, err := grant.Decode(raw); err != nil {
 		t.Fatal(err)
 	}
-	e, err := sig.Sign(keyID, private, canon.Sum(raw))
+	e, err := sig.Sign(keyID, private, sig.PurposeGrant, canon.Sum(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +246,6 @@ func TestOIDCOnboardingAndIsolation(t *testing.T) {
 	expect(t, f.call(http.MethodGet, path, nil, nil, binder), http.StatusUnauthorized)
 	f.idp.mu.Lock()
 	exchanges := f.idp.exchanges
-	token := f.idp.evidence["alice"]
 	f.idp.mu.Unlock()
 	if exchanges != 1 {
 		t.Fatalf("state/binder checks allowed %d code exchanges", exchanges)
@@ -272,10 +254,13 @@ func TestOIDCOnboardingAndIsolation(t *testing.T) {
 		path, binder := f.startLogin(user)
 		expect(t, f.call(http.MethodGet, path, nil, nil, binder), http.StatusUnauthorized)
 	}
-	path, binder = f.startLogin("impostor")
-	expect(t, f.call(http.MethodGet, path, nil, nil, binder), http.StatusForbidden)
 
 	alice := f.login("alice")
+	f.idp.mu.Lock()
+	token := f.idp.evidence["alice"]
+	f.idp.mu.Unlock()
+	path, binder = f.startLogin("impostor")
+	expect(t, f.call(http.MethodGet, path, nil, nil, binder), http.StatusForbidden)
 	other := f.login("other")
 	if alice.org == other.org {
 		t.Fatal("issuer shared between tenants collapsed organisation IDs")
@@ -285,9 +270,8 @@ func TestOIDCOnboardingAndIsolation(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(organisation.Evidence, []byte(token)) ||
-			organisation.Entry.EvidenceDigest != canon.Sum([]byte(token)) {
-			return fmt.Errorf("stored evidence differs from validated first token")
+		if len(organisation.Evidence) != 0 || organisation.Entry.EvidenceDigest != canon.Sum([]byte(token)) {
+			return fmt.Errorf("the ID token was stored, or its digest is wrong")
 		}
 		return nil
 	})
@@ -341,7 +325,7 @@ func TestTwoSignersPublicationAndRevocation(t *testing.T) {
 	raw := expect(t, f.org(alice, http.MethodPost, "/v1/org/drafts", draftData(t, "", tester.TesterID)), http.StatusCreated)
 	g := decodeValue[grant.Grant](t, raw)
 	expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", map[string]int{"minimum_signers": 2}), http.StatusNoContent)
-	expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", map[string]int{"minimum_signers": 1}), http.StatusNoContent)
+	expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", map[string]int{"minimum_signers": 1}), http.StatusAccepted)
 	path := "/v1/org/drafts/" + g.GrantID + "/sign"
 	start := f.head()
 	expect(t, f.org(alice, http.MethodPost, path, signedGrant(t, aPrivate, aKey.KeyID, raw)), http.StatusAccepted)
@@ -386,7 +370,7 @@ func TestTwoSignersPublicationAndRevocation(t *testing.T) {
 		Nonce     []byte    `json:"nonce"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}](t, expect(t, f.call(http.MethodGet, "/v1/verify/nonce", nil, nil, nil), http.StatusOK))
-	proof := testerResponse{nonce.Nonce, ed25519.Sign(testerPrivate, verify.TesterMessage(verify.TesterNonce(nonce.Nonce)))}
+	proof := testerResponse{nonce.Nonce, ed25519.Sign(testerPrivate, verify.TesterMessage(verify.TesterNonce(nonce.Nonce), fakeOrigin, b.Issue.Entry.GrantDigest, "portal.one.example.test"))}
 	assertVerdict(t, f, jsontext.Value(rawBundle), &proof, verify.Valid, true)
 	assertVerdict(t, f, jsontext.Value(rawBundle), &proof, verify.Invalid, false)
 
@@ -404,7 +388,7 @@ func TestTwoSignersPublicationAndRevocation(t *testing.T) {
 	revokeURI := "/v1/org/grants/" + g.GrantID + "/revoke"
 	options := decodeValue[signOptionsResponse](t, expect(t,
 		f.org(alice, http.MethodPost, revokeURI+"/options", keySelection{aKey.KeyID}), http.StatusOK))
-	envelope, err := sig.Sign(aKey.KeyID, aPrivate, options.Challenge)
+	envelope, err := sig.Sign(aKey.KeyID, aPrivate, sig.PurposeRevocation, options.Challenge)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +483,7 @@ func TestOrganisationListsIssuedGrants(t *testing.T) {
 	uri := "/v1/org/grants/" + first.ID + "/revoke"
 	options := decodeValue[signOptionsResponse](t, expect(t,
 		f.org(x.org, http.MethodPost, uri+"/options", keySelection{x.key.KeyID}), http.StatusOK))
-	envelope, err := sig.Sign(x.key.KeyID, x.private, options.Challenge)
+	envelope, err := sig.Sign(x.key.KeyID, x.private, sig.PurposeRevocation, options.Challenge)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,11 +507,11 @@ func assertPublicProofs(t *testing.T, f *httpFixture, start, after checkpointRes
 		return expect(t, f.call(http.MethodGet, "/v1/log/"+path, nil, nil, nil), http.StatusOK)
 	}
 	cp := decodeValue[checkpointResponse](t, get("checkpoints/"+strconv.FormatInt(after.Size, 10)))
-	newHead, err := tlog.VerifyCheckpoint([]byte(cp.Checkpoint), f.config.LogOrigin, f.app.verifier)
+	newHead, err := tlog.VerifyCheckpoint([]byte(cp.Checkpoint), f.config.LogOrigin, f.app.signer.VerifierKey())
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldHead, err := tlog.VerifyCheckpoint([]byte(start.Checkpoint), f.config.LogOrigin, f.app.verifier)
+	oldHead, err := tlog.VerifyCheckpoint([]byte(start.Checkpoint), f.config.LogOrigin, f.app.signer.VerifierKey())
 	if err != nil {
 		t.Fatal(err)
 	}

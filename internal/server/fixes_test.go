@@ -1,10 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json/jsontext"
 	"fmt"
@@ -21,6 +21,8 @@ import (
 	"github.com/magrathean-uk/scopex/internal/authz"
 	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/cosign"
+	"github.com/magrathean-uk/scopex/internal/evidence"
 	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/sig"
 	"github.com/magrathean-uk/scopex/internal/store"
@@ -66,7 +68,7 @@ func (f *httpFixture) httpRevocations() verify.RevocationStatusFunc {
 }
 
 func (f *httpFixture) offlinePolicy(lookup verify.RevocationStatusLookup) verify.Policy {
-	return verify.Policy{LogOrigin: f.config.LogOrigin, LogVerifierKey: f.app.verifier,
+	return verify.Policy{LogOrigin: f.config.LogOrigin, LogVerifierKey: f.app.signer.VerifierKey(),
 		WebAuthn: f.app.webPolicy, RevocationStatus: lookup}
 }
 
@@ -112,7 +114,7 @@ func TestSignedRevocationStatusVerifiesWithCore(t *testing.T) {
 	k2 := f.addSigner(x.org, second, "")
 	uri := "/v1/org/grants/" + x.grant.GrantID + "/revoke"
 	options := decodeValue[signOptionsResponse](t, expect(t, f.org(x.org, http.MethodPost, uri+"/options", keySelection{k2.KeyID}), http.StatusOK))
-	envelope, err := sig.Sign(k2.KeyID, second, options.Challenge)
+	envelope, err := sig.Sign(k2.KeyID, second, sig.PurposeRevocation, options.Challenge)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +176,7 @@ func TestDraftBreadthAndAssertedTargets(t *testing.T) {
 			now := time.Now().UTC()
 			want = verify.VerifyBytes(t.Context(), rawBundle, target, now, f.offlinePolicy(verify.RevocationStatusFunc(
 				func(_ context.Context, q verify.RevocationQuery) (verify.RevocationStatus, error) {
-					return verify.RevocationsFromSnapshot(view, q, f.config.LogOrigin, f.app.signer, now)
+					return evidence.Status(view, q, f.app.signer, now)
 				})), nil)
 			return nil
 		}); err != nil {
@@ -273,6 +275,7 @@ func TestStatelessLoginCookie(t *testing.T) {
 func (f *httpFixture) invite(org cookieHeader, tester testerHeader) {
 	f.t.Helper()
 	code := decodeValue[struct {
+		ID        string    `json:"invitation_id"`
 		Code      string    `json:"invitation_code"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}](f.t, expect(f.t, f.org(org, http.MethodPost, "/v1/org/testers/invitations", nil), http.StatusCreated))
@@ -336,19 +339,21 @@ func TestTesterAllowListCapsAndExpiry(t *testing.T) {
 
 func TestTesterSignupRateLimitedPerAddress(t *testing.T) {
 	f := newServer(t, nil, Options{})
-	public, _, _ := ed25519.GenerateKey(nil)
-	body := grant.Tester{Name: "flood", PublicKey: public}
+	private := generateSigner(t)
 	created := 0
 	for range signupsPerHour + 5 {
-		if f.call(http.MethodPost, "/v1/testers", body, nil, nil).Code == http.StatusCreated {
+		if f.call(http.MethodPost, "/v1/testers", f.signupChallenge().answer("flood", private), nil, nil).Code == http.StatusCreated {
 			created++
 		}
 	}
 	if created != signupsPerHour {
 		t.Fatalf("%d sign-ups from one address in an hour", created)
 	}
-	r := httptest.NewRequest(http.MethodPost, fakeOrigin+"/v1/testers", strings.NewReader(`{"name":"other","public_key":"`+
-		base64.StdEncoding.EncodeToString(public)+`"}`))
+	body, err := canon.Marshal(f.signupChallenge().answer("other", private))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, fakeOrigin+"/v1/testers", bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.RemoteAddr = "198.51.100.9:1"
 	w := httptest.NewRecorder()
@@ -400,7 +405,7 @@ func calendarPending(base string) []byte {
 func TestAnchoringAttachesCosignaturesAndTimestamp(t *testing.T) {
 	seed := make([]byte, 32)
 	rand.Read(seed)
-	signer, err := anchor.NewWitnessSigner("witness.example.test", "ed25519", seed)
+	signer, err := cosign.NewSigner("witness.example.test", "ed25519", seed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +421,7 @@ func TestAnchoringAttachesCosignaturesAndTimestamp(t *testing.T) {
 			ProgressFile: filepath.Join(t.TempDir(), "anchor.progress"),
 		}
 	}, Options{})
-	witness, err := anchor.OpenWitness(t.Context(), filepath.Join(t.TempDir(), "witness.sqlite"), signer, []string{f.app.verifier}, time.Now)
+	witness, err := anchor.OpenWitness(t.Context(), filepath.Join(t.TempDir(), "witness.sqlite"), signer, []string{f.app.signer.VerifierKey()}, time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -461,7 +466,7 @@ func TestAnchoringFailuresDoNotBlockWrites(t *testing.T) {
 	dead := httptest.NewServer(http.NotFoundHandler())
 	dead.Close()
 	seed := make([]byte, 32)
-	signer, err := anchor.NewWitnessSigner("witness.example.test", "ed25519", seed)
+	signer, err := cosign.NewSigner("witness.example.test", "ed25519", seed)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -157,8 +157,8 @@ func TestPasskeyRegistrationSigningAndRevocation(t *testing.T) {
 			f.org(signer, http.MethodPost, path+"/options", keySelection{pub.KeyID}), http.StatusOK))
 	}
 	opt := optionsFor(signPath)
-	if opt.Challenge != canon.Sum(raw) {
-		t.Fatal("challenge is not the canonical grant digest")
+	if opt.Challenge != sig.PurposeGrant.Challenge(canon.Sum(raw)) {
+		t.Fatal("challenge does not cover the purpose and the canonical grant")
 	}
 	noUV := passkeyAssertion(t, opt, private, pub.KeyID, 0x01, false)
 	expect(t, f.org(signer, http.MethodPost, signPath, noUV), http.StatusBadRequest)
@@ -170,7 +170,7 @@ func TestPasskeyRegistrationSigningAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sig.Verify(b.Signatures[0], b.Keys[0].Enrolment.Entry.PublicKey, canon.Sum(raw), f.app.webPolicy); err != nil {
+	if err := sig.Verify(b.Signatures[0], b.Keys[0].Enrolment.Entry.PublicKey, sig.PurposeGrant, canon.Sum(raw), f.app.webPolicy); err != nil {
 		t.Fatal("published browser signature must be canonical and verify")
 	}
 	expect(t, f.org(signer, http.MethodPost, signPath, good), http.StatusConflict)
