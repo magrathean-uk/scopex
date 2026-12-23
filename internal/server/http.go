@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -12,16 +13,78 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"path"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/logsign"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
+
+const (
+	// bodyTimeout is the time a client has to send a request body.
+	bodyTimeout     = 10 * time.Second
+	bodiesPerClient = 16
+	maxBodies       = 256
+	// Verifications of one client, and of all, that use the processor at a time.
+	verificationsPerClient = 4
+	maxVerifications       = 16
+	proxyWarningInterval   = time.Hour
+)
+
+// requestGate holds what limits and watches requests before their handlers run.
+// Its zero value is ready for use.
+type requestGate struct {
+	bodies        clientSlots // bodies that have not arrived in full
+	verifications clientSlots
+
+	mu     sync.Mutex
+	warned map[string]time.Time
+}
+
+// clientSlots counts work in progress for each client and in all, so that one
+// client cannot take every place.
+type clientSlots struct {
+	mu    sync.Mutex
+	held  map[string]int
+	total int
+}
+
+// take reserves a place. The returned function gives it back and may be called
+// more than once.
+func (c *clientSlots) take(client string, perClient, total int) (release func(), ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.held[client] >= perClient || c.total >= total {
+		return nil, false
+	}
+	if c.held == nil {
+		c.held = make(map[string]int)
+	}
+	c.held[client]++
+	c.total++
+	return sync.OnceFunc(func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.total--
+		if c.held[client]--; c.held[client] == 0 {
+			delete(c.held, client)
+		}
+	}), true
+}
+
+// inUse reports the places taken by all clients.
+func (c *clientSlots) inUse() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.total
+}
 
 type requestIDKey struct{}
 
@@ -82,17 +145,16 @@ func (s *Server) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			"status", w.status, "duration_ms", time.Since(start).Milliseconds())
 	}()
 
-	// Cap simultaneous work and the size of data accepted by handlers.
-	select {
-	case s.inflight <- struct{}{}:
-		defer func() { <-s.inflight }()
-	default:
-		problem(w, r, http.StatusServiceUnavailable, "busy")
-		return
-	}
-	if !s.ipRate.Allow(clientKey(s.clientIP(r)), start) {
-		rateLimited(w, r)
-		return
+	// A supervisor acts on the answer to a liveness check, so load or a flood
+	// must not turn it into a failure.
+	alive := r.URL.Path == "/healthz"
+	client := clientKey(s.clientIP(r))
+	if !alive {
+		s.checkForwarding(r)
+		if ok, wait := s.ipRate.AllowWait(client, start); !ok {
+			rateLimited(w, r, wait)
+			return
+		}
 	}
 	if len(r.URL.EscapedPath()) > 1024 || len(r.URL.RawQuery) > 8192 ||
 		path.Clean(r.URL.Path) != r.URL.Path || strings.Contains(r.URL.Path, "\\") {
@@ -103,21 +165,87 @@ func (s *Server) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		problem(w, r, http.StatusRequestEntityTooLarge, "request_too_large")
 		return
 	}
-	if hasBody(r) {
-		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			problem(w, r, http.StatusBadRequest, "unexpected_body")
-			return
-		}
-		r.Body = http.MaxBytesReader(out, r.Body, s.cfg.MaxRequestBytes)
+	if hasBody(r) && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		problem(w, r, http.StatusBadRequest, "unexpected_body")
+		return
 	}
-	_, pattern := s.mux.Handler(r)
+	handler, pattern := s.mux.Handler(r)
 	if pattern == "" {
-		problem(w, r, http.StatusNotFound, "not_found")
+		unmatched(w, r, handler)
 		return
 	}
 	route = pattern
+	// Take a work slot only for a request that has arrived in full: otherwise a
+	// few slow clients could hold all of them.
+	if hasBody(r) && !s.receiveBody(w, out, r, client) {
+		return
+	}
+	if !alive {
+		select {
+		case s.inflight <- struct{}{}:
+			defer func() { <-s.inflight }()
+		default:
+			busy(w, r)
+			return
+		}
+	}
 	s.mux.ServeHTTP(w, r)
 }
+
+// receiveBody reads the whole body into memory, within the size and time limits.
+// conn is the writer of the HTTP server, which knows the connection.
+func (s *Server) receiveBody(w, conn http.ResponseWriter, r *http.Request, client string) bool {
+	release, ok := s.gate.bodies.take(client, bodiesPerClient, maxBodies)
+	if !ok {
+		busy(w, r)
+		return false
+	}
+	defer release()
+	// A writer without a connection has no deadline to set and nothing to wait for.
+	control := http.NewResponseController(conn)
+	control.SetReadDeadline(time.Now().Add(bodyTimeout))
+	raw, err := io.ReadAll(http.MaxBytesReader(conn, r.Body, s.cfg.MaxRequestBytes))
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		problem(w, r, http.StatusRequestEntityTooLarge, "request_too_large")
+		return false
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		w.Header().Set("Connection", "close")
+		problem(w, r, http.StatusRequestTimeout, "request_timeout")
+		return false
+	case err != nil:
+		problem(w, r, http.StatusBadRequest, "invalid_request")
+		return false
+	}
+	// The server keeps reading to notice a client that leaves. A deadline that
+	// passes then would cancel the work.
+	control.SetReadDeadline(time.Time{})
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	return true
+}
+
+// unmatched answers a request without a route. The mux knows whether another
+// method would have one, but says so in plain text.
+func unmatched(w http.ResponseWriter, r *http.Request, fallback http.Handler) {
+	answer := &discardedAnswer{header: make(http.Header)}
+	fallback.ServeHTTP(answer, r)
+	if answer.status == http.StatusMethodNotAllowed {
+		w.Header().Set("Allow", answer.header.Get("Allow"))
+		problem(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+	problem(w, r, http.StatusNotFound, "not_found")
+}
+
+type discardedAnswer struct {
+	header http.Header
+	status int
+}
+
+func (a *discardedAnswer) Header() http.Header            { return a.header }
+func (a *discardedAnswer) Write(data []byte) (int, error) { return len(data), nil }
+func (a *discardedAnswer) WriteHeader(status int)         { a.status = status }
 
 // callStack names the calling functions and lines. Unlike debug.Stack it
 // leaves out the argument words, which can hold parts of digests.
@@ -134,6 +262,10 @@ func callStack() []string {
 	}
 }
 
+// loggedCauses have fixed texts without private data.
+var loggedCauses = []error{store.ErrInconsistent, logsign.ErrKeyMismatch, logsign.ErrHeadMismatch,
+	logsign.ErrClockBehind, logsign.ErrRolledBack}
+
 // logFailure records the class of an error. Its text can hold private data.
 func (s *Server) logFailure(ctx context.Context, message string, err error, attrs ...any) {
 	state := "live"
@@ -144,6 +276,20 @@ func (s *Server) logFailure(ctx context.Context, message string, err error, attr
 		state = "deadline"
 	case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
 		state = "cancelled"
+	}
+	for _, cause := range loggedCauses {
+		if errors.Is(err, cause) {
+			attrs = append(attrs, "cause", cause.Error())
+			break
+		}
+	}
+	var stored *store.Error
+	var driver interface{ Code() int } // of the database driver, for the private state
+	switch {
+	case errors.As(err, &stored):
+		attrs = append(attrs, "sqlite_code", stored.Code)
+	case errors.As(err, &driver):
+		attrs = append(attrs, "sqlite_code", driver.Code())
 	}
 	s.logger.Error(message, append([]any{"request_id", requestID(ctx),
 		"error_type", fmt.Sprintf("%T", err), "context", state}, attrs...)...)
@@ -156,13 +302,20 @@ func keepCause(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) clientIP(r *http.Request) string {
+	address, _, _ := s.clientAddress(r)
+	return address
+}
+
+// clientAddress also returns the configured range that holds the peer, if any,
+// and whether that proxy named the client.
+func (s *Server) clientAddress(r *http.Request) (client string, proxy netip.Prefix, named bool) {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return "unknown"
+		return "unknown", netip.Prefix{}, false
 	}
 	address, err := netip.ParseAddr(host)
 	if err != nil {
-		return "unknown"
+		return "unknown", netip.Prefix{}, false
 	}
 	address = address.Unmap().WithZone("")
 	for _, proxy := range s.proxies {
@@ -170,27 +323,77 @@ func (s *Server) clientIP(r *http.Request) string {
 			// Ingress must overwrite this header with the actual peer address.
 			if values := r.Header.Values("X-Real-IP"); len(values) == 1 {
 				if forwarded, err := netip.ParseAddr(values[0]); err == nil && forwarded.Zone() == "" {
-					return forwarded.Unmap().String()
+					return forwarded.Unmap().String(), proxy, true
 				}
 			}
-			break
+			return address.String(), proxy, false
 		}
 	}
-	return address.String()
+	return address.String(), netip.Prefix{}, false
+}
+
+// checkForwarding warns about a proxy set-up in which many clients share one
+// limit, because the operator would see nothing but 429 answers.
+func (s *Server) checkForwarding(r *http.Request) {
+	if r.URL.Path == "/readyz" {
+		return // A supervisor on the proxy's host asks this directly.
+	}
+	_, proxy, named := s.clientAddress(r)
+	switch {
+	case named:
+	case proxy.IsValid():
+		s.warnHourly("a trusted proxy sends no valid X-Real-IP header, so all its clients share one rate limit; "+
+			"have it set the header to the address of the client", "trusted_proxy", proxy.String())
+	case r.Header.Get("X-Real-IP") != "" || r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "":
+		s.warnHourly("a peer outside trusted_proxies sends forwarding headers, which are ignored; if it is your proxy, " +
+			"add its address to trusted_proxies, because all its clients share one rate limit until then")
+	}
+}
+
+func (s *Server) warnHourly(message string, attrs ...any) {
+	now := s.now()
+	s.gate.mu.Lock()
+	last, given := s.gate.warned[message]
+	due := !given || now.Sub(last) >= proxyWarningInterval
+	if due {
+		if s.gate.warned == nil {
+			s.gate.warned = make(map[string]time.Time)
+		}
+		s.gate.warned[message] = now
+	}
+	s.gate.mu.Unlock()
+	if due {
+		s.logger.Warn(message, attrs...)
+	}
 }
 
 func (s *Server) accountAllowed(w http.ResponseWriter, r *http.Request, a actor) bool {
 	identity := a.id()
-	if identity != "" && !s.accountRate.Allow(identity, s.now()) {
-		rateLimited(w, r)
-		return false
+	if identity == "" {
+		return true
 	}
-	return true
+	ok, wait := s.accountRate.AllowWait(identity, s.now())
+	if !ok {
+		rateLimited(w, r, wait)
+	}
+	return ok
 }
 
-func rateLimited(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Retry-After", "60")
+func rateLimited(w http.ResponseWriter, r *http.Request, wait time.Duration) {
+	retryAfter(w, wait)
 	problem(w, r, http.StatusTooManyRequests, "rate_limited")
+}
+
+// busy refuses work that the server has no place for at this moment.
+func busy(w http.ResponseWriter, r *http.Request) {
+	retryAfter(w, time.Second)
+	problem(w, r, http.StatusServiceUnavailable, "busy")
+}
+
+// retryAfter rounds up, so that a client that obeys is not too early.
+func retryAfter(w http.ResponseWriter, wait time.Duration) {
+	seconds := max(1, int64((wait+time.Second-1)/time.Second))
+	w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
 }
 
 func problem(w http.ResponseWriter, r *http.Request, status int, code string) {
@@ -201,6 +404,10 @@ func problem(w http.ResponseWriter, r *http.Request, status int, code string) {
 func failed(w http.ResponseWriter, r *http.Request, err error) {
 	var refused refusal
 	switch {
+	case errors.Is(err, store.ErrInconsistent):
+		// A damaged log is our fault, whatever else the error wraps.
+		keepCause(w, err)
+		problem(w, r, http.StatusInternalServerError, "internal_error")
 	case errors.As(err, &refused):
 		problem(w, r, refused.status, refused.code)
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, sql.ErrNoRows):
@@ -212,7 +419,10 @@ func failed(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, errDNS):
 		problem(w, r, http.StatusServiceUnavailable, "dns_unavailable")
 	case errors.Is(err, errQuota):
-		w.Header().Set("Retry-After", "3600")
+		// A caller that knows when there is room again has set the header.
+		if w.Header().Get("Retry-After") == "" {
+			retryAfter(w, time.Hour)
+		}
 		problem(w, r, http.StatusTooManyRequests, "quota_exceeded")
 	case errors.Is(err, errForbidden):
 		problem(w, r, http.StatusForbidden, "forbidden")
@@ -272,12 +482,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 	raw, err := io.ReadAll(r.Body)
-	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
-		problem(w, r, http.StatusRequestEntityTooLarge, "request_too_large")
-		return false
-	}
-	if err != nil || canon.Decode(raw, dst) != nil {
+	if err != nil || canon.DecodeWithLimit(raw, dst, canon.MaxShortArray) != nil {
 		problem(w, r, http.StatusBadRequest, "invalid_json")
 		return false
 	}
