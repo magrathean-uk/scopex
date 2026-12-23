@@ -145,6 +145,31 @@ func TestProvedRevocationAlwaysCounts(t *testing.T) {
 	}
 }
 
+// An honest log has no revocation from before the grant or from after its own
+// head. The leaf still says that the grant or the key is revoked.
+func TestProvedRevocationWithOddTime(t *testing.T) {
+	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
+	key := f.log.entries[1]
+	key.Type, key.RevokedAt = tlog.KeyRevoke, fixtureTime.Add(time.Second)
+	for _, tc := range []struct {
+		name   string
+		leaf   tlog.Entry
+		status Status
+		reason Reason
+	}{
+		{"grant, before its issue", f.revocation(t, f.bundle.Grant.IssuedAt.Add(-time.Second)), Revoked, GrantRevoked},
+		{"grant, after the head", f.revocation(t, fixtureTime.Add(time.Second)), Revoked, GrantRevoked},
+		{"key, after the head", key, ValidWithWarnings, KeyRevokedAfterIssuance},
+	} {
+		policy := f.policy
+		policy.RevocationStatus = f.log.with(tc.leaf).status(t, fixtureTime)
+		v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, policy, nil)
+		if v.Status != tc.status || !hasReason(v, tc.reason) || !hasReason(v, RevocationUnverified) {
+			t.Errorf("%s: got %s %v", tc.name, v.Status, v.Reasons)
+		}
+	}
+}
+
 // "Wait" or "try another target" must not be the answer for a revoked grant,
 // and an answer without a lookup has to say so.
 func TestRevocationComesBeforeWindowAndTarget(t *testing.T) {

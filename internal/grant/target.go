@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
+	"golang.org/x/text/unicode/norm"
 )
 
 type TargetType string
@@ -298,6 +299,23 @@ func hasRegistrableDomain(host string) bool {
 	return err == nil
 }
 
+// ParentDomains returns the names above a normalised domain up to its
+// registrable domain, which comes first. One owner holds all of them. A
+// registrable domain and a public suffix have none.
+func ParentDomains(domain string) []string {
+	registrable, err := effectiveTLDPlusOne(domain)
+	if err != nil {
+		return nil
+	}
+	var parents []string
+	for domain != registrable {
+		_, domain, _ = strings.Cut(domain, ".")
+		parents = append(parents, domain)
+	}
+	slices.Reverse(parents)
+	return parents
+}
+
 // liesUnder reports a selector whose host name is the domain or a name below it.
 func (s Selector) liesUnder(domain string) bool {
 	name, ok := s.dnsName()
@@ -466,19 +484,42 @@ func exclusionSegments(path string) []string {
 	return segments
 }
 
-func (s Selector) excludes(q Query, path []string) bool {
+// pathReadings holds the segments of one path as different servers read them:
+// as written, with each segment in its Unicode compatibility form, and with the
+// form applied to the whole path first, which can make new separators and dots.
+type pathReadings [3][]string
+
+func readPath(path string) pathReadings {
+	// The decomposed form also lets the comparison ignore the case of letters
+	// that have a composed character in one case only.
+	written := exclusionSegments(path)
+	var folded []string
+	for _, part := range written {
+		if part = strings.TrimRight(norm.NFKD.String(part), ". "); part != "" {
+			folded = append(folded, part)
+		}
+	}
+	return pathReadings{written, folded, exclusionSegments(norm.NFKD.String(path))}
+}
+
+// under reports whether the path is prefix or lies below it in any reading.
+func (r pathReadings) under(prefix pathReadings) bool {
+	for i, path := range r {
+		if len(prefix[i]) <= len(path) && slices.EqualFunc(prefix[i], path[:len(prefix[i])], strings.EqualFold) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s Selector) excludes(q Query, path pathReadings) bool {
 	if s.Matches(q) {
 		return true
 	}
 	if s.Type != URL || !s.matchesURLOrigin(q) {
 		return false
 	}
-	return segmentsUnder(path, exclusionSegments(s.PathPrefix))
-}
-
-// segmentsUnder reports whether path is prefix or lies below it.
-func segmentsUnder(path, prefix []string) bool {
-	return len(prefix) <= len(path) && slices.EqualFunc(prefix, path[:len(prefix)], strings.EqualFold)
+	return path.under(readPath(s.PathPrefix))
 }
 
 // Match is what a grant says about one query. PartialExclusions are URL
@@ -513,7 +554,7 @@ func (g Grant) MatchTarget(input string) (Match, error) {
 // nothing: the grant may have been signed under another public suffix list.
 func (g Grant) Match(q Query) Match {
 	result := Match{MixedScript: q.MixedScript}
-	path := exclusionSegments(q.path)
+	path := readPath(q.path)
 	for _, exclusion := range g.Exclusions {
 		if exclusion.excludes(q, path) {
 			result.Excluded = true
@@ -523,11 +564,11 @@ func (g Grant) Match(q Query) Match {
 		if exclusion.Type != URL || exclusion.Host != q.host {
 			continue
 		}
-		prefix := exclusionSegments(exclusion.PathPrefix)
+		prefix := readPath(exclusion.PathPrefix)
 		switch {
-		case q.kind == Domain || segmentsUnder(path, prefix):
+		case q.kind == Domain || path.under(prefix):
 			result.PartialExclusions = append(result.PartialExclusions, exclusion)
-		case segmentsUnder(prefix, path):
+		case prefix.under(path):
 			result.ExclusionsBelow = append(result.ExclusionsBelow, exclusion)
 		}
 	}

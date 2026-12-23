@@ -63,6 +63,48 @@ func TestURLExclusionReach(t *testing.T) {
 	}
 }
 
+// Some servers fold the Unicode forms of a path and some do not, so an excluded
+// path stays excluded in every form that looks or reads the same.
+func TestURLExclusionUnicodeForms(t *testing.T) {
+	for _, tc := range []struct {
+		excluded, query string
+		want            bool
+	}{
+		{"/caf\u00e9", "/cafe%CC%81/list", true},
+		{"/cafe\u0301", "/CAF%C3%89/list", true},
+		{"/\u01f0", "/J%CC%8C", true}, // Only the small letter has a composed form.
+		{"/admin", "/\uff41\uff24\uff2d\uff29\uff2e\uff0e/x", true},
+		{"/public/admin", "/public\uff0fadmin", true},
+		{"/admin", "/public/\uff0e\uff0e/admin", true},
+		{"/Admin", "/ADMIN/\uff0e\uff0e/x", true},
+		{"/caf\u00e9", "/cafe%CC%81/\uff0e\uff0e/x", true},
+		{"/caf\u00e9", "/cafe", false},
+		{"/caf\u00e9", "/caf%C3%A8", false},
+	} {
+		g := Grant{
+			Targets:    []Target{{Selector: Selector{Type: Domain, Domain: "www.example.com"}}},
+			Exclusions: []Exclusion{{Type: URL, Scheme: "https", Host: "www.example.com", PathPrefix: tc.excluded}},
+		}
+		match, err := g.MatchTarget("https://www.example.com" + tc.query)
+		if err != nil || match.Excluded != tc.want {
+			t.Errorf("%+q excluded, query %+q: %+v, %v, want excluded %v", tc.excluded, tc.query, match, err, tc.want)
+		}
+	}
+}
+
+func TestParentDomains(t *testing.T) {
+	for domain, want := range map[string][]string{
+		"a.b.example.co.uk": {"example.co.uk", "b.example.co.uk"},
+		"www.example.com":   {"example.com"},
+		"example.com":       nil,
+		"co.uk":             nil,
+	} {
+		if got := ParentDomains(domain); !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", domain, got, want)
+		}
+	}
+}
+
 func TestMixedScript(t *testing.T) {
 	for host, want := range map[string]bool{
 		"example.com":         false,

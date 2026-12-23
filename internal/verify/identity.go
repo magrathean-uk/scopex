@@ -5,11 +5,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
 
@@ -36,6 +38,7 @@ const (
 	DefaultDNSTimeout = 3 * time.Second
 	maxTXTRecords     = 64
 	maxDNSLookups     = 32 // at the same time
+	maxParentLookups  = 64 // beside the domains of the entry
 )
 
 // TXTResolver is the subset of *net.Resolver the DNS identity check needs.
@@ -48,7 +51,8 @@ type KeyIdentityResult struct {
 	// Accepted holds the fingerprints that the organisation lists.
 	Accepted map[canon.Digest]bool
 	// Published: at least one well-formed key record exists under the domains
-	// asked, so a key that is not accepted contradicts the organisation.
+	// asked or their parents, so a key that is not accepted contradicts the
+	// organisation. Records of the parents do not count if they list every key.
 	Published bool
 	// Failed: at least one lookup failed or timed out, so a key that is not
 	// accepted is not proved to be missing.
@@ -97,6 +101,9 @@ func (m *memoisedIdentity) VerifyKeys(ctx context.Context, org tlog.Entry, finge
 // DNSIdentity accepts a key when one of the domains in the entry it is given
 // publishes TXT "scopex-key=<base64 fingerprint>" at _scopex.<domain>.
 // Verify passes only the logged domains that cover the matched target.
+// The operator chooses which domains it logs, so the parents of each domain up
+// to the registrable one are asked too. Their records can contradict a key but
+// never accept it.
 // Several records are allowed. A bare base64 fingerprint, the format used at
 // enrolment, is accepted too.
 type DNSIdentity struct {
@@ -122,26 +129,37 @@ func (d DNSIdentity) VerifyKeys(ctx context.Context, org tlog.Entry, fingerprint
 
 	// All domains share the time limit, so one slow name server must not keep
 	// the others from being asked.
+	type question struct {
+		domain string
+		parent bool
+	}
 	type answer struct {
+		question
 		records []string
 		err     error
 	}
-	domains := make(chan string, len(org.Domains))
+	parents, all := parentDomains(org.Domains)
+	result.Failed = !all
+	questions := make(chan question, len(org.Domains)+len(parents))
 	for _, domain := range org.Domains {
-		domains <- domain
+		questions <- question{domain, false}
 	}
-	close(domains)
-	answers := make(chan answer, len(org.Domains))
-	for range min(len(org.Domains), maxDNSLookups) {
+	for _, domain := range parents {
+		questions <- question{domain, true}
+	}
+	close(questions)
+	count := len(questions)
+	answers := make(chan answer, count)
+	for range min(count, maxDNSLookups) {
 		go func() {
-			for domain := range domains {
-				records, err := d.Resolver.LookupTXT(ctx, "_scopex."+strings.TrimSuffix(domain, ".")+".")
-				answers <- answer{records, err}
+			for q := range questions {
+				records, err := d.Resolver.LookupTXT(ctx, "_scopex."+strings.TrimSuffix(q.domain, ".")+".")
+				answers <- answer{q, records, err}
 			}
 		}()
 	}
-	listed := make(map[canon.Digest]bool)
-	for range org.Domains {
+	listed, listedAbove := make(map[canon.Digest]bool), make(map[canon.Digest]bool)
+	for range count {
 		var got answer
 		select {
 		case got = <-answers:
@@ -153,18 +171,47 @@ func (d DNSIdentity) VerifyKeys(ctx context.Context, org tlog.Entry, fingerprint
 			continue
 		}
 		for _, record := range got.records[:min(len(got.records), maxTXTRecords)] {
-			if fingerprint, ok := keyRecord(record); ok {
+			if fingerprint, ok := keyRecord(record); ok && got.parent {
+				listedAbove[fingerprint] = true
+			} else if ok {
 				listed[fingerprint] = true
 			}
 		}
 	}
-	result.Published = len(listed) != 0
+	result.Published = len(listed) != 0 || (len(listedAbove) != 0 &&
+		slices.ContainsFunc(fingerprints, func(f canon.Digest) bool { return !listed[f] && !listedAbove[f] }))
 	for _, fingerprint := range fingerprints {
 		if listed[fingerprint] {
 			result.Accepted[fingerprint] = true
 		}
 	}
 	return result
+}
+
+// parentDomains returns the parents that are not among the domains themselves,
+// and whether these are all of them. The registrable domains come first, because
+// an organisation usually publishes its keys there.
+func parentDomains(domains []string) (parents []string, all bool) {
+	known := make(map[string]bool, len(domains))
+	for _, domain := range domains {
+		known[domain] = true
+	}
+	var between []string
+	for _, domain := range domains {
+		for i, parent := range grant.ParentDomains(domain) {
+			switch {
+			case known[parent]:
+				continue
+			case i == 0:
+				parents = append(parents, parent)
+			default:
+				between = append(between, parent)
+			}
+			known[parent] = true
+		}
+	}
+	parents = append(parents, between...)
+	return parents[:min(len(parents), maxParentLookups)], len(parents) <= maxParentLookups
 }
 
 // noSuchRecord tells an answer that no record exists from a lookup that failed.

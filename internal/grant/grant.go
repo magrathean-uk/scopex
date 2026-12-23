@@ -172,7 +172,7 @@ func New(draft Grant, now time.Time) (Grant, error) {
 // DecodeDraft reads editable JSON strictly. Use New to assign its ID and salt.
 func DecodeDraft(data []byte) (Grant, error) {
 	var g Grant
-	err := canon.Decode(data, &g)
+	err := canon.DecodeWithLimit(data, &g, canon.MaxShortArray)
 	return g, err
 }
 

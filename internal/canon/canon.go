@@ -8,11 +8,22 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"io"
+	"math"
 	"strconv"
 )
 
 // MaxJSONBytes bounds a single wire document before it is parsed.
 const MaxJSONBytes = 8 << 20
+
+const (
+	// MaxArray bounds every array of a document that Decode reads. An element of
+	// two bytes can become a struct of hundreds, so the size of the input alone
+	// does not bound the memory. The largest lists are those of a monitor's state.
+	MaxArray = 1 << 16
+	// MaxShortArray is the bound for documents that anybody can send, such as a
+	// bundle. Their longest valid lists have 500 elements.
+	MaxShortArray = 4096
+)
 
 // Digest is a SHA-256 digest. JSON represents it as canonical padded base64.
 type Digest [sha256.Size]byte
@@ -24,7 +35,7 @@ func Sum(data []byte) Digest {
 
 // JSON validates and canonicalises a single RFC 8785 JSON value.
 func JSON(data []byte) ([]byte, error) {
-	if err := validate(data); err != nil {
+	if err := validate(data, math.MaxInt64); err != nil {
 		return nil, err
 	}
 	value := jsontext.Value(data).Clone()
@@ -46,7 +57,13 @@ func Marshal(value any) ([]byte, error) {
 // Decode reads one JSON value, rejecting ambiguous syntax and unknown struct members.
 // It deliberately suppresses input snippets in errors.
 func Decode(data []byte, dst any) error {
-	if err := validate(data); err != nil {
+	return DecodeWithLimit(data, dst, MaxArray)
+}
+
+// DecodeWithLimit is Decode for a document whose arrays have at most maxArray
+// elements. It counts them before it builds anything.
+func DecodeWithLimit(data []byte, dst any, maxArray int64) error {
+	if err := validate(data, maxArray); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(data, dst, json.RejectUnknownMembers(true)); err != nil {
@@ -57,7 +74,7 @@ func Decode(data []byte, dst any) error {
 
 // validate also rejects out-of-range numbers, which jsontext otherwise saturates
 // during canonicalisation. Token decoding rejects duplicate names and invalid Unicode.
-func validate(data []byte) error {
+func validate(data []byte, maxArray int64) error {
 	if len(data) > MaxJSONBytes {
 		return errors.New("JSON exceeds size limit")
 	}
@@ -70,6 +87,9 @@ func validate(data []byte) error {
 		}
 		if err != nil || decoder.StackDepth() > 64 {
 			return errors.New("invalid or overly nested JSON")
+		}
+		if kind, length := decoder.StackIndex(decoder.StackDepth()); kind == '[' && length > maxArray {
+			return errors.New("JSON array has too many elements")
 		}
 		if token.Kind() == '0' {
 			if _, err := strconv.ParseFloat(token.String(), 64); err != nil {

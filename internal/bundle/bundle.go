@@ -127,7 +127,7 @@ func DecodeWithDigest(data []byte) (Bundle, canon.Digest, error) {
 		RawGrant jsontext.Value `json:"grant"`
 	}
 	fail := func(err error) (Bundle, canon.Digest, error) { return Bundle{}, canon.Digest{}, err }
-	if err := canon.Decode(data, &wire); err != nil {
+	if err := canon.DecodeWithLimit(data, &wire, canon.MaxShortArray); err != nil {
 		return fail(err)
 	}
 	g, err := grant.Decode(wire.RawGrant)

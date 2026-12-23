@@ -5,11 +5,13 @@ import (
 	"encoding/base64"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
+	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/sig"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
@@ -208,6 +210,65 @@ func TestDNSIdentityFollowsTheTargetDomain(t *testing.T) {
 	}
 	if len(b.Organisation.Entry.Domains) != 2 {
 		t.Fatal("the check changed the bundle's organisation entry")
+	}
+}
+
+// The operator chooses the domains that it logs. Logging a host instead of the
+// organisation's domain must not hide the keys that the organisation publishes,
+// and a record above the logged domain proves nothing in the key's favour.
+func TestDNSIdentityAsksParentDomains(t *testing.T) {
+	const logged = "ok.example.test"
+	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation, func(g *grant.Grant) {
+		g.OrgDomains = []string{logged}
+		g.Targets = []grant.Target{{Selector: grant.Selector{Type: grant.Domain, Domain: logged}, Basis: grant.OrgDomain}}
+	})
+	f.log = f.log.with()
+	f.log.entries[0].Domains = []string{logged}
+	b := f.log.build(t, f)
+	f.policy.RevocationStatus = f.log.status(t, fixtureTime)
+	const own = "_scopex." + logged + "."
+	signer, other := signerRecord(t, f), dnsRecord(canon.Sum([]byte("another key")))
+	for _, tc := range []struct {
+		name     string
+		resolver *fakeTXT
+		status   Status
+		basis    IdentityBasis
+		reason   Reason
+	}{
+		{"other key above", &fakeTXT{records: map[string][]string{fixtureName: {other}}},
+			ValidWithWarnings, IdentityOperatorAttested, KeyNotInDNS},
+		{"signing key above", &fakeTXT{records: map[string][]string{fixtureName: {other, signer}}},
+			Valid, IdentityOperatorAttested, ""},
+		{"signing key at the logged domain", &fakeTXT{records: map[string][]string{own: {signer}, fixtureName: {other}}},
+			Valid, IdentityDNSVerified, ""},
+		{"lookup above failed", &fakeTXT{broken: []string{fixtureName}},
+			Valid, IdentityOperatorAttested, IdentityLookupFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := f.policy
+			policy.KeyIdentity = DNSIdentity{Resolver: tc.resolver}
+			v := Verify(t.Context(), b, allowedTarget, fixtureTime, policy, nil)
+			if v.Status != tc.status || v.IdentityBasis != tc.basis ||
+				hasReason(v, KeyNotInDNS) != (tc.reason == KeyNotInDNS) ||
+				hasReason(v, IdentityLookupFailed) != (tc.reason == IdentityLookupFailed) {
+				t.Fatalf("got %+v", v)
+			}
+			slices.Sort(tc.resolver.names)
+			if !slices.Equal(tc.resolver.names, []string{fixtureName, own}) {
+				t.Fatalf("looked up %q", tc.resolver.names)
+			}
+		})
+	}
+}
+
+// A long name must neither cost lookups without end nor push out the
+// registrable domain, and what was not asked is not proved to be absent.
+func TestDNSIdentityLimitsParentLookups(t *testing.T) {
+	resolver := &fakeTXT{records: map[string][]string{fixtureName: {dnsRecord(canon.Sum([]byte("another key")))}}}
+	got := DNSIdentity{Resolver: resolver}.VerifyKeys(t.Context(),
+		tlog.Entry{Domains: []string{strings.Repeat("a.", 100) + "example.test"}}, []canon.Digest{canon.Sum(nil)})
+	if !got.Published || !got.Failed || len(resolver.names) != 1+maxParentLookups {
+		t.Fatalf("got %+v after %d lookups", got, len(resolver.names))
 	}
 }
 

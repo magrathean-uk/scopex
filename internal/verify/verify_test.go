@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -499,4 +500,21 @@ func FuzzBundleDecodeAndVerify(f *testing.F) {
 			}
 		}
 	})
+}
+
+// Anybody can send a bundle. An array with far more elements than any valid one
+// must be refused before each element becomes a large struct.
+func TestOversizedArraysAreNotBuilt(t *testing.T) {
+	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
+	for _, field := range []string{"keys", "signatures", "targets", "exclusions"} {
+		start := []byte(`"` + field + `":[`)
+		wire := bytes.Replace(f.wire, start, append(start, bytes.Repeat([]byte("{},"), 60_000)...), 1)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		v := VerifyBytes(t.Context(), wire, allowedTarget, fixtureTime, f.policy, nil)
+		runtime.ReadMemStats(&after)
+		if allocated := after.TotalAlloc - before.TotalAlloc; v.Status != Invalid || allocated > 4<<20 {
+			t.Errorf("%s: %s after allocating %d KiB for %d KiB", field, v.Status, allocated>>10, len(wire)>>10)
+		}
+	}
 }

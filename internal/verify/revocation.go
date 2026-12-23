@@ -97,7 +97,7 @@ func DecodeRevocationStatus(wire []byte) (RevocationStatus, error) {
 }
 
 func decodeRevocationWire(wire []byte, dst any) error {
-	if len(wire) > MaxRevocationStatusBytes || canon.Decode(wire, dst) != nil {
+	if len(wire) > MaxRevocationStatusBytes || canon.DecodeWithLimit(wire, dst, canon.MaxShortArray) != nil {
 		return errRevocationStatus
 	}
 	received, err := canon.JSON(wire)
@@ -163,9 +163,9 @@ func signedByOrganisation(head tlog.Head, revoke bundle.EntryProof, key *bundle.
 }
 
 // checkRevocations keeps every revocation proved under an authentic checkpoint,
-// whatever the checkpoint's age, because a revocation is permanent. Time,
-// consistency with the bundle and the absence statement decide only whether the
-// answer is complete. Only a complete answer renews freshness.
+// whatever the checkpoint's age or the time in the leaf, because a revocation is
+// permanent. Times, consistency with the bundle and the absence statement decide
+// only whether the answer is complete. Only a complete answer renews freshness.
 func checkRevocations(s RevocationStatus, q RevocationQuery, old tlog.Head, issue bundle.EntryProof,
 	keys map[string]bundle.KeyProof, at time.Time, policy Policy) (checkedRevocations, bool) {
 	maxAge := policy.MaxRevocationAge
@@ -181,16 +181,19 @@ func checkRevocations(s RevocationStatus, q RevocationQuery, old tlog.Head, issu
 		at.Sub(head.Time) <= maxAge && tlog.VerifyConsistency(old, head, s.Consistency) == nil
 	for _, proved := range s.Revocations {
 		e := proved.Entry
-		if e.OrgID != q.OrgID || e.RevokedAt.After(head.Time) || checkProof(head, proved) != nil {
+		if e.OrgID != q.OrgID || checkProof(head, proved) != nil {
 			complete = false
 			continue
+		}
+		// An honest log has no such time, but the leaf still revokes.
+		if e.RevokedAt.After(head.Time) || (e.Type == tlog.GrantRevoke && e.RevokedAt.Before(issue.Entry.IssuedAt)) {
+			complete = false
 		}
 		switch e.Type {
 		case tlog.GrantRevoke:
 			// The leaf may precede the bundle's issue leaf: logging a revoked
 			// grant a second time does not bring it back.
-			if checked.grant != nil || e.GrantDigest != q.GrantDigest ||
-				e.RevokedAt.Before(issue.Entry.IssuedAt) {
+			if checked.grant != nil || e.GrantDigest != q.GrantDigest {
 				complete = false
 				continue
 			}
