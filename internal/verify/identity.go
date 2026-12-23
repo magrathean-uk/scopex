@@ -16,7 +16,8 @@ type IdentityBasis string
 
 const (
 	// IdentityDNSVerified: every signing key is listed in a live
-	// _scopex.<org domain> TXT record.
+	// _scopex.<org domain> TXT record of a logged domain that covers the
+	// matched target.
 	IdentityDNSVerified IdentityBasis = "dns-verified"
 	// IdentityEvidenceVerified: the caller's IdentityVerifier accepted the
 	// organisation's committed identity evidence.
@@ -45,8 +46,9 @@ type KeyIdentityVerifier interface {
 	VerifyKeys(ctx context.Context, org tlog.Entry, fingerprints []canon.Digest) map[canon.Digest]bool
 }
 
-// DNSIdentity accepts a key when one of the organisation's logged domains
+// DNSIdentity accepts a key when one of the domains in the entry it is given
 // publishes TXT "scopex-key=<base64 fingerprint>" at _scopex.<domain>.
+// Verify passes only the logged domains that cover the matched target.
 // Several records are allowed. A bare base64 fingerprint, the format used at
 // enrolment, is accepted too.
 type DNSIdentity struct {
