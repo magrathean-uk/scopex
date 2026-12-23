@@ -262,7 +262,7 @@ func verifyInstructions(passkey bool) []string {
 		webAuthn = " --rp-id ID --allowed-origin ORIGIN (the site used for the passkeys)"
 	}
 	return []string{
-		"Verify the attached " + AttachmentName + " with a trusted log key: scopex pdf verify FILE --target TARGET --activity ACTIVITY --log-public-key KEY --origin ORIGIN" + webAuthn + ".",
+		"Verify the attached " + AttachmentName + " with a trusted log key: scopex pdf verify FILE --target TARGET --activity ACTIVITY --log-public-key KEYFILE --origin ORIGIN" + webAuthn + ".",
 		"This check needs a checkpoint younger than 24 hours (see Checkpoint). After that, ask the issuer for a fresh letter.",
 		"Test only when the status is valid for the exact target and activity. Any other status: do not test.",
 		"valid-with-warnings: authentic, but a warning applies (asserted target, unverified revocation or identity, a signer key that is revoked or only idp-member). target-partially-excluded: the host has excluded URLs or ports. activity-not-authorised: activity not listed or forbidden by a constraint. tester-unbound: the presenter did not prove the tester key.",
