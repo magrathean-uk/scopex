@@ -85,7 +85,7 @@ func TestRevokedApprovalRequiresReplacement(t *testing.T) {
 	g := decodeValue[grant.Grant](t, raw)
 	path := "/v1/org/drafts/" + g.GrantID + "/sign"
 	expect(t, f.org(alice, http.MethodPost, path, signedGrant(t, a, aKey.KeyID, raw)), http.StatusAccepted)
-	expect(t, f.org(alice, http.MethodPost, "/v1/org/keys/"+aKey.KeyID+"/revoke", nil), http.StatusNoContent)
+	expect(t, f.org(alice, http.MethodPost, "/v1/org/keys/"+aKey.KeyID+"/revoke", nil), http.StatusOK)
 	expect(t, f.org(amir, http.MethodPost, path, signedGrant(t, b, bKey.KeyID, raw)), http.StatusAccepted)
 	expect(t, f.org(member, http.MethodPost, path, signedGrant(t, c, cKey.KeyID, raw)), http.StatusOK)
 }

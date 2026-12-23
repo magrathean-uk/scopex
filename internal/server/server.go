@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/authz"
@@ -75,6 +76,14 @@ type Server struct {
 	accounts  *accountState
 	clock     func() time.Time
 
+	background     sync.WaitGroup
+	stopBackground context.CancelFunc
+
+	storage      writeHealth
+	witnessAhead atomic.Int64 // size of a larger tree that a witness reports, or 0
+	auditFailed  atomic.Bool
+	lowSpace     atomic.Bool // set by maintain
+
 	writes    sync.Mutex
 	domainsMu sync.RWMutex
 	domains   map[string]store.Record
@@ -111,7 +120,7 @@ func New(ctx context.Context, cfg Config, opts Options) (*Server, error) {
 	}
 	unlock, err := store.Lease(ctx, cfg.Database)
 	if err != nil {
-		return nil, err
+		return nil, startError(ctx, "could not take the writer lease of the log", err)
 	}
 	// Creating a log is a decision: under an existing key and origin an empty
 	// one would be a second history.
@@ -122,13 +131,13 @@ func New(ctx context.Context, cfg Config, opts Options) (*Server, error) {
 	log, err := store.OpenSQLite(ctx, cfg.Database, mode)
 	if err != nil {
 		unlock()
-		return nil, err
+		return nil, startError(ctx, "could not open the log database", err)
 	}
 	state, err := openState(ctx, cfg.Database)
 	if err != nil {
 		log.Close()
 		unlock()
-		return nil, err
+		return nil, startError(ctx, "could not open the server tables", err)
 	}
 	anchors, err := newAnchoring(cfg.Anchoring, cfg.Database, log)
 	if err != nil {
@@ -144,7 +153,7 @@ func New(ctx context.Context, cfg Config, opts Options) (*Server, error) {
 		opts.Resolver = net.DefaultResolver
 	}
 	s := &Server{
-		cfg: cfg, log: nudgingStore{log, anchors.wake}, closeLog: log.Close, anchoring: anchors, state: state, unlock: unlock, logger: opts.Logger,
+		cfg: cfg, closeLog: log.Close, anchoring: anchors, state: state, unlock: unlock, logger: opts.Logger,
 		resolver: opts.Resolver, loginAEAD: loginAEAD, signer: signer, highWater: logsign.HighWaterFor(cfg.Database), providers: providers, proxies: proxies,
 		webPolicy: sig.WebAuthnPolicy{RPID: cfg.RPID, Origins: []string{cfg.PublicOrigin}, RequireUserVerification: true},
 		inflight:  make(chan struct{}, 128), ipRate: authz.NewLimiter(cfg.IPPerMinute, 65536),
@@ -155,25 +164,44 @@ func New(ctx context.Context, cfg Config, opts Options) (*Server, error) {
 		nonces:  authz.NewExpiring[verify.TesterNonce](8192),
 		domains: make(map[string]store.Record), accounts: newAccountState(), clock: time.Now,
 	}
+	// Witnesses are asked after every write of the service.
+	s.log = watchedStore{log, func(err error) {
+		s.storage.note(err)
+		if err == nil {
+			anchors.wake()
+		}
+	}}
 	if err := s.initialiseLog(ctx); err != nil {
 		s.Close()
-		return nil, fmt.Errorf("could not initialise or authenticate the transparency log: %w", err)
+		return nil, startError(ctx, "could not start the transparency log", err)
 	}
 	if err := s.dropIdentityTokens(ctx); err != nil {
 		s.Close()
-		return nil, errors.New("could not delete the ID tokens stored by an earlier version")
+		return nil, stateError(ctx, "could not delete the ID tokens stored by an earlier version", err)
 	}
 	if err := s.reconcilePublication(ctx); err != nil {
 		s.Close()
-		return nil, errors.New("could not reconcile issued grants")
+		return nil, stateError(ctx, "could not reconcile issued grants", err)
 	}
 	s.routes()
-	s.startAnchoring(log)
+	s.startBackground(log)
 	return s, nil
 }
 
+// startBackground runs the work that goes on beside the requests until Close.
+func (s *Server) startBackground(log store.Store) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.stopBackground = cancel
+	s.background.Go(func() { s.auditLog(ctx, log) })
+	s.background.Go(func() { s.maintain(ctx) })
+	s.startAnchoring(ctx, log)
+}
+
 func (s *Server) Close() error {
-	s.stopAnchoring()
+	if s.stopBackground != nil {
+		s.stopBackground()
+		s.background.Wait()
+	}
 	return errors.Join(s.state.Close(), s.closeLog(), s.unlock())
 }
 
@@ -196,23 +224,50 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
-	if err := s.state.PingContext(r.Context()); err != nil {
-		s.logFailure(r.Context(), "readiness check failed", err, "check", "state_database")
-		problem(w, r, http.StatusServiceUnavailable, "not_ready")
-		return
-	}
-	err := s.log.View(r.Context(), func(view store.Reader) error {
-		_, err := s.signer.CheckHead(view)
-		return err
-	})
-	if err != nil {
-		check := "log_head"
-		if errors.Is(err, logsign.ErrHeadMismatch) {
-			check = "log_head_mismatch"
-		}
+	if check, err := s.unready(r.Context()); err != nil {
 		s.logFailure(r.Context(), "readiness check failed", err, "check", check)
 		problem(w, r, http.StatusServiceUnavailable, "not_ready")
 		return
 	}
+	if s.lowSpace.Load() {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warnings": []string{"low_disk_space"}})
+		return
+	}
 	s.health(w, r)
+}
+
+// unready names the check that failed, if the server cannot issue and revoke.
+func (s *Server) unready(ctx context.Context) (check string, err error) {
+	if err := s.state.PingContext(ctx); err != nil {
+		return "state_database", err
+	}
+	if err := s.maySign(); err != nil {
+		return err.Error(), err
+	}
+	if err := s.writable(ctx); err != nil {
+		return "database_write", err
+	}
+	head := func(view store.Reader) error {
+		if _, err := s.signer.Fresh(view, s.now()); err != nil {
+			return err
+		}
+		if err := s.highWater.Check(view, s.signer.Origin()); err != nil {
+			return logFault{err}
+		}
+		return nil
+	}
+	err = s.log.View(ctx, head)
+	if errors.Is(err, logsign.ErrRolledBack) {
+		// A write that ended after this snapshot was taken is recorded already.
+		err = s.log.View(ctx, head)
+	}
+	switch {
+	case errors.Is(err, logsign.ErrHeadMismatch):
+		return "log_head_mismatch", err
+	case errors.Is(err, logsign.ErrClockBehind):
+		return "clock", err
+	case errors.Is(err, logsign.ErrRolledBack):
+		return "log_rolled_back", err
+	}
+	return "log_head", err
 }

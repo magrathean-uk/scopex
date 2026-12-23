@@ -96,8 +96,7 @@ func TestForeignEntryIsNotSigned(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(t, f.call(http.MethodGet, "/readyz", nil, nil, nil), http.StatusServiceUnavailable)
-	public := generateSigner(t).Public()
-	if w := f.org(alice, http.MethodPost, "/v1/org/keys/ed25519", map[string]any{"public_key": public}); w.Code < 500 {
+	if w := f.enrol(alice, generateSigner(t), ""); w.Code < 500 {
 		t.Fatalf("a write after the foreign entry: HTTP %d", w.Code)
 	}
 	if after := f.head(); after.Checkpoint != before.Checkpoint {
