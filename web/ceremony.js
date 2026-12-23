@@ -36,13 +36,37 @@ class RequestError extends Error {
   }
 }
 
+// Makes invisible, direction-changing and control characters visible. The
+// result is for display only and must never be hashed or signed.
+const visible = (text) => text.replace(/[\p{Cf}\p{Zl}\p{Zp}\p{Cc}]/gu,
+  (character) => "\\u{" + character.codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + "}");
+
+// Quotes free text as JSON does, so that its end is always clear.
+const quoted = (text) => visible(JSON.stringify(text));
+
+// Activities and constraints in words. An unknown value is shown as it is.
+const words = new Map([
+  ["recon", "reconnaissance"],
+  ["vuln-scan", "vulnerability scanning"],
+  ["exploit", "exploitation"],
+  ["social-engineering", "social engineering"],
+  ["physical", "physical testing"],
+  ["dos", "denial of service"],
+  ["credential-attacks", "credential attacks"],
+  ["post-exploitation", "post-exploitation"],
+  ["no-dos", "no denial of service"],
+  ["no-data-exfil", "no data exfiltration"]
+]);
+const inWords = (value) => words.get(value) || visible(value);
+
+// A null body sends a POST request without content.
 async function request(path, csrf, body) {
   let response;
   try {
     response = await fetch(path, body === undefined ? {} : {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
-      body: JSON.stringify(body)
+      body: body === null ? undefined : JSON.stringify(body)
     });
   } catch (error) {
     throw new RequestError("Could not reach the server. Check your connection and try again.", undefined, 0, true);
@@ -110,13 +134,12 @@ async function passkeys() {
     say("register-status", message);
     say("review-status", message);
   };
-  if (!window.PublicKeyCredential || !window.crypto.subtle) {
-    unavailable("This browser cannot use passkeys on this origin.");
-    return;
-  }
+  const supported = Boolean(window.PublicKeyCredential && window.crypto.subtle);
   let csrf;
   try {
-    csrf = (await (await request("/v1/session")).json()).csrf_token;
+    const session = await (await request("/v1/session")).json();
+    csrf = session.csrf_token;
+    say("signed-in-as", "Signed in for organisation " + session.org_id + ".");
   } catch (error) {
     unavailable(error.code === "session_required"
       ? "You are not signed in. Use “Sign in again”, then return to this page."
@@ -132,8 +155,9 @@ async function passkeys() {
 
   function controls() {
     const canSign = Boolean(reviewed && byID("key").value);
-    byID("register").disabled = busy;
-    byID("review").disabled = busy;
+    byID("sign-out").disabled = busy;
+    byID("register").disabled = busy || !supported;
+    byID("review").disabled = busy || !supported;
     byID("sign").disabled = busy || !canSign;
     byID("prepare-revoke").disabled = busy || !canSign;
     byID("revoke").disabled = busy || !revocation;
@@ -146,7 +170,7 @@ async function passkeys() {
     return option;
   }
 
-  // The one place the review area is cleared: targets, warnings, exact text,
+  // The one place the review area is cleared: lists, warnings, exact text,
   // review message and any prepared revocation. keepGrant retains the reviewed
   // grant (used when only the selected passkey changes).
   function resetReview(message, keepGrant) {
@@ -154,9 +178,8 @@ async function passkeys() {
     revocation = undefined;
     if (!keepGrant) {
       reviewed = undefined;
-      byID("targets").replaceChildren();
+      for (const id of ["targets", "exclusions", "tester", "terms"]) byID(id).replaceChildren();
       byID("asserted-warning").hidden = true;
-      byID("tester-text").hidden = true;
       byID("grant").textContent = "";
       byID("grant-box").hidden = true;
     }
@@ -248,6 +271,28 @@ async function passkeys() {
     });
   }
 
+  onClick("sign-out", "Signing out...", "sign-out-status", async (context) => {
+    context.nothing = "You are still signed in.";
+    say("sign-out-status", "");
+    try {
+      await submit("/v1/logout", csrf, null, "Reload the page to check whether you are still signed in.");
+    } catch (error) {
+      // A session that has already ended is signed out too.
+      if (error.code !== "session_required") throw error;
+    }
+    resetReview("");
+    byID("grant-id").value = "";
+    byID("key").replaceChildren();
+    for (const part of byID("passkeys").children) part.hidden = part.id !== "signed-out";
+    byID("signed-out-heading").focus();
+  });
+
+  if (!supported) {
+    unavailable("This browser cannot use passkeys on this origin.");
+    controls();
+    return;
+  }
+
   onClick("register", "Registering passkey...", "register-status", async (context) => {
     context.nothing = "No passkey was registered.";
     say("register-status", "Registering passkey...");
@@ -279,11 +324,27 @@ async function passkeys() {
     }
   });
 
+  // Percent-encodes the same path characters as the PDF letter does. An
+  // existing "%" is kept.
+  const encodePath = (path) => path.replace(/[^A-Za-z0-9\-._~$&+,\/:;=@%]/gu,
+    (character) => Array.from(new TextEncoder().encode(character), (byte) => "%" + byte.toString(16).toUpperCase().padStart(2, "0")).join(""));
+
   function describe(selector) {
-    if (selector.type === "domain") return selector.domain;
-    if (selector.type === "url") return selector.scheme + "://" + selector.host + (selector.port ? ":" + selector.port : "") + (selector.path_prefix || "/");
-    if (selector.type === "cidr") return selector.cidr;
-    return [selector.type, selector.provider, selector.account_id, selector.store, selector.bundle_id].filter(Boolean).join(" ");
+    if (selector.type === "domain") return visible(selector.domain);
+    if (selector.type === "url") {
+      const host = selector.host.includes(":") ? "[" + selector.host + "]" : selector.host;
+      return visible(selector.scheme + "://" + host + (selector.port ? ":" + selector.port : "") + encodePath(selector.path_prefix || "/"));
+    }
+    if (selector.type === "cidr") return visible(selector.cidr);
+    return visible([selector.type, selector.provider, selector.account_id, selector.store, selector.bundle_id].filter(Boolean).join(" "));
+  }
+
+  function addLines(id, lines) {
+    for (const line of lines) {
+      const item = document.createElement("li");
+      item.textContent = line;
+      byID(id).append(item);
+    }
   }
 
   // Every target the organisation has not proved is flagged in plain words
@@ -303,13 +364,36 @@ async function passkeys() {
       item.append(describe(target));
       list.append(item);
     }
-    for (const exclusion of g.exclusions || []) {
-      const item = document.createElement("li");
-      item.textContent = "Excluded: " + describe(exclusion);
-      list.append(item);
-    }
     byID("asserted-warning").hidden = !asserted;
-    byID("tester-text").hidden = !(g.contact || g.notes);
+    const exclusions = (g.exclusions || []).map(describe);
+    addLines("exclusions", exclusions.length === 0 ? ["None"] : exclusions);
+  }
+
+  // The fingerprint has the form in which an organisation allows a tester's
+  // key: padded base64 of the SHA-256 digest of the public key.
+  function showTester(g, fingerprint) {
+    addLines("tester", [
+      "Name (chosen by the tester, not checked): " + quoted(g.tester.name),
+      "Key fingerprint (SHA-256): " + fingerprint,
+      "Contact (not checked): " + quoted(g.contact),
+      "Notes (not checked): " + (g.notes ? quoted(g.notes) : "none")
+    ]);
+  }
+
+  function showTerms(g) {
+    const utc = (instant) => visible(instant.replace("T", " ").replace(/Z$/, " UTC"));
+    const hours = g.constraints.business_hours;
+    const constraints = (g.constraints.flags || []).filter((flag) => flag !== "business-hours-only").map(inWords);
+    const lines = [
+      "From: " + utc(g.not_before) + " (inclusive)",
+      "Until: " + utc(g.not_after) + " (exclusive)",
+      "Activities: " + g.activities.map(inWords).join(", "),
+      "Constraints: " + (constraints.length ? constraints.join(", ") : hours ? "business hours only" : "none")
+    ];
+    if (hours) {
+      lines.push("Business hours only: " + visible(hours.start + " to " + hours.end + " (" + hours.timezone + ")") + ", every day, including weekends");
+    }
+    addLines("terms", lines);
   }
 
   byID("grant-id").addEventListener("input", () => resetReview(""));
@@ -329,14 +413,21 @@ async function passkeys() {
     context.token = token;
     say("review-status", "Loading grant " + id + "...");
     const canonical = await (await request("/v1/grants/" + id)).text();
+    const g = JSON.parse(canonical);
+    const fingerprint = encode(await crypto.subtle.digest("SHA-256", decode(g.tester.public_key)));
     if (token.generation !== generation) {
       report(token, "the grant finished loading after you changed the ID, so it was not shown. Review it again if you still need it.", "review-status");
       return;
     }
-    reviewed = {id, canonical};
-    showTargets(JSON.parse(canonical));
-    byID("grant").textContent = canonical;
+    showTargets(g);
+    showTester(g, fingerprint);
+    showTerms(g);
+    // Only the copy on the page is escaped. "canonical" stays the server's
+    // text, because signing hashes it and compares it with the challenge.
+    const displayText = visible(canonical);
+    byID("grant").textContent = displayText;
     byID("grant-box").hidden = false;
+    reviewed = {id, canonical};
     say("review-status", "Review the exact grant below before signing.");
   });
 
