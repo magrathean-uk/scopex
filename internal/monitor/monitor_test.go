@@ -33,7 +33,7 @@ var baseTime = time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
 func openTestLog(t *testing.T) (*store.SQLite, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "log.sqlite")
-	log, err := store.OpenSQLite(t.Context(), path)
+	log, err := store.OpenSQLite(t.Context(), path, store.Create)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func issueTestGrant(t *testing.T, log *store.SQLite, private string, key tlog.En
 	t.Helper()
 	at := baseTime.Add(time.Minute)
 	draft, err := grant.New(grant.Grant{
-		OrgID: "alpha", OrgDomains: []string{"alpha.example.test"},
+		LogOrigin: testOrigin, OrgID: "alpha", OrgDomains: []string{"alpha.example.test"},
 		Tester:    grant.Tester{Name: "Test tester", PublicKey: key.PublicKey},
 		Targets:   []grant.Target{{Selector: grant.Selector{Type: grant.Domain, Domain: "alpha.example.test"}}},
 		NotBefore: at, NotAfter: at.Add(time.Hour), Contact: "soc@alpha.example.test", Activities: []grant.Activity{grant.Recon},
@@ -117,7 +117,7 @@ func issueTestGrant(t *testing.T, log *store.SQLite, private string, key tlog.En
 	if err != nil {
 		t.Fatal(err)
 	}
-	envelope, err := sig.Sign(key.KeyID, signer, digest)
+	envelope, err := sig.Sign(key.KeyID, signer, sig.PurposeGrant, digest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func revokeTestGrantAndKey(t *testing.T, log *store.SQLite, private string, key 
 	if err != nil {
 		t.Fatal(err)
 	}
-	signature, err := sig.Sign(key.KeyID, signer, intent)
+	signature, err := sig.Sign(key.KeyID, signer, sig.PurposeRevocation, intent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,8 +155,12 @@ func revokeTestGrantAndKey(t *testing.T, log *store.SQLite, private string, key 
 	})
 }
 
+type viewer interface {
+	View(context.Context, func(store.Reader) error) error
+}
+
 // publicLog mirrors the documented Scopex server contract over a real store.
-func publicLog(active func() *store.SQLite, key string, alter func(http.ResponseWriter, *http.Request) bool) http.Handler {
+func publicLog[S viewer](active func() S, key string, alter func(http.ResponseWriter, *http.Request) bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if alter != nil && alter(w, req) {
 			return
@@ -198,6 +202,15 @@ func publicLog(active func() *store.SQLite, key string, alter func(http.Response
 				}
 				value = proof
 			default:
+				if text, ok := strings.CutSuffix(req.URL.Path, "/anchoring"); ok {
+					cp, err := r.LatestCheckpoint()
+					if err != nil || text != fmt.Sprintf("/v1/log/checkpoints/%d", cp.Head.Size) {
+						return store.ErrNotFound
+					}
+					value = map[string]any{"size": cp.Head.Size, "checkpoint": string(cp.Signed), "log_public_key": key,
+						"cosignatures": cp.Extras.Cosignatures}
+					break
+				}
 				text, ok := strings.CutPrefix(req.URL.Path, "/v1/log/entries/")
 				if !ok {
 					return store.ErrNotFound
@@ -219,6 +232,31 @@ func publicLog(active func() *store.SQLite, key string, alter func(http.Response
 	})
 }
 
+// openMonitor opens a monitor whose waits pass at once on its own clock.
+func openMonitor(t *testing.T, cfg Config, emit Sink) *Monitor {
+	t.Helper()
+	m, err := Open(cfg, emit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	clock := baseTime.Add(time.Hour)
+	m.started = clock
+	m.now = func() time.Time { return clock }
+	m.wait = func(ctx context.Context, delay time.Duration) error {
+		clock = clock.Add(delay)
+		return ctx.Err()
+	}
+	return m
+}
+
+func closeMonitor(t *testing.T, m *Monitor) {
+	t.Helper()
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMonitorFollowsAndResumesAllOrganisationEvents(t *testing.T) {
 	log, _ := openTestLog(t)
 	private, public := logKeys(t)
@@ -232,10 +270,7 @@ func TestMonitorFollowsAndResumesAllOrganisationEvents(t *testing.T) {
 		events = append(events, event)
 		return nil
 	}
-	w, err := Open(cfg, emit)
-	if err != nil {
-		t.Fatal(err)
-	}
+	w := openMonitor(t, cfg, emit)
 	if err := w.Poll(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -243,10 +278,8 @@ func TestMonitorFollowsAndResumesAllOrganisationEvents(t *testing.T) {
 	revokeTestGrantAndKey(t, log, private, key, signer, g)
 
 	// Reopen after the first poll, following the original organisation binding.
-	w, err = Open(cfg, emit)
-	if err != nil {
-		t.Fatal(err)
-	}
+	closeMonitor(t, w)
+	w = openMonitor(t, cfg, emit)
 	if err := w.Poll(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -266,10 +299,12 @@ func TestMonitorFollowsAndResumesAllOrganisationEvents(t *testing.T) {
 	if w.state.Cursor != 7 || w.state.OrgID != "alpha" {
 		t.Fatal("cursor or domain binding not recorded")
 	}
-	if files, err := os.ReadDir(filepath.Dir(cfg.StatePath)); err != nil || len(files) != 1 || files[0].Name() != "state.json" {
+	if files, err := os.ReadDir(filepath.Dir(cfg.StatePath)); err != nil || len(files) != 2 ||
+		files[0].Name() != "state.json" || files[1].Name() != "state.json.lock" {
 		t.Fatalf("monitor left extra state files: %v %v", files, err)
 	}
 	cfg.Domains = []string{"beta.example.test"}
+	closeMonitor(t, w)
 	if _, err := Open(cfg, emit); err == nil {
 		t.Fatal("accepted a cursor belonging to a different selector")
 	}
@@ -306,10 +341,7 @@ func TestMonitorRejectsForksAndRollback(t *testing.T) {
 			defer server.Close()
 			cfg := Config{Server: server.URL, OrgID: "alpha", LogPublicKey: public, StatePath: filepath.Join(t.TempDir(), "state.json")}
 			emit := func(context.Context, Event) error { return errors.New("unexpected event") }
-			w, err := Open(cfg, emit)
-			if err != nil {
-				t.Fatal(err)
-			}
+			w := openMonitor(t, cfg, emit)
 			if err := w.Poll(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -318,10 +350,8 @@ func TestMonitorRejectsForksAndRollback(t *testing.T) {
 				t.Fatal(err)
 			}
 			active.Store(wrong)
-			w, err = Open(cfg, emit)
-			if err != nil {
-				t.Fatal(err)
-			}
+			closeMonitor(t, w)
+			w = openMonitor(t, cfg, emit)
 			accepted := w.head
 			err = w.Poll(t.Context())
 			if !errors.Is(err, ErrInconsistent) {
@@ -356,10 +386,8 @@ func TestMonitorRejectsForksAndRollback(t *testing.T) {
 
 			// An honest view is refused too, until the evidence is moved away.
 			active.Store(log)
-			w, err = Open(cfg, emit)
-			if err != nil {
-				t.Fatal(err)
-			}
+			closeMonitor(t, w)
+			w = openMonitor(t, cfg, emit)
 			if err := w.Poll(t.Context()); !errors.Is(err, ErrInconsistent) || !strings.Contains(err.Error(), evidencePath) {
 				t.Fatalf("unresolved conflict was passed over: %v", err)
 			}
@@ -411,10 +439,7 @@ func TestMonitorAuthenticatesEntryBeforeDelivery(t *testing.T) {
 		delivered++
 		return nil
 	}
-	w, err := Open(cfg, emit)
-	if err != nil {
-		t.Fatal(err)
-	}
+	w := openMonitor(t, cfg, emit)
 	if err := w.Poll(t.Context()); !errors.Is(err, ErrInconsistent) {
 		t.Fatalf("invalid inclusion accepted: %v", err)
 	}
@@ -422,10 +447,8 @@ func TestMonitorAuthenticatesEntryBeforeDelivery(t *testing.T) {
 	if err := w.Poll(t.Context()); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("expected retryable delivery failure: %v", err)
 	}
-	w, err = Open(cfg, emit)
-	if err != nil {
-		t.Fatal(err)
-	}
+	closeMonitor(t, w)
+	w = openMonitor(t, cfg, emit)
 	failDelivery = false
 	if err := w.Poll(t.Context()); err != nil || delivered != 1 {
 		t.Fatalf("did not re-deliver unacknowledged event: %d %v", delivered, err)
@@ -458,11 +481,11 @@ func TestWebhookUsesStableIdentityAndRejectsRedirects(t *testing.T) {
 		t.Fatal(err)
 	}
 	event := Event{Origin: testOrigin, Index: 3, Entry: tlog.Entry{Type: tlog.KeyAdd, OrgID: "alpha", KeyID: key}}
-	if err := hook(t.Context(), event); !errors.Is(err, ErrDelivery) || errors.Is(err, ErrUnavailable) ||
+	if err := hook.Event(t.Context(), event); !errors.Is(err, ErrDelivery) || errors.Is(err, ErrUnavailable) ||
 		!strings.Contains(err.Error(), "leaf 3") || strings.Contains(err.Error(), "hidden") {
 		t.Fatalf("wrong webhook error: %v", err)
 	}
-	err = hook(t.Context(), event)
+	err = hook.Event(t.Context(), event)
 	mu.Lock()
 	retried := len(ids) == 2 && ids[0] != "" && ids[0] == ids[1]
 	mu.Unlock()
@@ -477,7 +500,7 @@ func TestWebhookUsesStableIdentityAndRejectsRedirects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = hook(t.Context(), event)
+	err = hook.Event(t.Context(), event)
 	mu.Lock()
 	redirected := len(ids) != 2
 	mu.Unlock()
@@ -505,11 +528,8 @@ func TestMonitorAcceptsMaximumOpaqueCheckpointExtras(t *testing.T) {
 	}
 	server := httptest.NewServer(publicLog(func() *store.SQLite { return log }, public, nil))
 	defer server.Close()
-	m, err := Open(Config{Server: server.URL, OrgID: "alpha", LogPublicKey: public, StatePath: filepath.Join(t.TempDir(), "state.json")},
+	m := openMonitor(t, Config{Server: server.URL, OrgID: "alpha", LogPublicKey: public, StatePath: filepath.Join(t.TempDir(), "state.json")},
 		func(context.Context, Event) error { return errors.New("unexpected event") })
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := m.Poll(t.Context()); err != nil {
 		t.Fatalf("monitor rejected a checkpoint with valid-sized opaque extras: %v", err)
 	}
@@ -564,7 +584,7 @@ func TestMonitorReportsRelatedRegistrations(t *testing.T) {
 		{"ID with another domain", "alpha", []string{"second.test"}, "unrelated.test", false, []int64{0, 2}, true, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			log, _ := openTestLog(t)
+			log := &memLog{} // The store refuses a second organisation for a domain.
 			private, public := logKeys(t)
 			steps := []func(store.Writer) error{registerDomains("alpha", "example.test"), registerDomains("other", test.other)}
 			if test.otherFirst {
@@ -573,24 +593,21 @@ func TestMonitorReportsRelatedRegistrations(t *testing.T) {
 			for _, step := range append(steps, addTestKey("alpha"), addTestKey("other")) {
 				publish(t, log, private, baseTime, step)
 			}
-			server := httptest.NewServer(publicLog(func() *store.SQLite { return log }, public, nil))
+			server := httptest.NewServer(publicLog(func() *memLog { return log }, public, nil))
 			defer server.Close()
 			var got []int64
-			m, err := Open(Config{Server: server.URL, OrgID: test.orgID, Domains: test.domains, LogPublicKey: public,
+			m := openMonitor(t, Config{Server: server.URL, OrgID: test.orgID, Domains: test.domains, LogPublicKey: public,
 				StatePath: filepath.Join(t.TempDir(), "state.json")}, func(_ context.Context, event Event) error {
 				got = append(got, event.Index)
 				return nil
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
 			for range 2 {
 				if err := m.Poll(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if !slices.Equal(got, test.want) || m.Conflict() != test.conflict || !m.Found() || len(m.state.Orgs) != test.organisations {
-				t.Fatalf("events %v, conflict %t, state %+v", got, m.Conflict(), m.state)
+			if !slices.Equal(got, test.want) || m.Flagged() != test.conflict || !m.Found() || len(m.state.Orgs) != test.organisations {
+				t.Fatalf("events %v, conflict %t, state %+v", got, m.Flagged(), m.state)
 			}
 		})
 	}
@@ -603,7 +620,7 @@ func TestMonitorRepeatsFailedRegistrationDelivery(t *testing.T) {
 	server := httptest.NewServer(publicLog(func() *store.SQLite { return log }, public, nil))
 	defer server.Close()
 	attempts := 0
-	m, err := Open(Config{Server: server.URL, Domains: []string{"example.test"}, LogPublicKey: public,
+	m := openMonitor(t, Config{Server: server.URL, Domains: []string{"example.test"}, LogPublicKey: public,
 		StatePath: filepath.Join(t.TempDir(), "state.json")}, func(context.Context, Event) error {
 		attempts++
 		if attempts == 1 {
@@ -611,9 +628,6 @@ func TestMonitorRepeatsFailedRegistrationDelivery(t *testing.T) {
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := m.Poll(t.Context()); !errors.Is(err, ErrDelivery) {
 		t.Fatal(err)
 	}
@@ -665,13 +679,10 @@ func TestMonitorConvertsVersion1State(t *testing.T) {
 				t.Fatal(err)
 			}
 			var got []int64
-			m, err := Open(cfg, func(_ context.Context, event Event) error {
+			m := openMonitor(t, cfg, func(_ context.Context, event Event) error {
 				got = append(got, event.Index)
 				return nil
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
 			if m.state.Checkpoint != checkpoint {
 				t.Fatal("the saved checkpoint was dropped")
 			}
@@ -682,9 +693,8 @@ func TestMonitorConvertsVersion1State(t *testing.T) {
 			if !slices.Equal(got, test.want) || m.state.Version != stateVersion || m.state.Cursor != 3 {
 				t.Fatalf("events %v, state %+v", got, m.state)
 			}
-			if m, err = Open(cfg, func(context.Context, Event) error { return errors.New("unexpected event") }); err != nil {
-				t.Fatal(err)
-			}
+			closeMonitor(t, m)
+			m = openMonitor(t, cfg, func(context.Context, Event) error { return errors.New("unexpected event") })
 			if err := m.Poll(t.Context()); err != nil {
 				t.Fatalf("converted state did not resume: %v", err)
 			}
@@ -718,12 +728,9 @@ func TestMonitorSeparatesUnusableAnswersFromInconsistency(t *testing.T) {
 					return true
 				}))
 			defer server.Close()
-			m, err := Open(Config{Server: server.URL, OrgID: "alpha", LogPublicKey: public, StatePath: filepath.Join(t.TempDir(), "state.json")},
+			m := openMonitor(t, Config{Server: server.URL, OrgID: "alpha", LogPublicKey: public, StatePath: filepath.Join(t.TempDir(), "state.json")},
 				func(context.Context, Event) error { return nil })
-			if err != nil {
-				t.Fatal(err)
-			}
-			err = m.Poll(t.Context())
+			err := m.Poll(t.Context())
 			if !errors.Is(err, ErrCheck) || errors.Is(err, ErrInconsistent) || errors.Is(err, ErrUnavailable) ||
 				!strings.Contains(err.Error(), test.want) || !strings.Contains(err.Error(), test.path) {
 				t.Fatalf("wrong error: %v", err)
@@ -747,16 +754,14 @@ func TestMonitorReadsLargestRegistration(t *testing.T) {
 	defer server.Close()
 	cfg := Config{Server: server.URL, OrgID: org, LogPublicKey: public, StatePath: filepath.Join(t.TempDir(), "state.json")}
 	for range 2 { // The state that holds these domains must load again.
-		m, err := Open(cfg, func(context.Context, Event) error { return errors.New("unexpected event") })
-		if err != nil {
-			t.Fatal(err)
-		}
+		m := openMonitor(t, cfg, func(context.Context, Event) error { return errors.New("unexpected event") })
 		if err := m.Poll(t.Context()); err != nil {
 			t.Fatalf("monitor rejected a valid registration: %v", err)
 		}
 		if len(m.state.Domains) != len(domains) {
 			t.Fatal("domains were not taken from the registration")
 		}
+		closeMonitor(t, m)
 	}
 }
 
@@ -793,15 +798,12 @@ func TestMonitorReportsWithheldConsistencyProof(t *testing.T) {
 			}))
 			defer server.Close()
 			cfg := Config{Server: server.URL, OrgID: "alpha", LogPublicKey: public, StatePath: filepath.Join(t.TempDir(), "state.json")}
-			m, err := Open(cfg, func(context.Context, Event) error { return nil })
-			if err != nil {
-				t.Fatal(err)
-			}
+			m := openMonitor(t, cfg, func(context.Context, Event) error { return nil })
 			if err := m.Poll(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			active.Store(forged)
-			err = m.Poll(t.Context())
+			err := m.Poll(t.Context())
 			if !errors.Is(err, ErrInconsistent) || !strings.Contains(err.Error(), "scopex") {
 				t.Fatalf("a withheld proof is not reported as inconsistent: %v", err)
 			}

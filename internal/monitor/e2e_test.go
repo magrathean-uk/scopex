@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/magrathean-uk/scopex/internal/bundle"
+	"github.com/magrathean-uk/scopex/internal/evidence"
 	"github.com/magrathean-uk/scopex/internal/store"
 )
 
@@ -94,6 +94,16 @@ func startWitness(t *testing.T, witness, seed, state, public string) string {
 	return ""
 }
 
+func attestation(tag []byte, payload []byte) []byte {
+	out := append([]byte{0}, tag...)
+	out = binary.AppendUvarint(out, uint64(len(payload)))
+	return append(out, payload...)
+}
+
+func bitcoinAttestation(height uint32) []byte {
+	return attestation([]byte{0x05, 0x88, 0x96, 0x0d, 0x73, 0xd7, 0x19, 0x01}, binary.AppendUvarint(nil, uint64(height)))
+}
+
 func fakeTimestampHTTP(t *testing.T, checkpoint []byte, height uint32, dir string) (base, headerPath string) {
 	t.Helper()
 	digest := sha256.Sum256(checkpoint)
@@ -108,11 +118,6 @@ func fakeTimestampHTTP(t *testing.T, checkpoint []byte, height uint32, dir strin
 	if err := os.WriteFile(headerPath, []byte(hex.EncodeToString(header)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	attestation := func(tag []byte, payload []byte) []byte {
-		out := append([]byte{0}, tag...)
-		out = binary.AppendUvarint(out, uint64(len(payload)))
-		return append(out, payload...)
-	}
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
@@ -126,7 +131,9 @@ func fakeTimestampHTTP(t *testing.T, checkpoint []byte, height uint32, dir strin
 			pending = append(pending, server.URL...)
 			w.Write(attestation([]byte{0x83, 0xdf, 0xe3, 0x0d, 0x2e, 0xf9, 0x0c, 0x8e}, pending))
 		case "/timestamp/" + hex.EncodeToString(digest[:]):
-			w.Write(attestation([]byte{0x05, 0x88, 0x96, 0x0d, 0x73, 0xd7, 0x19, 0x01}, binary.AppendUvarint(nil, uint64(height))))
+			w.Write(bitcoinAttestation(height))
+		case "/blocks/tip/height":
+			fmt.Fprintln(w, height+100)
 		case fmt.Sprintf("/block-height/%d", height):
 			fmt.Fprintln(w, identifier)
 		case "/block/" + identifier + "/header":
@@ -160,9 +167,9 @@ func TestAnchorE2E(t *testing.T) {
 	runScopex(t, scopex, 0, cosign...)
 
 	watch := []string{"monitor", "follow", "--server", api.URL, "--domain", "alpha.example.test",
-		"--log-public-key", public, "--once", "--state", filepath.Join(dir, "monitor.json")}
+		"--log-public-key", public, "--witness-key", witnessKey, "--once", "--state", filepath.Join(dir, "monitor.json")}
 	out, status := runCommand(t, scopex, 0, watch...)
-	if !strings.Contains(out, "0 org.register alpha alpha.example.test -\n") || !strings.Contains(out, "key.add alpha signer") || strings.Count(out, "\n") != 2 {
+	if !strings.Contains(out, "0 org.register alpha alpha.example.test - "+baseTime.Format(time.RFC3339)+"\n") || !strings.Contains(out, "key.add alpha signer") || strings.Count(out, "\n") != 2 {
 		t.Fatalf("initial monitor output: %q", out)
 	}
 	if !strings.Contains(status, "on trust") || !strings.Contains(status, "verified size 4") || !strings.Contains(status, "organisation alpha") {
@@ -170,7 +177,8 @@ func TestAnchorE2E(t *testing.T) {
 	}
 	unknown := []string{"monitor", "follow", "--server", api.URL, "--domain", "absent.example.test",
 		"--log-public-key", public, "--once", "--state", filepath.Join(dir, "unknown.json")}
-	if out, status := runCommand(t, scopex, 3, unknown...); out != "" || !strings.Contains(status, "no registration found for this selector") {
+	if out, status := runCommand(t, scopex, 3, unknown...); out != "" || !strings.Contains(status, "no registration found for this selector") ||
+		!strings.Contains(status, "witnesses are not checked") {
 		t.Fatalf("monitor without a match: %q %q", out, status)
 	}
 	g := issueTestGrant(t, log, private, key, signer)
@@ -179,25 +187,41 @@ func TestAnchorE2E(t *testing.T) {
 	rollbackSignature := append(slices.Clone(cosign), "--size", "4")
 	runScopex(t, scopex, 2, rollbackSignature...)
 
-	var latest store.Checkpoint
-	if err := log.View(t.Context(), func(r store.Reader) error {
-		var err error
-		latest, err = r.LatestCheckpoint()
-		return err
-	}); err != nil {
-		t.Fatal(err)
+	latestCheckpoint := func() (latest store.Checkpoint) {
+		if err := log.View(t.Context(), func(r store.Reader) error {
+			var err error
+			latest, err = r.LatestCheckpoint()
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return latest
 	}
+	latest := latestCheckpoint()
 	const height = 102030
 	timestampURL, headerPath := fakeTimestampHTTP(t, latest.Signed, height, dir)
 	stamp := []string{"anchor", "timestamp", "--json", "--db", db, "--calendar", timestampURL, "--explorer", timestampURL}
 	if out := runScopex(t, scopex, 0, stamp...); !strings.Contains(out, `"status":"pending"`) {
 		t.Fatalf("initial timestamp was not pending: %q", out)
 	}
-	if out := runScopex(t, scopex, 0, stamp...); !strings.Contains(out, `"status":"confirmed"`) {
-		t.Fatalf("stored timestamp was not confirmed: %q", out)
+	// The block of the fake explorer cost no work, so its proof is not stored.
+	if out := runScopex(t, scopex, 2, stamp...); !strings.Contains(out, "proof of work") {
+		t.Fatalf("an invented block was not refused: %q", out)
+	}
+	// No test can mine a block. Store the proof that a real one would lead to.
+	latest = latestCheckpoint()
+	digest := sha256.Sum256(latest.Signed)
+	pending := latest.Extras.TimestampProof
+	start := bytes.Index(pending, digest[:])
+	if start < 0 {
+		t.Fatal("no pending proof was stored")
+	}
+	latest.Extras.TimestampProof = append(pending[:start+len(digest):start+len(digest)], bitcoinAttestation(height)...)
+	if err := log.Update(t.Context(), func(w store.Writer) error { return w.SaveCheckpoint(latest.Signed, latest.Extras) }); err != nil {
+		t.Fatal(err)
 	}
 
-	b, err := bundle.Build(t.Context(), log, g.GrantID)
+	b, err := evidence.Build(t.Context(), log, g.GrantID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +251,7 @@ func TestAnchorE2E(t *testing.T) {
 	for _, block := range []struct {
 		offset time.Duration
 		want   int
-	}{{30 * time.Minute, 0}, {3 * time.Hour, 2}, {-3 * time.Hour, 2}} {
+	}{{30 * time.Minute, 0}, {3 * time.Hour, 1}, {-3 * time.Hour, 1}} {
 		raw, err := hex.DecodeString(string(header))
 		if err != nil {
 			t.Fatal(err)
