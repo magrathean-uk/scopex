@@ -8,8 +8,8 @@
 //     context, and the plain build (go test) fails an input whose first extract takes over 5 s regardless
 //     (a slow-input finding, see slowcap_plain.go). The libFuzzer build has no such wall-clock cap, only
 //     libFuzzer's own -timeout (slowcap_fuzzbuild.go: instrumented and pinned it is 20-60x slower).
-//     A stage that merely runs out of its context is not a finding: the instrumented fuzz binary is 10 to 30 times slower than the product and a loaded node
-//     stretches it further, so a deadline says nothing about the input (AIRR segment 1, KNOWN-CRASHES #16);
+//     A stage that merely runs out of its context is not a finding: the instrumented fuzz binary is 10 to 30 times slower than the product and a loaded machine
+//     stretches it further, so a deadline says nothing about the input;
 //   - no network, no file writes, no state kept between inputs (the oracle's pinned log key and
 //     signed-grant universe are read-only).
 package harness

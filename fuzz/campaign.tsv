@@ -1,6 +1,6 @@
 # target	workers	max_len	timeout_s	rss_mb
-# Second column is the harness weight of PLAN-CAMPAIGN.md 3.5 (3 security-relevant oracle, 2 reachable but simpler),
-# not a core count: the AIRR kit splits the project's cores by it.
+# Second column is the harness weight (3 security-relevant oracle, 2 reachable but simpler),
+# not a core count: split the available cores by it.
 bundle_decode_verify	3	65536	10	2048
 pdfcarrier_extract	3	262144	10	2048
 extract	2	262144	10	2048

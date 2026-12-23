@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build every scopex libFuzzer target from the repository checkout (the directory above fuzz/).
-# Works on hostman (linux/amd64) and in the AIRR image (linux/arm64): Go, clang and, once, network
-# access for the module cache (the Containerfile pre-fills it, so the AIRR build needs none).
+# Works on linux/amd64 and linux/arm64. Needs Go, clang and, once, network access for the module
+# cache (the Containerfile pre-fills it, so a build in that image needs none).
 #
 #   bash fuzz/hostman-build.sh                         # FZ=/work/fuzz-scopex by default
 #   FZ=/path bash fuzz/hostman-build.sh [target...]

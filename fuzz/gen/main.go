@@ -2,7 +2,7 @@
 // bundles (fuzz/oracle/universe) and the seed corpora (fuzz/seeds). Everything
 // is synthetic and deterministic: fixed throwaway keys, fixed times.
 //
-//	go run ./fuzz/gen            (from the repository root)
+//	(cd fuzz && go run ./gen ..)            (from the repository root)
 package main
 
 import (
