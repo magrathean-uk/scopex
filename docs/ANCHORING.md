@@ -48,7 +48,7 @@ scopex anchor witness --db scopex.sqlite --require 2 \
   --witness "https://witness-two.example.test/=$(cat witness-two.pub)"
 ```
 
-A witness that fails is reported on standard error by its position in the list, also when the others meet the quorum. `the witness has already seen a larger tree` means that this witness cosigned a larger tree of the log than the one you submitted. If your log has no checkpoint that large, its database was rolled back: stop the log and find out why. `scopexd` signs nothing more when a configured witness reports this. [OPERATIONS.md](OPERATIONS.md) says how to restore the log, and what to do if you cannot.
+A witness that fails is reported on standard error by its position in the list, also when the others meet the quorum. `the witness has already seen a larger tree` means that this witness cosigned a larger tree of the log than the one you submitted. If your log has no checkpoint that large, its database was rolled back: stop the log and find out why. `scopexd` signs nothing more when a configured witness proves this with its newest checkpoint. [OPERATIONS.md](OPERATIONS.md) says how to restore the log, and what to do if you cannot.
 
 The threshold counts distinct configured witness identities and key material. With `W` configured witnesses and at most `F` dishonest, choosing `N` so that `2N - W > F` gives any two accepted quorums at least one honest witness in common.
 

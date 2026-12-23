@@ -2,7 +2,7 @@
 
 For the operator of a `scopexd` server. [API.md](API.md) describes how to run it. Stop scopexd before you change its database, make a backup first, and never edit the tables of the public log (`leaves`, `hashes`, `checkpoints`, `organisations`, `organisation_domains`, `signer_keys`, `grants`): the service would refuse to start, or witnesses and monitors would report a forged log.
 
-`scopex log audit --db FILE --log-key FILE` compares the whole database with its newest signed checkpoint. It changes nothing and can run while scopexd does. Run it after a restore and on a schedule. It prints `valid` with exit status 0, or `invalid` with exit status 1 and the reason on standard error. Exit status 2 means that the audit could not run.
+`scopex log audit --db FILE --log-key FILE` compares the whole database with its newest signed checkpoint. It changes nothing and can run while scopexd does. Run it after a restore and on a schedule. It prints `valid` with exit status 0, or `invalid` with exit status 1 and the reason on standard error. Exit status 2 means that the audit could not run. It checks every entry, tree hash, saved checkpoint and table row of the log. It does not notice identity evidence or older checkpoints that were deleted, and it does not check witness cosignatures, timestamps, or the accounts, drafts and settings of scopexd.
 
 The examples use the paths of the systemd unit in `deploy/`: the database is `/var/lib/scopexd/scopexd.sqlite` and the log key `/etc/scopexd/log.key`. Run them as root or as the user of scopexd. The container image holds no `sqlite3`, so run the commands on the host, on the volume.
 
@@ -67,7 +67,7 @@ cp -p "$state/scopexd.sqlite.head" /path/to/another/machine/
    DELETE FROM server_tokens;
    ```
 
-7. Start scopexd without `-init-log`. Look for `the stored log matches its signed head` in its log and for `{"ok":true}` from `GET /readyz`.
+7. Start scopexd without `-init-log`. Look for `the stored log matches its signed head` in its log and for `{"ok":true}` from `GET /readyz`. With witnesses configured, `/readyz` answers `503` until each has answered, for at most 20 seconds.
 
 ### Compare the restored head
 
@@ -101,6 +101,8 @@ scopex log verify-consistency --old known.note --new restored.note --proof proof
 |---|---|
 | `the stored log is older than the last recorded head, or is another log: it has 3 entries and 4 were published; restore the newest database` | The `.head` file is newer than the database. scopexd does not start, and `scopex log audit` prints `invalid`. |
 | `a witness has cosigned a larger tree than this log has: nothing is signed any more` | The `.head` file did not help, but a witness remembers more. scopexd runs, `/readyz` answers `503`, and requests that need a signature get `503 log_behind_witness`. |
+| `a witness has cosigned another history of this log: nothing is signed any more` | scopexd was started on an older copy and added entries before the witness answered. The log's key has signed two histories. `/readyz` and the requests answer as above. Stop scopexd, keep the database, and go on with the next section. |
+| `not every witness has answered since the start: signing begins all the same` | A witness did not answer within 20 seconds. After a restore, stop scopexd until the witness answers. |
 | `the stored log does not match its newest signed checkpoint` | The database was changed or damaged. This is not an old copy. Run the audit and find the cause. |
 
 Do not remove the `.head` file or the witness to get past the first two. Look for a newer copy. If there is none, the log has ended.

@@ -76,7 +76,7 @@ This needs approval first (see below). Then, in this order:
 2. Raise the version: `grant.Version`, `bundle.Version`, `verify.VerdictVersion` or `verify.RevocationStatusVersion`. Log entries have no version field, so settle in the approval how readers tell old from new. The grant decoder reads versions 1 and 2, the bundle decoder exactly one: keep the old ones readable, or grants already issued stop verifying.
 3. Rewrite the golden files with `SCOPEX_UPDATE_GOLDEN=1 go test ./internal/verify`, and check that their diff shows only the intended change.
 4. Bring `fuzz/gen` into line. It must produce the same bundle as `testdata/golden/bundle.json`.
-5. Inside `fuzz/`, run `go run ./gen ..`. It replaces `fuzz/oracle/universe/` and `fuzz/seeds/`.
+5. Inside `fuzz/`, run `go run ./gen ..`. It replaces `fuzz/oracle/universe/`, `fuzz/dishonest/` and `fuzz/seeds/`.
 6. Replay the fuzz module with the command above. Its oracle panics if a bundle in the universe no longer authenticates.
 7. Update `docs/WIRE.md`. `go test ./internal/verify -run WireDocument` compares its status and reason tables with the code.
 

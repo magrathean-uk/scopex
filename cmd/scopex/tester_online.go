@@ -60,7 +60,7 @@ var (
 	knownCodes = []string{"busy", "conflict", "csrf", "expected_json", "forbidden", "internal_error", "invalid_draft", "invalid_json",
 		"invalid_request", "invalid_url", "key_proof_invalid", "log_behind_witness", "log_damaged", "method_not_allowed", "not_found",
 		"not_ready", "quota_exceeded", "rate_limited", "request_key_reused", "request_timeout", "request_too_large",
-		"tester_token_required", "unexpected_body"}
+		"tester_token_required", "unexpected_body", "waiting_for_witnesses"}
 	knownFields = []string{"v", "org_id", "tester_id", "request_key", "log_origin", "org_domains", "tester.name", "tester.public_key",
 		"targets", "exclusions", "not_before", "not_after", "activities", "constraints.flags", "constraints.business_hours",
 		"constraints.business_hours.timezone", "constraints.business_hours.start", "constraints.business_hours.end", "contact", "notes"}
