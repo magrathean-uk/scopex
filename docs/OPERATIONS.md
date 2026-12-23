@@ -31,7 +31,7 @@ UPDATE server_members SET blocked=0 WHERE org='<org id>' AND principal='<princip
 
 ## A tester has lost control of an account
 
-Stop scopexd and delete the account's tokens. The tester signs up again with the same key.
+The tester signs up again with the same key. That gives back the same account and ends all its earlier tokens. If the private key itself is lost or stolen, ask each organisation to remove the key from its allow-list, and let the tester sign up with a new key. To end the tokens yourself, stop scopexd and run:
 
 ```sql
 DELETE FROM server_tokens WHERE tester='<tester id>';
