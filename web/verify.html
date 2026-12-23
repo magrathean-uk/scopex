@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Check a Scopex letter or bundle</title>
+  <script src="/ceremony.js" defer></script>
+  <script src="/verify.js" defer></script>
+  <link rel="stylesheet" href="/passkeys.css">
+</head>
+<body>
+  <main id="verification">
+    <h1>Check a Scopex letter or bundle</h1>
+    <p>Choose the PDF letter or the bundle file (JSON), and say what is being tested. The server checks the signed data inside the file. Anyone can change the visible text of a PDF, so rely only on the answer on this page.</p>
+    <p>This page sends the file to this server, which keeps the log and gives the answer. It can check only grants that were issued here. For a check that does not trust this server, use <code>scopex pdf verify</code> or <code>scopex bundle verify</code> with a log key that you got from another source.</p>
+    <label for="file">PDF letter or bundle file</label>
+    <input id="file" type="file" accept=".pdf,.json,application/pdf,application/json">
+    <label for="target">Target: a host name, an IP address or a URL</label>
+    <input id="target" autocomplete="off" autocapitalize="none" spellcheck="false">
+    <label for="activity">Activity</label>
+    <select id="activity">
+      <option value="">Do not check an activity</option>
+      <option value="recon">Reconnaissance</option>
+      <option value="vuln-scan">Vulnerability scanning</option>
+      <option value="exploit">Exploitation</option>
+      <option value="social-engineering">Social engineering</option>
+      <option value="physical">Physical testing</option>
+      <option value="dos">Denial of service</option>
+      <option value="credential-attacks">Credential attacks</option>
+      <option value="post-exploitation">Post-exploitation</option>
+    </select>
+    <div class="actions"><button id="check" disabled>Check</button></div>
+    <p id="check-status" role="status"></p>
+    <section id="result" aria-labelledby="result-heading" hidden>
+      <h2 id="result-heading">Result</h2>
+      <p><strong id="verdict"></strong></p>
+      <h3>What was asked</h3>
+      <ul id="asked"></ul>
+      <h3>Reasons</h3>
+      <ul id="reasons"></ul>
+      <div id="signed-box" hidden>
+        <h3>What the grant says</h3>
+        <ul id="signed"></ul>
+      </div>
+      <div id="unchecked-box" hidden>
+        <h3>Free text of the grant, not checked</h3>
+        <p>The tester chose the name. The contact and notes were written by whoever made the draft. Nobody has checked this text, and nothing in it changes the result.</p>
+        <ul id="unchecked"></ul>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

@@ -12,6 +12,7 @@ func (s *Server) browserRoutes() {
 		"/passkeys": "passkeys.html", "/passkeys.css": "passkeys.css",
 		"/ceremony.js":    "ceremony.js",
 		"/login/register": "register.html", "/register.js": "register.js",
+		"/verify": "verify.html", "/verify.js": "verify.js",
 	} {
 		s.mux.HandleFunc("GET "+route, func(w http.ResponseWriter, r *http.Request) {
 			data, err := web.Assets.ReadFile(name)
@@ -21,7 +22,7 @@ func (s *Server) browserRoutes() {
 			}
 			contentType := "text/html; charset=utf-8"
 			switch name {
-			case "ceremony.js", "register.js":
+			case "ceremony.js", "register.js", "verify.js":
 				contentType = "text/javascript; charset=utf-8"
 			case "passkeys.css":
 				contentType = "text/css; charset=utf-8"
