@@ -1,6 +1,7 @@
 // Command gen writes the fuzz harness inputs: the universe of validly signed
-// bundles (fuzz/oracle/universe) and the seed corpora (fuzz/seeds). Everything
-// is synthetic and deterministic: fixed throwaway keys, fixed times.
+// bundles (fuzz/oracle/universe), bundles from a dishonest log (fuzz/dishonest)
+// and the seed corpora (fuzz/seeds). Everything is synthetic and deterministic:
+// fixed throwaway keys, fixed times.
 //
 //	(cd fuzz && go run ./gen ..)            (from the repository root)
 package main
@@ -13,6 +14,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -88,13 +90,17 @@ func passkeyCOSE() []byte {
 }
 
 // passkeyAssertion does what a browser and an authenticator do for a grant.
-func passkeyAssertion(keyID string, site sig.WebAuthnPolicy, digest canon.Digest) (sig.Envelope, error) {
+// Each change edits the client data and the flags before the passkey signs them.
+func passkeyAssertion(keyID string, site sig.WebAuthnPolicy, digest canon.Digest, changes ...func(client []byte, flags *byte) []byte) (sig.Envelope, error) {
 	challenge := sig.PurposeGrant.Challenge(digest)
 	client := fmt.Appendf(nil, `{"type":"webauthn.get","challenge":"%s","origin":"%s","crossOrigin":false}`,
 		base64.RawURLEncoding.EncodeToString(challenge[:]), site.Origins[0])
 	flags := byte(0x01) // user present
 	if site.RequireUserVerification {
 		flags |= 0x04
+	}
+	for _, change := range changes {
+		client = change(client, &flags)
 	}
 	rp := canon.Sum([]byte(site.RPID))
 	data := append(rp[:], flags, 0, 0, 0, 0)
@@ -132,6 +138,7 @@ func main() {
 	admin := signer{id: "signer-1", key: seedKey(2), assurance: tlog.IDPAdmin, revokeAt: noRevocation}
 	member := signer{id: "signer-2", key: seedKey(5), assurance: tlog.IDPMember, revokeAt: noRevocation}
 	revokedMember := signer{id: "signer-1", key: seedKey(2), assurance: tlog.IDPMember, revokeAt: 25 * time.Minute}
+	owner := signer{id: "signer-1", key: seedKey(2), assurance: tlog.SignerDomainControl, revokeAt: noRevocation}
 	passkeyAt := func(name string, site sig.WebAuthnPolicy) variant {
 		s := signer{id: "signer-1", assurance: tlog.IDPAdmin, revokeAt: noRevocation, site: site}
 		return variant{name, []signer{s}, false, func(g *grant.Grant) {
@@ -148,6 +155,9 @@ func main() {
 		{"two-signers", []signer{admin, member}, false, func(g *grant.Grant) {
 			g.GrantID = "IIIIIIIIIIIIIIIIIIIIIIIIII"
 			g.Activities = []grant.Activity{grant.Recon, grant.VulnScan}
+		}},
+		{"domain-control", []signer{owner}, false, func(g *grant.Grant) {
+			g.GrantID = "YYYYYYYYYYYYYYYYYYYYYYYYYY"
 		}},
 		{"urls-hours", []signer{admin}, false, func(g *grant.Grant) {
 			g.GrantID = "MMMMMMMMMMMMMMMMMMMMMMMMMM"
@@ -228,6 +238,20 @@ func main() {
 		b.Signatures[0].ClientDataJSON = bytes.Replace(b.Signatures[0].ClientDataJSON, []byte("{"), []byte(`{"other":1,`), 1)
 	})
 	must(err)
+	bundleSeeds["mut-two-signers-second-sig-flipped"], err = tampered(wires["two-signers"], func(b *bundle.Bundle, _ canon.Digest) {
+		b.Signatures[1].Signature[0] ^= 1
+	})
+	must(err)
+	logKey, _, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{4}, 32)), fixture.LogOrigin)
+	must(err)
+	dishonest := map[string][]byte{}
+	for name, change := range dishonestLogs {
+		dishonest[name], err = relogged(wires["two-signers"], logKey, change)
+		must(err)
+	}
+	// These are no seeds. The log key really signed them, so one that a fuzzer makes valid again, by leaving out
+	// a revocation for example, is not the forgery that the oracle would report.
+	writeSeeds(must, filepath.Join(root, "fuzz", "dishonest"), dishonest)
 	// The passkey really signed these, but where the policy does not accept it: a signer lured to another site,
 	// or an authenticator that did not verify its user.
 	for name, change := range map[string]func(*sig.WebAuthnPolicy){
@@ -238,6 +262,24 @@ func main() {
 		site := fixture.WebAuthn
 		change(&site)
 		bundleSeeds[name] = build(passkeyAt(name, site))
+	}
+	// It signed these at the right site, but not as an assertion that a present user made there.
+	inClient := func(old, new string) func([]byte, *byte) []byte {
+		return func(client []byte, _ *byte) []byte { return bytes.Replace(client, []byte(old), []byte(new), 1) }
+	}
+	for name, change := range map[string]func([]byte, *byte) []byte{
+		"passkey-registration": inClient("webauthn.get", "webauthn.create"),
+		"passkey-cross-origin": inClient(`"crossOrigin":false`, `"crossOrigin":true`),
+		"passkey-top-origin":   inClient(`"crossOrigin":false`, `"crossOrigin":false,"topOrigin":"https://scopex.other.test"`),
+		"passkey-absent-user":  func(client []byte, flags *byte) []byte { *flags &^= 0x01; return client },
+		// Backed up, although the passkey says that it cannot be.
+		"passkey-backup-state": func(client []byte, flags *byte) []byte { *flags |= 0x10; return client },
+	} {
+		var signErr error
+		bundleSeeds[name], err = tampered(wires["passkey"], func(b *bundle.Bundle, digest canon.Digest) {
+			b.Signatures[0], signErr = passkeyAssertion("signer-1", fixture.WebAuthn, digest, change)
+		})
+		must(errors.Join(signErr, err))
 	}
 	bundleSeeds["empty-object"] = []byte(`{}`)
 	bundleSeeds["version-only"] = []byte(`{"v":1}`)
@@ -251,6 +293,7 @@ func main() {
 		"domain-excluded":         {"*.example.test", "excluded.example.test", "EXCLUDED.example.test."},
 		"domain-deeper":           {"*.example.test", "excluded.example.test", "a.b.example.test"},
 		"domain-unicode":          {"*.example.test", "bücher.example.test", "https://BÜCHER.example.test/"},
+		"domain-public-suffix":    {"*.co.uk", "excluded.example.test", "example.co.uk"},
 		"path-allowed":            {"https://app.example.test/api", "https://app.example.test/api/admin", "https://app.example.test/api/v1"},
 		"path-sibling":            {"https://app.example.test/api", "https://app.example.test/api/admin", "https://app.example.test/api/administrator"},
 		"path-outside":            {"https://app.example.test/api", "https://app.example.test/api/admin", "https://app.example.test/apis"},

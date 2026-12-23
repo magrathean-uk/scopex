@@ -9,6 +9,7 @@ import (
 	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/grant"
+	"github.com/magrathean-uk/scopex/internal/sig"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
@@ -145,6 +146,36 @@ func TestAlteredEvidenceIsDetected(t *testing.T) {
 				t.Errorf("harmless change was flagged: %v", err)
 			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
 				t.Errorf("got %v, want an error with %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// A genuine bundle is still refused outside its window or hours, and under a policy that names no passkey site.
+func TestGenuineBundleIsRefused(t *testing.T) {
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		name, bundle string
+		at           time.Duration
+		change       func(*verify.Policy)
+		status       verify.Status
+		reason       verify.Reason
+	}{
+		{"before the window", "golden", -2 * time.Minute, nil, verify.NotYetValid, verify.WindowNotStarted},
+		{"at the end of the window", "golden", 7 * day, nil, verify.Expired, verify.WindowEnded},
+		{"before the hours", "urls-hours", 21*time.Hour - time.Second, nil, verify.NotYetValid, verify.OutsideBusinessHours},
+		{"after the hours", "urls-hours", 5*time.Hour + 30*time.Minute, nil, verify.NotYetValid, verify.OutsideBusinessHours},
+		{"no passkey policy", "passkey", 0, func(p *verify.Policy) { p.WebAuthn = sig.WebAuthnPolicy{} }, verify.Unverifiable, verify.PolicyInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := genuine(t, tc.bundle)
+			policy := policy
+			if tc.change != nil {
+				tc.change(&policy)
+			}
+			v := verify.Verify(t.Context(), b, Targets[0], FixtureTime.Add(tc.at), policy, nil)
+			if v.Status != tc.status || !slices.Contains(v.Reasons, tc.reason) {
+				t.Errorf("got %s %v, want %s with %s", v.Status, v.Reasons, tc.status, tc.reason)
 			}
 		})
 	}

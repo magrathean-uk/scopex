@@ -27,6 +27,7 @@ import (
 	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/sig"
+	"github.com/magrathean-uk/scopex/internal/tlog"
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
@@ -65,6 +66,7 @@ var expected = map[string][len(Targets)]verify.Status{
 	"golden.json":               {yes, yes, yes, yes, no, no, yes, no, no, no, no},
 	"member-revoked-after.json": {yes, yes, yes, yes, no, no, yes, no, no, no, no},
 	"two-signers.json":          {yes, yes, yes, yes, no, no, yes, no, no, no, no},
+	"domain-control.json":       {yes, yes, yes, yes, no, no, yes, no, no, no, no},
 	"urls-hours.json":           {no, yes, no, no, no, no, no, no, yes, no, no},
 	"cloud-app.json":            {no, no, no, no, no, yes, no, no, no, yes, yes},
 	"passkey.json":              {yes, yes, no, part, no, no, yes, no, no, no, no},
@@ -190,11 +192,13 @@ func authentic(b bundle.Bundle, v verify.Verdict) (known, error) {
 		return known{}, err
 	}
 
-	// The evidence is genuine from here on, so it says what the verdict may claim. No universe key has the
-	// level domain-control, which the verifier would lower without DNS.
+	// The evidence is genuine from here on, so it says what the verdict may claim.
 	var signers []verify.SignerAssurance
 	for _, key := range b.Keys {
 		signer := verify.SignerAssurance{KeyID: key.Enrolment.Entry.KeyID, Level: key.Enrolment.Entry.Assurance}
+		if signer.Level == tlog.SignerDomainControl {
+			signer.Level = tlog.IDPMember // nobody looked it up in DNS, so it is only a claim of the log's operator
+		}
 		if key.Revocation != nil {
 			signer.RevokedAt = key.Revocation.Entry.RevokedAt
 		}

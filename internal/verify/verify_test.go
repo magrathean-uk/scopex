@@ -334,10 +334,10 @@ func TestKeyRevocationAndMemberAssurance(t *testing.T) {
 	}
 }
 
-// A second signature may not make a grant weaker than the first one alone.
-func TestMemberSignatureBesideAdministrator(t *testing.T) {
-	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
-	second := seededKey(6)
+// withSecondSigner returns the log and bundle of the fixture with a member's key
+// "signer-2" that signed too. The policy asks that log about revocations.
+func withSecondSigner(t *testing.T, f *fixture, second ed25519.PrivateKey) (madeLog, bundle.Bundle) {
+	t.Helper()
 	log := f.log.with()
 	key, issue := log.entries[1], log.entries[2]
 	key.KeyID, key.PublicKey, key.Assurance = "signer-2", second[32:], tlog.IDPMember
@@ -349,8 +349,51 @@ func TestMemberSignatureBesideAdministrator(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.bundle.Signatures = append(slices.Clone(f.bundle.Signatures), signature)
-	b := log.build(t, f)
 	f.policy.RevocationStatus = log.status(t, fixtureTime)
+	return log, log.build(t, *f)
+}
+
+// Whatever holds for the first signer has to hold for the others, or one signer
+// could pass for two.
+func TestEverySignerIsChecked(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		seed   byte
+		change func(*bundle.Bundle)
+		log    func(*madeLog)
+		status Status
+		reason Reason
+	}{
+		{name: "two signers", seed: 6, status: ValidWithWarnings, reason: SignerMemberAssurance},
+		{name: "broken second signature", seed: 6, change: func(b *bundle.Bundle) {
+			b.Signatures[1].Signature[0] ^= 1
+		}, status: Invalid, reason: SignatureInvalid},
+		{name: "one key under two key IDs", seed: 2, status: Invalid, reason: LogBindingInvalid},
+		{name: "second key added after issuance", seed: 6, log: func(l *madeLog) {
+			l.entries[2].AddedAt = l.entries[3].IssuedAt.Add(time.Nanosecond)
+		}, status: Invalid, reason: KeyNotYetEnrolled},
+	} {
+		f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
+		log, b := withSecondSigner(t, &f, seededKey(tc.seed))
+		if tc.log != nil {
+			tc.log(&log)
+			b = log.build(t, f)
+		}
+		if tc.change != nil {
+			tc.change(&b)
+		}
+		f.policy.MinimumSigners = 2
+		v := Verify(t.Context(), b, allowedTarget, fixtureTime, f.policy, nil)
+		if v.Status != tc.status || !hasReason(v, tc.reason) {
+			t.Errorf("%s: got %s %v, want %s %s", tc.name, v.Status, v.Reasons, tc.status, tc.reason)
+		}
+	}
+}
+
+// A second signature may not make a grant weaker than the first one alone.
+func TestMemberSignatureBesideAdministrator(t *testing.T) {
+	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
+	_, b := withSecondSigner(t, &f, seededKey(6))
 	for _, tc := range []struct {
 		minimum int
 		strong  bool

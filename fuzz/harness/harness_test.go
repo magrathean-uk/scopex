@@ -51,6 +51,7 @@ var seedAnswers = map[string]answer{
 	"member-revoked-after": {verify.ValidWithWarnings, verify.KeyRevokedAfterIssuance},
 	"two-signers":          {verify.ValidWithWarnings, verify.RevocationUnchecked},
 	"passkey":              {verify.ValidWithWarnings, verify.RevocationUnchecked},
+	"domain-control":       {verify.ValidWithWarnings, verify.SignerMemberAssurance},
 	"urls-hours":           {verify.TargetNotInScope, verify.TargetUnmatched},
 	"cloud-app":            {verify.TargetNotInScope, verify.TargetUnmatched},
 
@@ -61,6 +62,11 @@ var seedAnswers = map[string]answer{
 	"passkey-other-origin":     {verify.Invalid, verify.SignatureInvalid},
 	"passkey-other-rp":         {verify.Invalid, verify.SignatureInvalid},
 	"passkey-unverified-user":  {verify.Invalid, verify.SignatureInvalid},
+	"passkey-registration":     {verify.Invalid, verify.SignatureInvalid},
+	"passkey-cross-origin":     {verify.Invalid, verify.SignatureInvalid},
+	"passkey-top-origin":       {verify.Invalid, verify.SignatureInvalid},
+	"passkey-absent-user":      {verify.Invalid, verify.SignatureInvalid},
+	"passkey-backup-state":     {verify.Invalid, verify.SignatureInvalid},
 	"mut-passkey-client-data":  {verify.Invalid, verify.SignatureInvalid},
 	"mut-passkey-sign-count":   {verify.Invalid, verify.SignatureInvalid},
 	"mut-passkey-sig-flipped":  {verify.Invalid, verify.SignatureInvalid},
@@ -70,6 +76,7 @@ var seedAnswers = map[string]answer{
 	"mut-member-revoked-after-key-revocation-redated": {verify.Invalid, verify.LogProofInvalid},
 	"mut-member-revoked-after-key-revocation-removed": {verify.ValidWithWarnings, verify.SignerMemberAssurance},
 	"mut-two-signers-assurance-raised":                {verify.Invalid, verify.LogProofInvalid},
+	"mut-two-signers-second-sig-flipped":              {verify.Invalid, verify.SignatureInvalid},
 
 	"mut-activity-added":       {verify.Invalid, verify.SignatureInvalid},
 	"mut-checkpoint-flipped":   {verify.Invalid, verify.CheckpointInvalid},
@@ -114,12 +121,37 @@ var seedAnswers = map[string]answer{
 	"mut-urls-window-widened":       {verify.Invalid, verify.SchemaInvalid},
 }
 
+// dishonestAnswers holds the same for the bundles in dishonest/. Their signatures and proofs are genuine, but the
+// log says something else than the grant, or in another order.
+var dishonestAnswers = map[string]answer{
+	"org-of-another-org":            {verify.Invalid, verify.LogBindingInvalid},
+	"org-without-domain":            {verify.Invalid, verify.LogBindingInvalid},
+	"org-other-evidence":            {verify.Invalid, verify.IdentityEvidenceInvalid},
+	"issue-of-another-org":          {verify.Invalid, verify.LogBindingInvalid},
+	"issue-of-another-grant":        {verify.Invalid, verify.LogBindingInvalid},
+	"issue-at-another-time":         {verify.Invalid, verify.LogBindingInvalid},
+	"issue-by-one-signer":           {verify.Invalid, verify.LogBindingInvalid},
+	"issue-after-checkpoint":        {verify.Invalid, verify.LogBindingInvalid},
+	"key-of-another-org":            {verify.Invalid, verify.LogBindingInvalid},
+	"key-before-org":                {verify.Invalid, verify.LogBindingInvalid},
+	"key-after-issue":               {verify.Invalid, verify.LogBindingInvalid},
+	"key-added-after-issue":         {verify.Invalid, verify.KeyNotYetEnrolled},
+	"key-under-two-ids":             {verify.Invalid, verify.LogBindingInvalid},
+	"key-revoked-before-issue":      {verify.Invalid, verify.KeyRevokedAtIssuance},
+	"key-revoked-at-issue":          {verify.Invalid, verify.KeyRevokedAtIssuance},
+	"key-revoked-before-added":      {verify.Invalid, verify.LogBindingInvalid},
+	"key-revoked-after-checkpoint":  {verify.Invalid, verify.LogBindingInvalid},
+	"key-revocation-of-another-key": {verify.Invalid, verify.LogBindingInvalid},
+	"grant-for-another-log":         {verify.Invalid, verify.LogOriginMismatch},
+}
+
 // scopeAnswers says for every scope seed whether its query is authorised.
 var scopeAnswers = map[string]bool{
 	"domain-allowed":          true,
 	"domain-excluded":         false,
 	"domain-deeper":           false,
 	"domain-unicode":          false,
+	"domain-public-suffix":    false,
 	"path-allowed":            true,
 	"path-sibling":            true,
 	"path-outside":            false,
@@ -136,35 +168,37 @@ var scopeAnswers = map[string]bool{
 }
 
 func TestSeedAnswers(t *testing.T) {
-	checkAnswers(t, "bundle_decode_verify", seedAnswers, func(t *testing.T, data []byte, want answer) {
+	verdict := func(t *testing.T, data []byte, want answer) {
 		v := oracle.Verdict(data)
 		if v.Status != want.status || !slices.Contains(v.Reasons, want.reason) {
 			t.Errorf("got %s %v, want %s with %s", v.Status, v.Reasons, want.status, want.reason)
 		}
-	})
-	checkAnswers(t, "scope_match", scopeAnswers, func(t *testing.T, data []byte, want bool) {
+	}
+	checkAnswers(t, "seeds/bundle_decode_verify", seedAnswers, verdict)
+	checkAnswers(t, "dishonest", dishonestAnswers, verdict)
+	checkAnswers(t, "seeds/scope_match", scopeAnswers, func(t *testing.T, data []byte, want bool) {
 		if got, err := oracle.Scope(data); err != nil || got != want {
 			t.Errorf("authorised %v (%v), want %v", got, err, want)
 		}
 	})
 }
 
-// checkAnswers runs check for every seed of a target, and wants an answer for each seed and a seed for each answer.
-func checkAnswers[A any](t *testing.T, target string, answers map[string]A, check func(*testing.T, []byte, A)) {
-	files, err := os.ReadDir(filepath.Join("..", "seeds", target))
+// checkAnswers runs check for every file of a folder, and wants an answer for each file and a file for each answer.
+func checkAnswers[A any](t *testing.T, folder string, answers map[string]A, check func(*testing.T, []byte, A)) {
+	files, err := os.ReadDir(filepath.Join("..", folder))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(files) != len(answers) {
-		t.Errorf("%s: %d seeds, but %d expected answers", target, len(files), len(answers))
+		t.Errorf("%s: %d files, but %d expected answers", folder, len(files), len(answers))
 	}
 	for _, file := range files {
-		t.Run(target+"/"+file.Name(), func(t *testing.T) {
+		t.Run(folder+"/"+file.Name(), func(t *testing.T) {
 			want, ok := answers[file.Name()]
 			if !ok {
-				t.Fatal("no expected answer for this seed: add it to the table in this file")
+				t.Fatal("no expected answer for this file: add it to the table in this file")
 			}
-			data, err := os.ReadFile(filepath.Join("..", "seeds", target, file.Name()))
+			data, err := os.ReadFile(filepath.Join("..", folder, file.Name()))
 			if err != nil {
 				t.Fatal(err)
 			}

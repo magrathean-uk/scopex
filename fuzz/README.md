@@ -12,7 +12,7 @@ the go-118-fuzz-build shim out of the product `go.mod`, and the root checks (`go
 
 | Target | Weight | Input | Oracle beyond "no crash" |
 |---|---|---|---|
-| `bundle_decode_verify` | 3 | raw bundle JSON | **Forgery oracle.** The oracle pins the throwaway log key and a passkey policy, and holds a universe of 6 really signed and logged bundles (`oracle/universe/`, from `gen`), one of them signed with a passkey. Any input that gets through `bundle.Decode` and `verify.Verify` far enough to authenticate (signatures, log proofs and bindings all accepted: the verdict carries untrusted text) must carry a grant byte-identical to one of the signed ones, with exactly that grant's signatures, organisation entry, key enrolments, issue entry, inclusion proofs and signed checkpoint. The verdict must state the logged assurance levels and the signed text, and for each of 11 concrete targets the status written down in `oracle/oracle.go`. Anything else is a finding: a `FORGERY:` message is a bypass, critical. |
+| `bundle_decode_verify` | 3 | raw bundle JSON | **Forgery oracle.** The oracle pins the throwaway log key and a passkey policy, and holds a universe of 7 really signed and logged bundles (`oracle/universe/`, from `gen`), one of them signed with a passkey. Any input that gets through `bundle.Decode` and `verify.Verify` far enough to authenticate (signatures, log proofs and bindings all accepted: the verdict carries untrusted text) must carry a grant byte-identical to one of the signed ones, with exactly that grant's signatures, organisation entry, key enrolments, issue entry, inclusion proofs and signed checkpoint. The verdict must state the logged assurance levels (domain-control only as idp-member, because no harness asks DNS) and the signed text, and for each of 11 concrete targets the status written down in `oracle/oracle.go`. Anything else is a finding: a `FORGERY:` message is a bypass, critical. |
 | `scope_match` | 3 | target selector, exclusion selector and query, one on each line | A query that a second, plain reading of the scope rules (`oracle/scope.go`) finds covered by the exclusion, or not covered by the target, is never authorised. |
 | `pdfcarrier_extract` | 3 | raw PDF | `Extract` returns inside 5 s in `go test` (its own context is 2 s; the libFuzzer build leaves hangs to libFuzzer's `-timeout`, see `harness/slowcap_fuzzbuild.go`), with a nil attachment on error and 1 byte to 2 MiB on success; whatever it extracts goes through the same forgery oracle; a bundle that decodes must survive `Build` then `Extract` byte for byte. |
 | `extract` | 2 | raw PDF | Mirrors the existing `FuzzExtract` in `internal/pdfcarrier`: back inside the time budget. Kept as its own target because its cheaper path (no bundle checks) gives more executions per second. |
@@ -32,11 +32,14 @@ keys, the material for witnesses, timestamps and identity, and a key revocation 
 warnings, never the status.
 
 `go test` adds what a campaign cannot see. `harness/harness_test.go` holds the expected status and reason of every bundle seed,
-so that a tampered bundle has to be refused by the check meant for it and not by a later one. `oracle/oracle_test.go` hands
+so that a tampered bundle has to be refused by the check meant for it and not by a later one. It holds the same for
+`dishonest/`: bundles with genuine signatures, proofs and checkpoint from a log whose entries do not fit the grant, each wrong
+in one respect (the entry of another organisation or grant, a wrong order or time, a key revoked before the issue).
+`oracle/oracle_test.go` checks genuine bundles outside their window, outside their hours and without a passkey policy, and hands
 the oracle what a verifier with one missing check would let through. The expected status of each universe bundle for each
 target is written by hand; the oracle panics at start-up if the verifier disagrees.
 
-The universe also includes bundles with a revoked key, two signers, a passkey, URL/CIDR/cloud/app selectors, business hours
+The universe also includes bundles with a revoked key, a key of the level domain-control, two signers, a passkey, URL/CIDR/cloud/app selectors, business hours
 and exclusions, so the interesting verifier branches (selector matching, revocation, assurance) are reachable from the seeds.
 
 ## Layout
@@ -45,15 +48,17 @@ and exclusions, so the interesting verifier branches (selector matching, revocat
   test` replay of every seed and every regression file (`harness_test.go`, tag `!fuzzbuild`).
 - `oracle/`: the forgery oracle (`oracle.go`), the scope oracle (`scope.go`), tests proving that both flag what they should,
   and the signed universe. `fixture/`: constants shared with the generator.
-- `gen/`: `(cd fuzz && go run ./gen ..)` from the repository root rewrites `oracle/universe/` and `seeds/`, with the same bytes
+- `gen/`: `(cd fuzz && go run ./gen ..)` from the repository root rewrites `oracle/universe/`, `dishonest/` and `seeds/`, with the same bytes
   each time (`carrier.go` takes the PDF library's random object order and file identifier out). It checks that its golden
-  bundle equals `testdata/golden/bundle.json`. A new bundle or bundle seed needs an expected answer in `oracle/oracle.go` or
+  bundle equals `testdata/golden/bundle.json`. A new bundle, bundle seed or scope seed needs an expected answer in `oracle/oracle.go` or
   `harness/harness_test.go`. Regenerate whenever a wire format or the golden file changes;
   the oracle panics at start-up when a universe bundle no longer authenticates.
 - `seeds/<target>/`: bundles (universe, near-valid single-field tampering, signatures that the genuine key made for something
   else or at another site, schema probes), scope inputs and PDFs (carriers
   written by the repo's own `pdfcarrier.Build` for each universe bundle, carriers of tampered bundles, truncated, trailing
   junk, junk prefix, a hand-built object-stream/xref-stream rewrite, a hand-built incremental update, minimal trailers). No real PDFs.
+- `dishonest/`: bundles that the throwaway log key signed although the log is wrong. Never add them to a corpus: a fuzzer that
+  leaves out a revocation, for example, can make one valid, and the oracle would report a forgery that needed the log key.
 - `dicts/<target>.dict`: JSON member names, enum values and edge strings for the bundle; selector and path fragments for the
   scope; PDF keywords for the carriers.
 - `campaign.tsv`: `target`, harness weight, `max_len`, `timeout_s`, `rss_mb`. The weight is a relative share of the
