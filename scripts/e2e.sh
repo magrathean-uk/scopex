@@ -4,7 +4,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 work="$(mktemp -d "${TMPDIR:-/tmp}/scopex-e2e.XXXXXXXX")"
 cleanup() {
-    rm -f -- "$work"/{scopex,state.sqlite,state.sqlite-shm,state.sqlite-wal,state.sqlite.scopexd-lease,state.sqlite.scopexd-lease-journal,state.sqlite.head,signer.key,signer.pub,tester.key,tester.pub,log.key,log.pub,evidence,grant.json,draft-copy.json,signature.json,bundle.json,tampered.json,refreshed.json,old.note,new.note,consistency.json,inclusion.json,entry.json,revocation.json,member-grant.json,member-signature.json,member-bundle.json}
+    rm -f -- "$work"/{scopex,state.sqlite,state.sqlite-shm,state.sqlite-wal,state.sqlite.scopexd-lease,state.sqlite.scopexd-lease-journal,state.sqlite.head,signer.key,signer.pub,tester.key,tester.pub,log.key,log.pub,evidence,grant.json,draft-copy.json,signature.json,bundle.json,tampered.json,refreshed.json,old.note,new.note,consistency.json,inclusion.json,entry.json,revocation.json,forged.json,member-grant.json,member-signature.json,member-bundle.json}
     rmdir -- "$work"
 }
 trap cleanup EXIT
@@ -66,6 +66,11 @@ copied="$("$scopex" --json grant new --in "$work/grant.json" --out "$work/draft-
 
 "$scopex" grant sign --grant "$work/grant.json" --key "$work/signer.key" --key-id key-1 --out "$work/signature.json" > /dev/null
 issue=(grant issue --db "$db" --grant "$work/grant.json" --signature "$work/signature.json" --log-key "$work/log.key")
+# A signature by another key must not reach the log, which cannot forget it.
+"$scopex" grant sign --grant "$work/grant.json" --key "$work/tester.key" --key-id key-1 --out "$work/forged.json" > /dev/null
+expect_usage_error grant issue --db "$db" --grant "$work/grant.json" --signature "$work/forged.json" --log-key "$work/log.key" \
+    --out "$work/bundle.json"
+[[ ! -e "$work/bundle.json" ]]
 "$scopex" "${issue[@]}" --out "$work/bundle.json" > /dev/null
 [[ "$(<"$work/bundle.json")" != *'"identity_evidence"'* ]]
 

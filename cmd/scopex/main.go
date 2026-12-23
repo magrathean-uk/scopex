@@ -17,6 +17,7 @@ import (
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/logsign"
 	"github.com/magrathean-uk/scopex/internal/store"
+	"github.com/magrathean-uk/scopex/internal/version"
 )
 
 const localOrigin = "scopex-local"
@@ -36,6 +37,7 @@ const usage = `usage: scopex [--json] <command>
 
 Run 'scopex <command> -h' for the flags and output of one command, for example
 'scopex log prove -h'. --json may appear anywhere on the command line.
+'scopex version' prints the version.
 `
 
 type command struct {
@@ -102,6 +104,12 @@ func (c *command) run(ctx context.Context, args []string) int {
 	}
 	if len(parsed) == 1 && (parsed[0] == "-h" || parsed[0] == "--help" || parsed[0] == "help") {
 		fmt.Fprint(c.out, usage)
+		return 0
+	}
+	if len(parsed) == 1 && (parsed[0] == "version" || parsed[0] == "--version") {
+		if c.output(map[string]string{"version": version.String()}, version.String()) != nil {
+			return 2
+		}
 		return 0
 	}
 	fmt.Fprint(c.err, usage)

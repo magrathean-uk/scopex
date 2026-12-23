@@ -26,6 +26,7 @@ import (
 	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/verify"
+	"github.com/magrathean-uk/scopex/internal/version"
 )
 
 type Config struct {
@@ -107,7 +108,7 @@ func Open(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, errors.New("--root: the directory cannot be opened")
 	}
-	s.server = mcp.NewServer(&mcp.Implementation{Name: "scopex", Version: "1.0.0"}, &mcp.ServerOptions{
+	s.server = mcp.NewServer(&mcp.Implementation{Name: "scopex", Version: version.String()}, &mcp.ServerOptions{
 		Instructions: toolPolicy, Logger: slog.New(slog.DiscardHandler),
 	})
 	s.addTool("verify_authorisation", "Verify one authorisation for a concrete target. Without an activity the verdict covers the target only, not what may be done to it, and carries the reason code activity_unchecked. Its status never authorises testing.", false, false)

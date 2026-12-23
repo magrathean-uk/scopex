@@ -21,11 +21,16 @@ import (
 	"github.com/magrathean-uk/scopex/internal/anchor"
 	"github.com/magrathean-uk/scopex/internal/anchor/statefile"
 	"github.com/magrathean-uk/scopex/internal/cosign"
+	"github.com/magrathean-uk/scopex/internal/version"
 )
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if len(os.Args) == 2 && (os.Args[1] == "-version" || os.Args[1] == "--version") {
+		fmt.Println(version.String())
+		return
+	}
 	if err := run(ctx, os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
