@@ -284,3 +284,39 @@ func loadAnchoringEvidence(ctx context.Context, bundlePath, db string, size int6
 	defer s.Close()
 	return anchoringCheckpoint(ctx, s, size)
 }
+
+func init() {
+	addHelp(map[string]cmdHelp{
+		"anchor witness": {
+			summary: "Ask witnesses to cosign a checkpoint and store the cosignatures in the database.",
+			output: "Final outcome: 'N witness cosignature(s) attached' on standard output, where N is the " +
+				"number of cosignatures attached. The text '(s)' is printed literally. If too few witnesses " +
+				"cosign, standard output stays empty and standard error gives the reason.\n" +
+				"With --json the count is printed as JSON.",
+		},
+		"anchor timestamp": {
+			summary: "Timestamp the latest checkpoint with OpenTimestamps calendars and confirm it against Bitcoin.",
+			output: "Without -follow the command prints one line on standard output and exits with 0:\n" +
+				"  Pending: 'timestamp proof pending'. The proof is saved but Bitcoin has not confirmed it " +
+				"yet. Run the command again later. A failed calendar is reported on standard error.\n" +
+				"  Final outcome: 'Bitcoin timestamp proof verified and stored'.\n" +
+				"With --json the line is {\"status\":\"pending\"} or {\"status\":\"confirmed\"}.\n" +
+				"With -follow standard output stays empty. Retries and problems are reported on standard " +
+				"error. Ctrl-C stops the command quietly with exit status 0.",
+		},
+		"anchor verify": {
+			summary: "Check witness cosignatures and a Bitcoin timestamp on a checkpoint. " +
+				"Give -bundle or -db, and a witness quorum, a Bitcoin header or an explorer.",
+			output: "Final outcome, on the first line of standard output:\n" +
+				"  'witness quorum verified' when only witnesses were checked.\n" +
+				"  'Bitcoin timestamp verified at height H (TIME)' when a Bitcoin source was used, with TIME " +
+				"in RFC 3339.\n" +
+				"The lines after it name each check: the log signature, the witnesses, Bitcoin with the delay " +
+				"since the checkpoint, the checkpoint time and the grant. A check that did not run is " +
+				"'not checked'. The grant is never checked here; use 'scopex bundle verify'.\n" +
+				"A failed check prints nothing on standard output; standard error gives the reason and the " +
+				"exit status is 2.\n" +
+				"With --json the result is printed as JSON.",
+		},
+	})
+}

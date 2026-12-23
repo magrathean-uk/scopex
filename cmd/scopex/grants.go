@@ -351,3 +351,36 @@ func (c *command) grantRevoke(ctx context.Context, args []string) (int, error) {
 	}
 	return 0, c.output(resultIndex(index), fmt.Sprintf("grant revoked at leaf %d", index))
 }
+
+func init() {
+	addHelp(map[string]cmdHelp{
+		"grant new": {
+			summary: "Create a canonical grant file, either from draft flags or from a JSON draft. " +
+				"Business hours apply every day, including weekends.",
+			output: "Returned value: the grant identifier, complete and alone on one line of standard output. " +
+				"It is not a status message, so a script can capture it. The grant itself is written to -out.\n" +
+				"With --json the identifier is printed as JSON.\n" +
+				"Standard error warns if the test window has already ended.",
+		},
+		"grant sign": {
+			summary: "Sign a canonical grant, writing a detached signature file.",
+			output: "Final outcome: 'grant signed' on standard output. The signature is written to -out.\n" +
+				"With --json the signer key identifier is printed as JSON.\n" +
+				"Standard error warns if the test window has already ended.",
+		},
+		"grant issue": {
+			summary: "Record a signed grant in the log and write its bundle file. A grant whose test " +
+				"window has already ended is refused, unless it is already recorded.",
+			output: "Final outcome: 'grant issued at leaf N' on standard output, printed only after the " +
+				"log entry and the bundle file both exist. " + leafNote + "\n" +
+				"Partial result: if the grant is recorded but the bundle file cannot be written, " +
+				"standard output stays empty, standard error says 'grant recorded; rerun grant issue with " +
+				"the same inputs and an unused output path', and the exit status is 2. Running it again " +
+				"with the same inputs reuses the recorded entry.",
+		},
+		"grant revoke": {
+			summary: "Revoke an issued grant, signed by an active signer key. The database must already exist.",
+			output:  "Final outcome: 'grant revoked at leaf N' on standard output. " + leafNote,
+		},
+	})
+}

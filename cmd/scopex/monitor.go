@@ -88,3 +88,33 @@ func (c *command) monitorFollow(ctx context.Context, args []string) (int, error)
 	}
 	return 0, nil
 }
+
+func init() {
+	addHelp(map[string]cmdHelp{
+		"monitor follow": {
+			summary: "Follow a public transparency log, verify each checkpoint and report the registrations of the " +
+				"watched domains, and every key and grant event of the organisations behind them.",
+			output: "Each event is one line on standard output, with five fields separated by single spaces:\n" +
+				"  index type organisation identity time\n" +
+				"index is the leaf number. type is org.register, key.add, key.revoke, grant.issue or grant.revoke. " +
+				"identity is the signer key identifier for key events, or the full 64-character grant digest " +
+				"in hex for grant events. time is the enrolment, issue or revocation time, printed as " +
+				"recorded in the entry in RFC 3339 (normally UTC), for example 2026-12-18T09:30:00Z. Fractional seconds appear only when they are not zero.\n" +
+				"The line of a registration has its domains, separated by commas, as identity and - as time.\n" +
+				"A line can be longer than your terminal. A wrapped line is still one event: each new event " +
+				"starts on a new line with its own index. Identifiers are never shortened.\n" +
+				"Quiet periods print nothing: no output means there are no new events, not that polling " +
+				"has stopped. Standard error reports temporary problems, such as an unreachable server, " +
+				"after which polling continues. It also reports each conflicting registration, the first " +
+				"checkpoint accepted without an earlier one to compare, and after the first complete pass " +
+				"the verified size, the checkpoint time and the organisations found.\n" +
+				"Ctrl-C stops the command quietly with exit status 0. Progress is kept in the state file, " +
+				"so the next run continues from the saved position. With -once the command ends by itself " +
+				"after one checkpoint. If the log fails verification, standard error says INCONSISTENT LOG " +
+				"and the exit status is 1. With -once it is also 1 after a conflicting registration, and 3 " +
+				"when the log has no registration for the selector. Other errors exit with 2.\n" +
+				"With -webhook, events are delivered there and nothing is printed on standard output. " +
+				"With --json each event is one line of JSON.",
+		},
+	})
+}

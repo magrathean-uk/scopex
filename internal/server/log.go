@@ -373,3 +373,17 @@ func (s *Server) liveStatus(w http.ResponseWriter, r *http.Request, read func(sn
 	w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
 	writeJSON(w, http.StatusOK, map[string]*time.Time{"revoked_at": at})
 }
+
+func (s *Server) logRoutes() {
+	s.mux.HandleFunc("GET /v1/log/checkpoints/latest", s.latestCheckpoint)
+	s.mux.HandleFunc("GET /v1/log/checkpoints/{size}", s.checkpointBySize)
+	s.mux.HandleFunc("GET /v1/log/checkpoints/{size}/anchoring", s.checkpointAnchoring)
+	s.mux.HandleFunc("GET /v1/log/entries/{index}", s.logEntry)
+	s.mux.HandleFunc("GET /v1/log/proofs/inclusion", s.inclusionProof)
+	s.mux.HandleFunc("GET /v1/log/proofs/consistency", s.consistencyProof)
+	s.mux.HandleFunc("GET /v1/log/orgs/{org}/entries", s.orgFeed)
+	s.mux.HandleFunc("GET /v1/log/orgs/{org}/grants/{digest}/revocation", s.grantRevocation)
+	s.mux.HandleFunc("GET /v1/log/orgs/{org}/keys/{key}/revocation", s.keyRevocation)
+	s.mux.HandleFunc("POST /v1/revocation-status", s.revocationStatus)
+	s.mux.HandleFunc("GET /v1/orgs/{domain}", s.orgByDomain)
+}

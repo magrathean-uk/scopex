@@ -168,3 +168,29 @@ func (c *command) logVerifyConsistency(_ context.Context, args []string) (int, e
 	}
 	return 0, c.output(map[string]verify.Status{"status": verify.Valid}, string(verify.Valid))
 }
+
+func init() {
+	addHelp(map[string]cmdHelp{
+		"log checkpoint": {
+			summary: "Sign a checkpoint of the log, reusing the latest one if the log has not grown. " +
+				"The database must already exist.",
+			output: "Without -out, the signed checkpoint itself is printed on standard output. It has several lines.\n" +
+				"With -out, the checkpoint is written to the file and standard output carries only the " +
+				"summary 'checkpoint saved at size N', where N is the tree size.\n" +
+				"With --json the size and the checkpoint text are printed as JSON in both cases.",
+		},
+		"log prove": {
+			summary: "Produce an inclusion proof (-index) or a consistency proof (-from) for the log. " +
+				"Give exactly one of -index and -from.",
+			output: "The proof is always printed in full on standard output, as one line of JSON.\n" +
+				"With -out the same proof is also written to the file; nothing on standard output is " +
+				"shortened or replaced by a summary.",
+		},
+		"log verify-consistency": {
+			summary: "Check that a newer signed checkpoint extends an older one, using a consistency proof.",
+			output: "Final outcome: the word valid or invalid on standard output. The exit status is 0 for valid " +
+				"and 1 for invalid. Status 2 means the check could not run: the reason is on standard error.\n" +
+				"With --json the word is printed as JSON.",
+		},
+	})
+}

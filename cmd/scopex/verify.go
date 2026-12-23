@@ -238,3 +238,12 @@ func (c *command) verifyWire(ctx context.Context, wire []byte, v *verifyFlags) (
 	}
 	return 0, nil
 }
+
+func init() {
+	addHelp(map[string]cmdHelp{
+		"bundle verify": {
+			summary: "Verify a grant bundle and report whether it authorises a target and activity.",
+			output:  fmt.Sprintf(verifyOutput, verdictWords),
+		},
+	})
+}

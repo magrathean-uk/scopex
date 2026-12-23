@@ -256,3 +256,31 @@ func (c *command) keyRevoke(ctx context.Context, args []string) (int, error) {
 	}
 	return 0, c.output(resultIndex(index), fmt.Sprintf("key revoked at leaf %d", index))
 }
+
+const keygenOutput = "Final outcome: 'key generated' on standard output. The private key is written to " +
+	"-private with owner-only permissions and the public key to -public. The private key is never " +
+	"printed.\n" +
+	"With --json the key kind and the public key are printed as JSON." + windowsNote
+
+func init() {
+	addHelp(map[string]cmdHelp{
+		"keygen signer": {summary: "Generate an Ed25519 key pair for a grant signer.", output: keygenOutput},
+		"keygen tester": {summary: "Generate an Ed25519 key pair for a tester.", output: keygenOutput},
+		"keygen log":    {summary: "Generate a signed-note key pair for the transparency log.", output: keygenOutput},
+		"org add": {
+			summary: "Register an organisation, its verified domains and its identity evidence in the log. " +
+				"Use -evidence or -evidence-digest, not both.",
+			output: "Final outcome: 'organisation registered at leaf N' on standard output. " + leafNote +
+				"\nWith --json the leaf number is printed as JSON." + windowsNote,
+		},
+		"key add": {
+			summary: "Enrol a signer's public key for an organisation. The database must already exist.",
+			output: "Final outcome: 'key enrolled at leaf N' on standard output. " + leafNote +
+				"\nFor an " + string(tlog.IDPMember) + " key, standard error says what that level means for verification.",
+		},
+		"key revoke": {
+			summary: "Revoke an enrolled signer key. The database must already exist.",
+			output:  "Final outcome: 'key revoked at leaf N' on standard output. " + leafNote,
+		},
+	})
+}

@@ -222,3 +222,20 @@ func privateBundle(reader store.Reader, id string, cp store.Checkpoint) ([]byte,
 	b.IdentityEvidence = nil
 	return b.Canonical()
 }
+
+func (s *Server) verifyRoutes() {
+	s.mux.HandleFunc("POST /v1/grants/{grant}/presenters", withoutBody(s.ownerRoute(true, s.createPresenter)))
+	s.mux.HandleFunc("DELETE /v1/grants/{grant}/presenters/{token_id}", withoutBody(s.ownerRoute(true, s.revokePresenter)))
+	s.mux.HandleFunc("GET /v1/verify/nonce", s.testerNonce)
+	s.mux.HandleFunc("POST /v1/verify", s.verifyGrant)
+}
+
+// presenterSchema holds the tokens that allow verification of one grant.
+const presenterSchema = `
+CREATE TABLE IF NOT EXISTS server_presenters (
+	id TEXT PRIMARY KEY,
+	grant_id TEXT NOT NULL REFERENCES server_drafts(id),
+	digest BLOB NOT NULL UNIQUE CHECK(length(digest) = 32),
+	expires INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS server_presenters_by_grant ON server_presenters(grant_id, expires);`

@@ -486,3 +486,39 @@ func affected(result sql.Result, err error) error {
 	}
 	return err
 }
+
+func (s *Server) accountRoutes() {
+	s.mux.HandleFunc("GET /v1/providers", s.listProviders)
+	s.mux.HandleFunc("GET /v1/login/{provider}", s.startLogin)
+	s.mux.HandleFunc("GET /v1/login/{provider}/callback", s.finishLogin)
+	s.mux.HandleFunc("GET /v1/session", s.orgRoute(false, s.sessionDetails))
+	s.mux.HandleFunc("POST /v1/logout", withoutBody(s.orgRoute(true, s.logout)))
+	s.mux.HandleFunc("PUT /v1/org/policy", s.orgRoute(true, s.setPolicy))
+	s.mux.HandleFunc("POST /v1/testers", s.signup)
+	s.mux.HandleFunc("POST /v1/tester/tokens", withoutBody(s.testerRoute(s.newTesterToken)))
+	s.mux.HandleFunc("DELETE /v1/tester/tokens/{token_id}", withoutBody(s.testerRoute(s.revokeTesterToken)))
+	s.mux.HandleFunc("POST /v1/tester/invitations", s.testerRoute(s.redeemInvitation))
+	s.mux.HandleFunc("POST /v1/org/testers/invitations", withoutBody(s.orgRoute(true, s.createInvitation)))
+	s.mux.HandleFunc("POST /v1/org/testers", s.orgRoute(true, s.allowTester))
+	s.mux.HandleFunc("DELETE /v1/org/testers/{fingerprint}", withoutBody(s.orgRoute(true, s.disallowTester)))
+}
+
+// accountSchema holds testers, their tokens and the policy of each organisation.
+const accountSchema = `
+CREATE TABLE IF NOT EXISTS server_testers (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	public_key BLOB NOT NULL CHECK(length(public_key) = 32)
+) STRICT;
+CREATE INDEX IF NOT EXISTS server_testers_by_key ON server_testers(public_key);
+CREATE TABLE IF NOT EXISTS server_tokens (
+	id TEXT PRIMARY KEY,
+	tester TEXT NOT NULL REFERENCES server_testers(id),
+	digest BLOB NOT NULL UNIQUE CHECK(length(digest) = 32),
+	created_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS server_tokens_by_tester ON server_tokens(tester);
+CREATE TABLE IF NOT EXISTS server_policies (
+	org TEXT PRIMARY KEY,
+	signers INTEGER NOT NULL CHECK(signers IN (1, 2))
+) STRICT;`

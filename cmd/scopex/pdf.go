@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"strings"
 
 	"github.com/magrathean-uk/scopex/internal/pdfcarrier"
@@ -95,4 +96,27 @@ func readPDF(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	return pdfcarrier.Extract(ctx, pdf)
+}
+
+func init() {
+	addHelp(map[string]cmdHelp{
+		"pdf build": {
+			synopsis: "[BUNDLE] [flags]",
+			summary:  "Build a PDF that carries a bundle. BUNDLE, if given, must come first and replaces -bundle.",
+			output: "Final outcome: 'PDF built' on standard output. The PDF is written to -out.\n" +
+				"With --json the attachment name is printed as JSON.",
+		},
+		"pdf extract": {
+			synopsis: "[FILE] [flags]",
+			summary:  "Extract the bundle carried by a PDF. FILE, if given, must come first and replaces -pdf.",
+			output: "Final outcome: 'Bundle extracted' on standard output. The bundle is written to -out.\n" +
+				"With --json the attachment name is printed as JSON.",
+		},
+		"pdf verify": {
+			synopsis: "[FILE] [flags]",
+			summary: "Verify the bundle carried by a PDF and report whether it authorises a target. " +
+				"FILE, if given, must come first and replaces -pdf. The PDF text is not trusted; only the bundle is checked.",
+			output: fmt.Sprintf(verifyOutput, verdictWords),
+		},
+	})
 }

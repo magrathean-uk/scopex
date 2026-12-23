@@ -814,3 +814,18 @@ func publicAssertion(signature sig.Envelope) bool {
 	}
 	return true
 }
+
+func (s *Server) grantRoutes() {
+	s.mux.HandleFunc("POST /v1/tester/drafts", s.testerRoute(s.createDraft))
+	s.mux.HandleFunc("POST /v1/org/drafts", s.orgRoute(true, s.createDraft))
+	s.mux.HandleFunc("GET /v1/org/drafts", s.orgRoute(false, s.pendingDrafts))
+	s.mux.HandleFunc("DELETE /v1/org/drafts/{grant}", withoutBody(s.orgRoute(true, s.discardDraft)))
+	s.mux.HandleFunc("DELETE /v1/org/drafts/{grant}/approval", withoutBody(s.orgRoute(true, s.withdrawApproval)))
+	s.mux.HandleFunc("GET /v1/org/grants", s.orgRoute(false, s.issuedGrants))
+	s.mux.HandleFunc("GET /v1/grants/{grant}", s.ownerRoute(false, s.readGrant))
+	s.mux.HandleFunc("GET /v1/grants/{grant}/bundle", s.ownerRoute(false, s.readBundle))
+	s.mux.HandleFunc("POST /v1/org/drafts/{grant}/sign/options", s.orgRoute(true, s.signOptions))
+	s.mux.HandleFunc("POST /v1/org/drafts/{grant}/sign", s.orgRoute(true, s.signDraft))
+	s.mux.HandleFunc("POST /v1/org/grants/{grant}/revoke/options", s.orgRoute(true, s.revocationOptions))
+	s.mux.HandleFunc("POST /v1/org/grants/{grant}/revoke", s.orgRoute(true, s.revokeGrant))
+}

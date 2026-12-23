@@ -17,34 +17,9 @@ import (
 	"github.com/magrathean-uk/scopex/internal/store"
 )
 
+// The tables of drafts, approvals and the audit trail. The other files of this
+// package declare the tables they own.
 const schema = `
-CREATE TABLE IF NOT EXISTS server_testers (
-	id TEXT PRIMARY KEY,
-	name TEXT NOT NULL,
-	public_key BLOB NOT NULL CHECK(length(public_key) = 32)
-) STRICT;
-CREATE INDEX IF NOT EXISTS server_testers_by_key ON server_testers(public_key);
-CREATE TABLE IF NOT EXISTS server_tokens (
-	id TEXT PRIMARY KEY,
-	tester TEXT NOT NULL REFERENCES server_testers(id),
-	digest BLOB NOT NULL UNIQUE CHECK(length(digest) = 32),
-	created_at TEXT NOT NULL
-) STRICT;
-CREATE INDEX IF NOT EXISTS server_tokens_by_tester ON server_tokens(tester);
-CREATE TABLE IF NOT EXISTS server_keys (
-	org TEXT NOT NULL,
-	id TEXT NOT NULL,
-	principal TEXT NOT NULL,
-	credential BLOB,
-	algorithm TEXT NOT NULL,
-	PRIMARY KEY(org, id),
-	UNIQUE(org, credential)
-) STRICT;
-CREATE INDEX IF NOT EXISTS server_keys_by_principal ON server_keys(org, principal);
-CREATE TABLE IF NOT EXISTS server_policies (
-	org TEXT PRIMARY KEY,
-	signers INTEGER NOT NULL CHECK(signers IN (1, 2))
-) STRICT;
 CREATE TABLE IF NOT EXISTS server_drafts (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,
 	id TEXT NOT NULL UNIQUE,
@@ -65,13 +40,6 @@ CREATE TABLE IF NOT EXISTS server_approvals (
 	PRIMARY KEY(grant_id, principal),
 	UNIQUE(grant_id, key_id)
 ) STRICT;
-CREATE TABLE IF NOT EXISTS server_presenters (
-	id TEXT PRIMARY KEY,
-	grant_id TEXT NOT NULL REFERENCES server_drafts(id),
-	digest BLOB NOT NULL UNIQUE CHECK(length(digest) = 32),
-	expires INTEGER NOT NULL
-) STRICT;
-CREATE INDEX IF NOT EXISTS server_presenters_by_grant ON server_presenters(grant_id, expires);
 CREATE TABLE IF NOT EXISTS server_audit (
 	seq INTEGER PRIMARY KEY,
 	at TEXT NOT NULL,
@@ -154,7 +122,7 @@ func openState(ctx context.Context, path string) (*sql.DB, error) {
 		db.Close()
 		return nil, bad
 	}
-	if _, err = tx.ExecContext(ctx, schema+testerAccessSchema+sessionSchema); err == nil {
+	if _, err = tx.ExecContext(ctx, accountSchema+keySchema+schema+presenterSchema+testerAccessSchema+sessionSchema); err == nil {
 		err = migrateDrafts(ctx, tx)
 	}
 	if err != nil {

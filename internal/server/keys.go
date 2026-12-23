@@ -391,3 +391,24 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request, a actor) {
 	s.auditCommitted(ctx, a, "key.revoke", id)
 	w.WriteHeader(http.StatusNoContent)
 }
+
+func (s *Server) keyRoutes() {
+	s.mux.HandleFunc("GET /v1/org/keys", s.orgRoute(false, s.listKeys))
+	s.mux.HandleFunc("POST /v1/org/keys/ed25519", s.orgRoute(true, s.addRawKey))
+	s.mux.HandleFunc("POST /v1/org/keys/webauthn/options", s.orgRoute(true, s.registrationOptions))
+	s.mux.HandleFunc("POST /v1/org/keys/webauthn", s.orgRoute(true, s.registerKey))
+	s.mux.HandleFunc("POST /v1/org/keys/{key}/revoke", withoutBody(s.orgRoute(true, s.revokeKey)))
+}
+
+// keySchema links each enrolled key to its owner.
+const keySchema = `
+CREATE TABLE IF NOT EXISTS server_keys (
+	org TEXT NOT NULL,
+	id TEXT NOT NULL,
+	principal TEXT NOT NULL,
+	credential BLOB,
+	algorithm TEXT NOT NULL,
+	PRIMARY KEY(org, id),
+	UNIQUE(org, credential)
+) STRICT;
+CREATE INDEX IF NOT EXISTS server_keys_by_principal ON server_keys(org, principal);`
