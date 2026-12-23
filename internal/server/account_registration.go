@@ -145,7 +145,7 @@ func (s *Server) confirmRegistration(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.registerOrg(r.Context(), held, key); err != nil {
-		failed(w, r, err)
+		failedWithDetail(w, r, err)
 		return
 	}
 	if err := s.startSession(w, r, held.actor, held.label); err != nil {
@@ -199,6 +199,10 @@ func (s *Server) registerOrg(ctx context.Context, held heldRegistration, key aut
 	// The person agreed to exactly these domains.
 	if len(s.unclaimed(held.org, held.domains)) != len(held.domains) {
 		return store.ErrConflict
+	}
+	if err := s.dailyLimit(ctx, s.cfg.OrganisationsPerDay,
+		`SELECT register_idx FROM organisations ORDER BY register_idx DESC`); err != nil {
+		return err
 	}
 	if err := s.audit(ctx, s.state, held.actor, "org.register.requested", held.org); err != nil {
 		return err
