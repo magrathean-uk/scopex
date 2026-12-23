@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/mod/sumdb/note"
+
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/logsign"
 	"github.com/magrathean-uk/scopex/internal/store"
@@ -297,6 +299,81 @@ func (c *command) logVerifyInclusion(_ context.Context, args []string) (int, err
 	return c.proofResult("")
 }
 
+// auditNotes is how often a long audit says how far it is.
+const auditNotes = 5 * time.Second
+
+func (c *command) logAudit(ctx context.Context, args []string) (int, error) {
+	f := flags("log audit")
+	path := f.String("db", localDatabase, descDBExisting)
+	privatePath := f.String("log-key", "", descLogKey+" Required.")
+	origin := f.String("origin", "", "Expected log origin. Default: the name of the log key. It must match that name.")
+	if err := c.parse(f, args); err != nil {
+		return 2, err
+	}
+	if err := refuseEmpty(f, ""); err != nil {
+		return 2, err
+	}
+	if err := flagsRequired(f, "log-key"); err != nil {
+		return 2, err
+	}
+	if *origin == "" {
+		name, err := logKeyName(*privatePath)
+		if err != nil {
+			return 2, err
+		}
+		*origin = name
+	}
+	signer, err := logSigner(*privatePath, *origin)
+	if err != nil {
+		return 2, err
+	}
+	db, err := openExisting(ctx, *path)
+	if err != nil {
+		return 2, err
+	}
+	defer db.Close()
+	// An older copy of the database is consistent with itself. The record of the
+	// last published head is read before the snapshot of the log exists, so a log
+	// that scopexd continues meanwhile is never taken for an older one.
+	err = db.View(ctx, func(r store.Reader) error { return logsign.HighWaterFor(*path).Check(r, signer.Origin()) })
+	if err == nil {
+		last := time.Now()
+		err = logsign.Audit(ctx, db, signer, func(done, total int64) {
+			if !c.json && time.Since(last) >= auditNotes {
+				last = time.Now()
+				fmt.Fprintf(c.err, "checked %d of %d entries\n", done, total)
+			}
+		})
+	}
+	switch {
+	case err == nil:
+		return c.proofResult("")
+	case errors.Is(err, store.ErrNotFound):
+		return 2, errors.New("the log has no checkpoint to compare with; run 'scopex log checkpoint' first")
+	case errors.Is(err, logsign.ErrHeadMismatch), errors.Is(err, logsign.ErrKeyMismatch),
+		errors.Is(err, logsign.ErrRolledBack), errors.Is(err, store.ErrInconsistent):
+		return c.proofResult(err.Error())
+	}
+	return 2, err
+}
+
+// logKeyName reads the origin that a private log key was made for.
+func logKeyName(path string) (string, error) {
+	private, err := privateBytes(path)
+	if err != nil {
+		return "", err
+	}
+	public, err := tlog.VerifierKey(strings.TrimSpace(string(private)))
+	if err != nil {
+		return "", err
+	}
+	verifier, err := note.NewVerifier(public)
+	if err != nil {
+		return "", errors.New("invalid log signing key")
+	}
+	return verifier.Name(), nil
+}
+
 func init() {
 	addHelp(map[string]cmdHelp{
 		"log checkpoint": {
@@ -322,6 +399,15 @@ func init() {
 		"log verify-inclusion": {
 			summary: "Check that a log entry is in the log that a signed checkpoint covers, using an inclusion proof.",
 			output:  proofOutput,
+		},
+		"log audit": {
+			summary: "Check the whole database of a log against its newest signed checkpoint: every entry, every tree hash, " +
+				"and the tables that say which key or grant was revoked. Nothing is changed, and scopexd may keep running.",
+			output: "Final outcome: the word valid or invalid on standard output. The exit status is 0 for valid and 1 for " +
+				"invalid: the database was changed outside the log, is an older copy, has entries that no checkpoint covers yet, " +
+				"or belongs to another log key. Standard error says which. Status 2 means the check could not run, and the reason is on standard error.\n" +
+				"A long check says on standard error how far it is.\n" +
+				"With --json the word, and the reason for invalid, are printed as JSON.",
 		},
 	})
 }

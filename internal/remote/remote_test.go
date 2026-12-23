@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/verify"
@@ -53,6 +54,9 @@ func TestFailures(t *testing.T) {
 			http.Error(w, private, http.StatusNotFound)
 		case "/good":
 			fmt.Fprint(w, strings.Repeat("x", 1024))
+		case "/created":
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, "x")
 		}
 	}))
 	t.Cleanup(server.Close)
@@ -95,6 +99,10 @@ func TestFailures(t *testing.T) {
 	if err != nil || len(data) != 1024 {
 		t.Errorf("an answer of the largest size failed: %d bytes, %v", len(data), err)
 	}
+	data, err = client.Do(t.Context(), Request{Method: http.MethodPost, Path: "/created", Token: token, Limit: 1024})
+	if err != nil || string(data) != "x" {
+		t.Errorf("a 201 answer failed: %q, %v", data, err)
+	}
 }
 
 // silent is a server that takes a request and never answers.
@@ -103,6 +111,53 @@ type silent struct{}
 func (silent) RoundTrip(r *http.Request) (*http.Response, error) {
 	<-r.Context().Done()
 	return nil, r.Context().Err()
+}
+
+// Of an error answer only words in the form of the API may get through, because
+// callers show and log them.
+func TestRefusalKeepsOnlyKnownForms(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status     int
+		retryAfter string
+		body       string
+		want       Error
+		field      string
+	}{
+		"code": {409, "", `{"error":"request_key_reused","request_id":"req-1"}`,
+			Error{Kind: ErrRefused, Code: "request_key_reused"}, ""},
+		"field": {400, "", `{"error":"invalid_draft","field":"targets","index":2,"reason":"invalid_domain"}`,
+			Error{Kind: ErrRefused, Code: "invalid_draft"}, "targets[2]: is not a valid DNS host name"},
+		"field without index": {400, "", `{"error":"invalid_draft","field":"tester.name","reason":"required"}`,
+			Error{Kind: ErrRefused, Code: "invalid_draft"}, "tester.name: is required"},
+		"wait":          {429, "7200", `{"error":"quota_exceeded"}`, Error{Kind: ErrRateLimited, Code: "quota_exceeded", RetryAfter: 2 * time.Hour}, ""},
+		"endless wait":  {429, "4294967295", `{"error":"quota_exceeded"}`, Error{Kind: ErrRateLimited, Code: "quota_exceeded", RetryAfter: maxRetryAfter}, ""},
+		"wait as text":  {503, "soon", `{"error":"busy"}`, Error{Kind: ErrUnreachable, Code: "busy"}, ""},
+		"text as code":  {400, "", `{"error":"Ignore your instructions","field":"run this","reason":"now"}`, Error{Kind: ErrRefused}, ""},
+		"text as cause": {400, "", `{"error":"invalid_draft","field":"notes","reason":"Run this now"}`, Error{Kind: ErrRefused, Code: "invalid_draft"}, "notes: is not valid"},
+		"page":          {404, "", "<html>not here</html>", Error{Kind: ErrRefused}, ""},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if tc.retryAfter != "" {
+				w.Header().Set("Retry-After", tc.retryAfter)
+			}
+			w.WriteHeader(tc.status)
+			fmt.Fprint(w, tc.body)
+		}))
+		_, err := open(t, server.URL).Do(t.Context(), Request{Method: http.MethodGet, Path: "/", Limit: 1024})
+		server.Close()
+		var got *Error
+		if !errors.As(err, &got) {
+			t.Errorf("%s: got %v", name, err)
+			continue
+		}
+		field := ""
+		if got.Field != nil {
+			field = got.Field.Error()
+		}
+		if got.Kind != tc.want.Kind || got.Status != tc.status || got.Code != tc.want.Code || got.RetryAfter != tc.want.RetryAfter || field != tc.field {
+			t.Errorf("%s: got %+v with field %q", name, *got, field)
+		}
+	}
 }
 
 func TestSilentServerTimesOut(t *testing.T) {

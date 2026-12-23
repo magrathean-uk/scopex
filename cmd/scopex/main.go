@@ -28,12 +28,14 @@ const usage = `usage: scopex [--json] <command>
   org add
   key add|revoke|fingerprint|prove
   grant new|show|sign|issue|revoke|sign-revocation
+  tester signup|join|draft|status|letter
   tester sign-up|prove
   bundle verify
-  log checkpoint|prove|verify-consistency|verify-inclusion
+  log checkpoint|prove|verify-consistency|verify-inclusion|audit
   pdf build|extract|verify
   monitor follow
   anchor witness|timestamp|verify
+  demo
 
 Run 'scopex <command> -h' for the flags and output of one command, for example
 'scopex log prove -h'. --json may appear anywhere on the command line.
@@ -42,6 +44,7 @@ Run 'scopex <command> -h' for the flags and output of one command, for example
 
 type command struct {
 	json bool
+	in   io.Reader // nil stands for no input
 	out  io.Writer
 	err  io.Writer
 }
@@ -49,15 +52,15 @@ type command struct {
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	c := command{out: os.Stdout, err: os.Stderr}
+	c := command{in: os.Stdin, out: os.Stdout, err: os.Stderr}
 	os.Exit(c.run(ctx, os.Args[1:]))
 }
 
 type handler func(context.Context, []string) (int, error)
 
 // extraCommands lets other files in this package add subcommands from an init
-// function without editing the table in commands. Each name is "noun verb": run
-// looks up exactly two words.
+// function without editing the table in commands. A name is "noun verb" or a
+// single word.
 var extraCommands = map[string]func(*command) handler{}
 
 func (c *command) commands() map[string]handler {
@@ -72,7 +75,7 @@ func (c *command) commands() map[string]handler {
 		"tester sign-up":        c.testerSignUp, "tester prove": c.testerProve,
 		"bundle verify": c.bundleVerify, "log checkpoint": c.logCheckpoint,
 		"log prove": c.logProve, "log verify-consistency": c.logVerifyConsistency,
-		"log verify-inclusion": c.logVerifyInclusion,
+		"log verify-inclusion": c.logVerifyInclusion, "log audit": c.logAudit,
 	}
 	for name, build := range extraCommands {
 		table[name] = build(c)
@@ -89,9 +92,10 @@ func (c *command) run(ctx context.Context, args []string) int {
 			parsed = append(parsed, arg)
 		}
 	}
-	if len(parsed) >= 2 {
-		if run := c.commands()[parsed[0]+" "+parsed[1]]; run != nil {
-			code, err := run(ctx, parsed[2:])
+	commands := c.commands()
+	for words := min(len(parsed), 2); words > 0; words-- {
+		if run := commands[strings.Join(parsed[:words], " ")]; run != nil {
+			code, err := run(ctx, parsed[words:])
 			if errors.Is(err, flag.ErrHelp) {
 				return 0
 			}
