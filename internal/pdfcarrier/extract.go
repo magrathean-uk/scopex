@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"regexp"
 	"strconv"
 
@@ -15,6 +16,7 @@ import (
 
 var (
 	errPDF        = errors.New("invalid PDF carrier")
+	errRepair     = errors.New("PDF needs a repair of its cross-reference data")
 	errPages      = errors.New("PDF must contain one or two pages")
 	errAttachment = errors.New("PDF must contain exactly one embedded scopex-bundle.json")
 	errBundleSize = errors.New("embedded bundle must be between 1 byte and 2 MiB")
@@ -32,7 +34,12 @@ func Extract(ctx context.Context, pdf []byte) (attachment []byte, err error) {
 			attachment, err = nil, errPDF
 		}
 	}()
-	return extract(ctx, pdf)
+	attachment, err = extract(ctx, pdf)
+	if err != nil && ctx.Err() != nil {
+		// Not a statement about the file: the caller ran out of time.
+		err = ctx.Err()
+	}
+	return attachment, err
 }
 
 func extract(ctx context.Context, pdf []byte) ([]byte, error) {
@@ -57,7 +64,7 @@ func extract(ctx context.Context, pdf []byte) ([]byte, error) {
 	if !isTable && !xrefStream.Match(xref) {
 		return nil, errPDF
 	}
-	doc, err := api.ReadContext(ctx, bytes.NewReader(pdf), configuration())
+	doc, err := parse(ctx, pdf)
 	if err != nil || doc.Read.RepairOffset != 0 || doc.Write.OffsetPrevXRef == nil ||
 		*doc.Write.OffsetPrevXRef != int64(offset) || (!isTable && !doc.Read.UsingXRefStreams) ||
 		doc.Encrypt != nil || len(doc.Table) > maxObjects {
@@ -92,6 +99,42 @@ func extract(ctx context.Context, pdf []byte) ([]byte, error) {
 		return nil, errAttachment
 	}
 	return extractFile(doc, file)
+}
+
+func parse(ctx context.Context, pdf []byte) (*model.Context, error) {
+	return api.ReadContext(ctx, &carrierReader{ctx: ctx, pdf: bytes.NewReader(pdf)}, configuration())
+}
+
+// carrierReader is the parser's only access to the file, and stops two things
+// that the parser has no setting for. Its loops do not all ask ctx, so every
+// read does. And if the cross-reference data is broken, it searches the whole
+// file for objects instead. That repair can take minutes for a crafted file and
+// can find another attachment than a strict reader, so it must not begin: it is
+// the only step that goes back to the start after the header has been read.
+type carrierReader struct {
+	ctx    context.Context
+	pdf    *bytes.Reader
+	header bool
+}
+
+func (r *carrierReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.pdf.Read(p)
+}
+
+func (r *carrierReader) Seek(offset int64, whence int) (int64, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if offset == 0 && whence == io.SeekStart {
+		if r.header {
+			return 0, errRepair
+		}
+		r.header = true
+	}
+	return r.pdf.Seek(offset, whence)
 }
 
 func isXrefTable(raw []byte) bool {

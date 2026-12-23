@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/encoding/charmap"
 
@@ -48,24 +49,30 @@ type block []letterLine
 // Page budget for the densest letter. Rows per page: 50, so 100 in all.
 //
 //	fields at their maxima, in the order printed:
-//	1+2+3+3+1+3+1+1+1+3+2+3+10 = 34
+//	1+2+3+4+1+4+1+1+1+3+2+3+10 = 36
 //	lists: each is a heading plus at most its budget (omission notice
 //	included): signers 1+12, targets 1+14, exclusions 1+12
-//	Verification section: heading 1 + paragraphs at most 15 (with a passkey
-//	signer) + URL at most 3 (190 characters at 70 per row) = 19
+//	Verification section: heading 1 + paragraphs at most 18 (with a passkey
+//	signer and a server URL of maxServerURL characters) + URL at most 3 (190
+//	characters at 70 per row) = 22
 //
-// Fields and signers take at most 34 + 13 = 47 rows, so they always fit on
+// Fields and signers take at most 36 + 13 = 49 rows, so they always fit on
 // page one and no page break comes before the targets. Page two then holds at
-// most targets, exclusions and the Verification section: 15 + 13 + 19 = 47
+// most targets, exclusions and the Verification section: 15 + 13 + 22 = 50
 // rows. Raising a limit is safe while both sums stay within 50.
 const (
+	// personRows shows a name of 40 characters in full, even if each of them
+	// takes the six columns of U+XXXX.
+	personRows       = 4
 	notesRows        = 10
 	signersBudget    = 12
 	targetsBudget    = 14
 	exclusionsBudget = 12
 )
 
-func letter(b bundle.Bundle, verifyURL string) [][]letterLine {
+// letter lays out the visible text. The two addresses are optional: the server
+// that answers revocation queries, and the page to check the letter on.
+func letter(b bundle.Bundle, serverURL, verifyURL string) [][]letterLine {
 	g := b.Grant
 	var blocks []block
 	field := func(label, text string, maxRows int) {
@@ -131,10 +138,10 @@ func letter(b bundle.Bundle, verifyURL string) [][]letterLine {
 	field("Grant ID      ", g.GrantID, 1)
 	field("Organisation  ", org, 2)
 	field("Domains       ", noneIfEmpty(g.OrgDomains), 3)
-	field("Tester        ", g.Tester.Name, 3)
+	field("Tester        ", g.Tester.Name, personRows)
 	testerKey := canon.Sum(g.Tester.PublicKey)
 	field("Tester key    ", "SHA-256 "+base64.StdEncoding.EncodeToString(testerKey[:]), 1)
-	field("Contact       ", g.Contact, 3)
+	field("Contact       ", g.Contact, personRows)
 	field("From (UTC)    ", g.NotBefore.Format(time.RFC3339Nano)+" inclusive", 1)
 	field("Until (UTC)   ", g.NotAfter.Format(time.RFC3339Nano)+" exclusive", 1)
 	checkpointTime := ""
@@ -180,7 +187,7 @@ func letter(b bundle.Bundle, verifyURL string) [][]letterLine {
 	// The closing section stays whole: heading, paragraphs and the URL.
 	section := block{{text: "Verification", heading: true}}
 	passkey := slices.ContainsFunc(b.Keys, func(k bundle.KeyProof) bool { return k.Enrolment.Entry.Alg == sig.WebAuthn })
-	for _, text := range verifyInstructions(passkey) {
+	for _, text := range verifyInstructions(passkey, serverURL) {
 		section = append(section, textBlock(wrapHang("", text, 0))...)
 	}
 	if verifyURL != "" {
@@ -253,19 +260,25 @@ func paginate(blocks []block, section block) [][]letterLine {
 }
 
 // verifyInstructions is fixed text, wrapped as paragraphs; it states the
-// decision rule and what the non-valid statuses of verdict v3 mean. The last
+// decision rule and what the non-valid statuses of the verdict mean. The last
 // paragraph is the closing qualification. A passkey signature needs the
-// relying party settings too.
-func verifyInstructions(passkey bool) []string {
-	webAuthn := ""
+// relying party settings too. Without a server nothing can show a revocation,
+// so the letter says that it cannot be confirmed as it stands.
+func verifyInstructions(passkey bool, serverURL string) []string {
+	options := ""
+	revocation := "This letter names no server, so it cannot be confirmed offline: a revocation goes unnoticed and the result is valid-with-warnings (revocation_unchecked) at best. Ask the issuer for the server address and add --server-url ADDRESS. Without it the check also fails once the checkpoint is 24 hours old (see Checkpoint)."
+	if serverURL != "" {
+		options = " --server-url " + serverURL
+		revocation = "The server named there says whether the grant was revoked. The log key signs its answer, so a false one is not accepted."
+	}
 	if passkey {
-		webAuthn = " --rp-id ID --allowed-origin ORIGIN (the site used for the passkeys)"
+		options += " --rp-id ID --allowed-origin ORIGIN (the site used for the passkeys)"
 	}
 	return []string{
-		"Verify the attached " + AttachmentName + " with a trusted log key: scopex pdf verify FILE --target TARGET --activity ACTIVITY --log-public-key KEYFILE --origin ORIGIN" + webAuthn + ".",
-		"This check needs a checkpoint younger than 24 hours (see Checkpoint). After that, ask the issuer for a fresh letter.",
+		"Verify the attached " + AttachmentName + " with a trusted log key: scopex pdf verify FILE --target TARGET --activity ACTIVITY --log-public-key KEYFILE --origin ORIGIN" + options + ".",
+		revocation,
 		"Test only when the status is valid for the exact target and activity. Any other status: do not test.",
-		"valid-with-warnings: authentic, but a warning applies (asserted target, unverified revocation or identity, a signer key that is revoked or only idp-member). target-partially-excluded: the host has excluded URLs or ports. activity-not-authorised: activity not listed or forbidden by a constraint. tester-unbound: the presenter did not prove the tester key.",
+		"valid-with-warnings: authentic, but a warning applies (asserted target, revocation not checked or not verified, a signer key that is revoked, only idp-member or missing from DNS). target-partially-excluded: the host has excluded URLs or ports. activity-not-authorised: activity not listed or forbidden by a constraint. tester-unbound: the presenter did not prove the tester key.",
 		"Basis org-domain: under a logged organisation domain. Basis asserted: the organisation claimed the asset and nobody proved it.",
 		"Visible text in this letter proves nothing.",
 	}
@@ -311,28 +324,28 @@ func selectorText(s grant.Selector) string {
 	return ""
 }
 
-// display converts s to WinAnsi bytes, one unit per code point. A code point
-// outside WinAnsi becomes one unit "U+XXXX", so it is never split.
+// display splits s into units of one character each. A character that the
+// letter's fonts lack, or that a reader could not see, becomes one unit
+// "U+XXXX", so it is never dropped, hidden or split.
 func display(s string) []string {
 	units := make([]string, 0, len(s))
 	for _, r := range s {
+		_, western := charmap.Windows1252.EncodeRune(r)
 		switch {
-		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+		case r == '\n' || r == '\r' || r == '\t':
 			units = append(units, " ")
+		case unicode.IsControl(r) || grant.Disguised(r) || (!western && (!unicode.IsPrint(r) || glyph(r) == 0)):
+			units = append(units, fmt.Sprintf("U+%04X", r))
 		default:
-			if b, ok := charmap.Windows1252.EncodeRune(r); ok {
-				units = append(units, string([]byte{b}))
-			} else {
-				units = append(units, fmt.Sprintf("U+%04X", r))
-			}
+			units = append(units, string(r))
 		}
 	}
 	return units
 }
 
 // wrapHang wraps text after prefix. Continuation rows start with hang spaces.
-// WinAnsi covers the built-in fonts. Display other code points explicitly;
-// the attachment keeps all original Unicode and remains the source of truth.
+// The rows are for reading only: the attachment keeps the original text and
+// remains the source of truth.
 // Rows break at spaces where possible, else inside an unbroken string, never
 // inside a U+XXXX unit. Spaces are dropped only at a soft break.
 func wrapHang(prefix, text string, hang int) []string {
@@ -342,8 +355,8 @@ func wrapHang(prefix, text string, hang int) []string {
 	for start := 0; ; {
 		width := lineWidth - len(lead)
 		end, size := start, 0
-		for end < len(units) && size+len(units[end]) <= width {
-			size += len(units[end])
+		for end < len(units) && size+utf8.RuneCountInString(units[end]) <= width {
+			size += utf8.RuneCountInString(units[end])
 			end++
 		}
 		if end == len(units) {
@@ -375,7 +388,20 @@ func renderPage(lines []letterLine, number, total int) []byte {
 	var out bytes.Buffer
 	// Hex strings keep every user-controlled byte outside the PDF operator syntax.
 	writeText := func(s string, y, size int, font string) {
-		fmt.Fprintf(&out, "BT /%s %d Tf 1 0 0 1 43 %d Tm <%x> Tj ET\n", font, size, y, s)
+		fmt.Fprintf(&out, "BT /%s %d Tf 1 0 0 1 43 %d Tm", font, size, y)
+		current := font
+		for _, run := range textRuns(s) {
+			next := font
+			if run.embedded {
+				next = "Unicode"
+			}
+			if next != current {
+				fmt.Fprintf(&out, " /%s %d Tf", next, size)
+				current = next
+			}
+			fmt.Fprintf(&out, " <%x> Tj", run.codes)
+		}
+		fmt.Fprintln(&out, " ET")
 	}
 	// Use a literal string for the fixed title, separate from all grant data.
 	fmt.Fprintln(&out, "BT /Heading 19 Tf 1 0 0 1 43 789 Tm (Scopex authorisation letter) Tj ET")
