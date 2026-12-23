@@ -311,7 +311,7 @@ func TestAudit(t *testing.T) {
 		l.Append(t, logtest.Time, issueKept, issueRevoked, l.RevokeKey("b", logtest.Time), l.RevokeGrant(t, revoked, "a", logtest.Time))
 		return l
 	}
-	sound := []string{"unchanged", "identity evidence not kept", "database not upgraded yet"}
+	sound := []string{"unchanged", "identity evidence not kept", "older checkpoints not kept", "database not upgraded yet"}
 	for _, tc := range []struct{ name, change string }{
 		{"unchanged", ""},
 		{"leaf changed", "UPDATE leaves SET body = CAST(replace(CAST(body AS TEXT), 'idp-admin', 'idp-member') AS BLOB) WHERE idx = 1"},
@@ -330,6 +330,18 @@ func TestAudit(t *testing.T) {
 		{"key fingerprint changed", "UPDATE signer_keys SET fingerprint = zeroblob(32) WHERE key_id = 'a'"},
 		{"domain released", "DELETE FROM organisation_domains"},
 		{"domain held without a registration", "INSERT INTO organisation_domains VALUES ('free.test', 'test')"},
+		{"key row without a leaf", `INSERT INTO signer_keys (org_id, key_id, fingerprint, add_idx) VALUES ('test', 'c', zeroblob(32), 6)`},
+		{"key row behind the last leaf", `INSERT INTO signer_keys (org_id, key_id, fingerprint, add_idx) VALUES ('test', 'c', zeroblob(32), 99)`},
+		{"grant row without a leaf", `INSERT INTO grants (id, org_id, digest, issue_idx, body, signatures)
+			SELECT 'BBBBBBBBBBBBBBBBBBBBBBBBBB', org_id, zeroblob(32), 0, body, signatures FROM grants WHERE issue_idx = 3`},
+		{"revocation of a grant without a leaf", "UPDATE grants SET revoke_idx = 5 WHERE issue_idx = 3"},
+		{"tree hash without a leaf", "INSERT INTO hashes SELECT MAX(idx) + 50, zeroblob(32) FROM hashes"},
+		{"older checkpoint damaged", "UPDATE checkpoints SET signed = X'00' WHERE size = 3"},
+		{"older checkpoint of another tree", `UPDATE checkpoints SET signed = CAST(replace(CAST(signed AS TEXT), char(10) || '3' || char(10), char(10) || '2' || char(10)) AS BLOB),
+			size = 2 WHERE size = 3`},
+		{"older checkpoint under another size", "UPDATE checkpoints SET size = 2 WHERE size = 3"},
+		{"older checkpoints out of order", "UPDATE checkpoints SET serial = 99 WHERE size = 3"},
+		{"older checkpoints not kept", "DELETE FROM checkpoints WHERE size < 7"},
 		// Schema version 1 has no table of domains.
 		{"database not upgraded yet", `DROP TABLE organisation_domains; DROP INDEX grants_by_issue; DROP INDEX grants_by_revocation;
 			UPDATE scopex_schema SET version = 1`},
@@ -346,8 +358,8 @@ func TestAudit(t *testing.T) {
 			var done, total int64
 			err := logsign.Audit(t.Context(), l.Store, l.Signer, func(d, n int64) { done, total = d, n })
 			if !slices.Contains(sound, tc.name) {
-				if !errors.Is(err, logsign.ErrHeadMismatch) {
-					t.Fatalf("got %v, want ErrHeadMismatch", err)
+				if !errors.Is(err, logsign.ErrHeadMismatch) && !errors.Is(err, store.ErrInconsistent) {
+					t.Fatalf("got %v, want ErrHeadMismatch or ErrInconsistent", err)
 				}
 				return
 			}
@@ -355,5 +367,19 @@ func TestAudit(t *testing.T) {
 				t.Fatalf("audit of a sound log: %v after %d of %d leaves", err, done, total)
 			}
 		})
+	}
+}
+
+func TestAuditOfALogThatGrows(t *testing.T) {
+	l := logtest.New(t)
+	l.Append(t, logtest.Time, logtest.Register(logtest.OrgID, "example.test"), l.AddKey(t, "a"), l.AddKey(t, "b"))
+	g, issue := l.Issue(t, "a")
+	l.Append(t, logtest.Time, issue)
+	err := logsign.Audit(t.Context(), l.Store, l.Signer, func(int64, int64) {
+		l.Append(t, logtest.Time, logtest.Register("second", "second.test"), l.RevokeKey("b", logtest.Time),
+			l.RevokeGrant(t, g, "a", logtest.Time))
+	})
+	if err != nil || leaves(t, l) != 7 {
+		t.Fatalf("got %v with %d leaves", err, leaves(t, l))
 	}
 }

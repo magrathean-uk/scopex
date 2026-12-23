@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,8 +46,24 @@ const (
 	descOnlineServer = "Public origin `URL` of the scopexd server, such as https://scopex.example.test. Type it yourself, as its operator gave it to you. Required."
 	descTokenFile    = "Private `file` with the token from 'scopex tester signup'. Required."
 	descOnlineGrant  = "Grant `ID`, as 'scopex tester draft' printed it. Required."
+	descOwnKey       = "Your Ed25519 public key `file`. A grant for another key is refused. Default: the file that 'scopex tester signup' wrote beside the token file."
 
 	answerBytes = 64 << 10
+	// maxDraftBytes leaves room for what the bundle adds to the grant, such as a
+	// timestamp proof, below the largest bundle that a letter can carry.
+	maxDraftBytes = pdfcarrier.MaxBundleBytes - 512<<10
+)
+
+// Words from a server are printed only if they stand here. Any other word could
+// be made up to read like a result.
+var (
+	knownCodes = []string{"busy", "conflict", "csrf", "expected_json", "forbidden", "internal_error", "invalid_draft", "invalid_json",
+		"invalid_request", "invalid_url", "key_proof_invalid", "log_behind_witness", "log_damaged", "method_not_allowed", "not_found",
+		"not_ready", "quota_exceeded", "rate_limited", "request_key_reused", "request_timeout", "request_too_large",
+		"tester_token_required", "unexpected_body"}
+	knownFields = []string{"v", "org_id", "tester_id", "request_key", "log_origin", "org_domains", "tester.name", "tester.public_key",
+		"targets", "exclusions", "not_before", "not_after", "activities", "constraints.flags", "constraints.business_hours",
+		"constraints.business_hours.timezone", "constraints.business_hours.start", "constraints.business_hours.end", "contact", "notes"}
 )
 
 var errAnswer = errors.New("the server's answer is not usable; check that -server is the address of a Scopex server and that this program is up to date")
@@ -84,6 +101,48 @@ func openAccount(f *flag.FlagSet, origin, tokenPath string) (account, error) {
 	return account{client, token}, nil
 }
 
+// ownKeyFile names the file beside a token that holds the public key of its account.
+func ownKeyFile(tokenPath string) string { return tokenPath + ".pub" }
+
+// ownKey returns the tester's own public key, because the server's word cannot
+// show whom a grant is for. It is nil for a token that was saved without one.
+func ownKey(f *flag.FlagSet, tokenPath, keyPath string) (ed25519.PublicKey, error) {
+	if keyPath != "" {
+		key, err := publicEd(keyPath)
+		if err != nil {
+			return nil, flagError(f, "tester-key", "must name a file with your Ed25519 public key")
+		}
+		return key, nil
+	}
+	if available(ownKeyFile(tokenPath)) {
+		return nil, nil
+	}
+	key, err := publicEd(ownKeyFile(tokenPath))
+	if err != nil {
+		return nil, errors.New("the file beside the token file, with .pub added to its name, does not hold your Ed25519 public key; give the key with -tester-key")
+	}
+	return key, nil
+}
+
+// showTester says whom a grant names, and adds it to the JSON answer. own is nil
+// if there was no key to compare with.
+func (c *command) showTester(tester grant.Tester, own ed25519.PublicKey, result map[string]any) {
+	digest := canon.Sum(tester.PublicKey)
+	fingerprint := base64.StdEncoding.EncodeToString(digest[:])
+	result["tester_key_fingerprint"] = fingerprint
+	result["tester_key_checked"] = own != nil
+	result["untrusted_text"] = map[string]string{"tester_name": tester.Name}
+	if c.json {
+		return
+	}
+	compared := "it is yours"
+	if own == nil {
+		compared = "NOT compared with yours: do that, or give your public key with -tester-key"
+	}
+	fmt.Fprintf(c.err, "tester key: SHA-256 %s (%s)\ntester name, written by the tester and checked by nobody: %s\n",
+		fingerprint, compared, strconv.Quote(shown(tester.Name)))
+}
+
 // ask sends a request and reads the JSON object of the answer.
 func (a account) ask(ctx context.Context, method, path string, body any) (answer, error) {
 	r := remote.Request{Method: method, Path: path, Token: a.token, Limit: answerBytes}
@@ -117,8 +176,6 @@ func explain(err error, known map[string]string) error {
 		wait = "in " + failed.RetryAfter.String()
 	}
 	switch text := known[failed.Code]; {
-	case failed.Field != nil:
-		return fmt.Errorf("the server refused the draft: %w", failed.Field)
 	case text != "":
 		return errors.New(text)
 	case failed.Code == "tester_token_required":
@@ -127,8 +184,10 @@ func explain(err error, known map[string]string) error {
 		return errors.New("a limit of the server is reached; ask its operator, or try again " + wait)
 	case failed.Kind == remote.ErrRateLimited && failed.RetryAfter > 0:
 		return errors.New("the server takes no more requests from here for now; try again " + wait)
-	case failed.Code != "":
+	case slices.Contains(knownCodes, failed.Code):
 		return fmt.Errorf("%w (error code %s)", err, failed.Code)
+	case failed.Code != "":
+		return fmt.Errorf("%w (HTTP status %d, unknown error code)", err, failed.Status)
 	}
 	return err
 }
@@ -138,7 +197,8 @@ func (c *command) testerSignupOnline(ctx context.Context, args []string) (int, e
 	server := f.String("server", "", descOnlineServer)
 	keyPath := f.String("key", "", descTesterKey+" It stays here: only the public key and a signature are sent.")
 	name := f.String("name", "", "Tester `name` for the account, up to 200 characters. It stands in every grant. Required.")
-	tokenPath := f.String("token-file", "", "New private `file` for the token. It must not already exist. Required.")
+	tokenPath := f.String("token-file", "", "New private `file` for the token. It must not already exist. Your public key is written beside it, "+
+		"to the same name with .pub added. Required.")
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
@@ -163,6 +223,14 @@ func (c *command) testerSignupOnline(ctx context.Context, args []string) (int, e
 	fingerprint, err := sig.KeyFingerprint(sig.Ed25519, public)
 	if err != nil {
 		return 2, err
+	}
+	// The file may be there from an earlier sign-up, or be the key's own one.
+	keyFile := ownKeyFile(*tokenPath)
+	keySaved := !available(keyFile)
+	if keySaved {
+		if saved, err := publicEd(keyFile); err != nil || !saved.Equal(public) {
+			return 2, flagError(f, "token-file", "needs the same name with .pub added for your public key, and that file holds something else; choose another path")
+		}
 	}
 
 	guest := account{Client: client}
@@ -193,7 +261,13 @@ func (c *command) testerSignupOnline(ctx context.Context, args []string) (int, e
 		!authz.ValidToken(token) || created.field("expires_at", &expires) != nil {
 		return 2, errAnswer
 	}
-	if err := writeFile(*tokenPath, []byte(token+"\n"), 0o600); err != nil {
+	if !keySaved {
+		err = writeFile(keyFile, []byte(base64.StdEncoding.EncodeToString(public)+"\n"), 0o644)
+	}
+	if err == nil {
+		err = writeFile(*tokenPath, []byte(token+"\n"), 0o600)
+	}
+	if err != nil {
 		return 2, fmt.Errorf("the account exists, but its token was not saved and is lost; sign up again with the same key and another -token-file: %w", err)
 	}
 	if goos == "windows" {
@@ -286,6 +360,7 @@ func (c *command) testerDraft(ctx context.Context, args []string) (int, error) {
 	server := f.String("server", "", descOnlineServer)
 	tokenPath := f.String("token-file", "", descTokenFile)
 	in := f.String("in", "", "JSON draft `file`, instead of the draft flags. The server replaces the tester, the domains, the log origin and the time of issue in it.")
+	keyPath := f.String("tester-key", "", descOwnKey)
 	out := f.String("out", "", newFile("canonical grant")+" It gets the draft as the server stored it. Required.")
 	requestKey := f.String("request-key", "", "`Key` that marks repeats of one request, up to 64 letters, digits, dots, hyphens and underscores. "+
 		"Default: worked out from the content of the draft, so that the same draft is not stored twice.")
@@ -312,6 +387,10 @@ func (c *command) testerDraft(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	own, err := ownKey(f, *tokenPath, *keyPath)
+	if err != nil {
+		return 2, err
+	}
 	if err := checkOutput(f, "out", *out, false); err != nil {
 		return 2, err
 	}
@@ -323,7 +402,7 @@ func (c *command) testerDraft(ctx context.Context, args []string) (int, error) {
 	if *in != "" {
 		mixed := false
 		f.Visit(func(fl *flag.Flag) {
-			mixed = mixed || !slices.Contains([]string{"server", "token-file", "in", "out", "request-key"}, fl.Name)
+			mixed = mixed || !slices.Contains([]string{"server", "token-file", "tester-key", "in", "out", "request-key"}, fl.Name)
 		})
 		if mixed {
 			return 2, errors.New("choose a JSON draft or draft flags")
@@ -390,12 +469,20 @@ func (c *command) testerDraft(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
-	stored, err := tester.Do(ctx, remote.Request{Method: http.MethodPost, Path: "/v1/tester/drafts", Body: wire,
+	if len(wire) > maxDraftBytes {
+		return 2, fmt.Errorf("the draft was not sent: it has %d bytes, and a grant of more than %d may not fit into a letter with its proofs; split the scope into several drafts",
+			len(wire), maxDraftBytes)
+	}
+	stored, status, err := tester.DoStatus(ctx, remote.Request{Method: http.MethodPost, Path: "/v1/tester/drafts", Body: wire,
 		Token: tester.token, Limit: pdfcarrier.MaxBundleBytes})
 	if err != nil {
+		if failed, ok := errors.AsType[*remote.Error](err); ok && failed.Field != nil && slices.Contains(knownFields, failed.Field.Field) {
+			return 2, fmt.Errorf("the server refused the draft: %w", failed.Field)
+		}
 		explained := explain(err, map[string]string{
 			"forbidden":          "the organisation has not allowed your key, or -org names another one; ask it for an invitation and redeem that with 'scopex tester join'",
 			"request_key_reused": "an earlier draft with other content has this -request-key; choose another key",
+			"request_too_large":  "the draft is larger than this server accepts; split the scope into several drafts, or ask its operator",
 		})
 		if errors.Is(err, remote.ErrUnreachable) {
 			explained = fmt.Errorf("%w; the same command does not store a second draft", explained)
@@ -408,6 +495,15 @@ func (c *command) testerDraft(ctx context.Context, args []string) (int, error) {
 	}
 	if !sameDraft(draft, g) {
 		return 2, errors.New("the draft that the server stored is not the one that was sent, so it was not saved here; let nobody sign it and ask the operator of the server")
+	}
+	if own != nil && !own.Equal(ed25519.PublicKey(g.Tester.PublicKey)) {
+		return 2, errors.New("the draft that the server stored names another tester key than yours, so it was not saved here; let nobody sign it. " +
+			"Check that the token and the key belong together, then ask the operator of the server")
+	}
+	if status == http.StatusOK {
+		if err := c.repeatedDraft(ctx, tester, g.GrantID); err != nil {
+			return 2, err
+		}
 	}
 	if err := writeFile(*out, stored, 0o600); err != nil {
 		return 2, fmt.Errorf("the server has the draft, but it was not saved here; run the same command again with an unused -out: %w", err)
@@ -422,7 +518,28 @@ func (c *command) testerDraft(ctx context.Context, args []string) (int, error) {
 		fmt.Fprintf(c.err, "note: %d of %d targets are not under a domain that the organisation proved. They verify as valid-with-warnings at best, and an AI agent refuses them unless its operator accepts the claim\n",
 			asserted, len(g.Targets))
 	}
-	return 0, c.output(map[string]string{"grant_id": g.GrantID}, g.GrantID)
+	result := map[string]any{"grant_id": g.GrantID}
+	c.showTester(g.Tester, own, result)
+	return 0, c.output(result, g.GrantID)
+}
+
+// repeatedDraft refuses a draft of an earlier request that nobody can sign any
+// more. The server gives it back for the same request key in every state.
+func (c *command) repeatedDraft(ctx context.Context, tester account, id string) error {
+	reply, err := tester.ask(ctx, http.MethodGet, "/v1/grants/"+id+"/state", nil)
+	var state grantState
+	if err == nil {
+		state, err = readState(reply)
+	}
+	if err != nil {
+		fmt.Fprintln(c.err, "note: the server had this draft already, and what became of it could not be asked; run 'scopex tester status'")
+		return nil
+	}
+	became := map[string]string{"issued": "was issued", "revoked": "was issued and revoked", "expired": "has ended"}[state.Status]
+	if became == "" {
+		return nil
+	}
+	return fmt.Errorf("no new draft: the same one was sent before and %s (grant ID %s); for a new one choose another -request-key", became, id)
 }
 
 // checkDraft applies the rules for a new grant before anything is sent, and
@@ -553,6 +670,7 @@ func (c *command) testerLetter(ctx context.Context, args []string) (int, error) 
 	f := flags("tester letter")
 	server := f.String("server", "", descOnlineServer+" The letter prints it, so that a reader can check revocation.")
 	tokenPath := f.String("token-file", "", descTokenFile)
+	keyPath := f.String("tester-key", "", descOwnKey)
 	id := f.String("grant-id", "", descOnlineGrant)
 	out := f.String("out", "", newFile("PDF")+" Required.")
 	logPublicKey := f.String("log-public-key", "", descLogPublic+" Get it from the operator by another way than this server. Required.")
@@ -575,6 +693,10 @@ func (c *command) testerLetter(ctx context.Context, args []string) (int, error) 
 		return 2, err
 	}
 	if err := flagsRequired(f, "log-public-key"); err != nil {
+		return 2, err
+	}
+	own, err := ownKey(f, *tokenPath, *keyPath)
+	if err != nil {
 		return 2, err
 	}
 	if err := checkOutput(f, "out", *out, false); err != nil {
@@ -615,6 +737,9 @@ func (c *command) testerLetter(ctx context.Context, args []string) (int, error) 
 	if b.Grant.GrantID != *id {
 		return 2, errors.New("no PDF written: the server sent the bundle of another grant")
 	}
+	if own != nil && !own.Equal(ed25519.PublicKey(b.Grant.Tester.PublicKey)) {
+		return 2, errors.New("no PDF written: the grant names another tester key than yours, so it does not allow you to test")
+	}
 	if verdict.Status == verify.Revoked {
 		return 2, errors.New("no PDF written: the grant was revoked, so stop testing")
 	}
@@ -624,6 +749,10 @@ func (c *command) testerLetter(ctx context.Context, args []string) (int, error) 
 		note += ", and the grant was not revoked just now"
 	} else {
 		note += "; revocation was not checked (" + revocations.problem() + ")"
+	}
+	keyRevoked := slices.Contains(verdict.Reasons, verify.KeyRevokedAfterIssuance)
+	if keyRevoked {
+		note += "; WARNING: a key that signed the grant was revoked after the issue, so ask the organisation before you test"
 	}
 	if verdict.Status == verify.Expired {
 		note += "; the window of the grant has already ended"
@@ -643,11 +772,15 @@ func (c *command) testerLetter(ctx context.Context, args []string) (int, error) 
 	if !c.json {
 		fmt.Fprintln(c.err, note)
 	}
-	return 0, c.output(map[string]any{"grant_id": b.Grant.GrantID, "bundle_verified": true, "revocation_checked": checked}, "letter built")
+	result := map[string]any{"grant_id": b.Grant.GrantID, "bundle_verified": true, "revocation_checked": checked,
+		"key_revoked_after_issuance": keyRevoked}
+	c.showTester(b.Grant.Tester, own, result)
+	return 0, c.output(result, "letter built")
 }
 
 func init() {
 	const noSecret = " The token is a secret: it is read from its file and never printed."
+	const whom = "Standard error gives the fingerprint of the tester key and the tester name in the grant, and says if there was no key of yours to compare with. "
 	addHelp(map[string]cmdHelp{
 		"tester signup": {
 			summary: "Create a tester account on a scopexd server and save its token. It asks the server for a nonce and proves with it that you hold the private key. " +
@@ -656,6 +789,8 @@ func init() {
 			output: "Final outcome: 'tester account ready' on standard output, then the tester ID, the fingerprint of your key and the end of the token. " +
 				"An organisation can allow you by the fingerprint, or give you an invitation code for 'scopex tester join'.\n" +
 				"The token is written to -token-file with owner-only permissions and is never printed. scopex-mcp takes the same file as --server-token-file.\n" +
+				"Your public key is written beside it, to the same name with .pub added, so that 'scopex tester draft' and 'scopex tester letter' " +
+				"can refuse a grant for somebody else. Keep the two files together.\n" +
 				"With --json the tester ID, the fingerprint and the end of the token are printed as JSON." + windowsNote,
 		},
 		"tester join": {
@@ -667,11 +802,12 @@ func init() {
 			summary: "Send a draft grant to an organisation that allowed you. The draft is checked here before it is sent, with the rules that the server applies. " +
 				"The organisation then reviews and signs it on the server: give it the grant ID." + noSecret,
 			output: "Returned value: the grant ID, complete and alone on one line of standard output. The draft as the server stored it is written to -out, " +
-				"after a check that it says what you sent.\n" +
-				"With --json the identifier is printed as JSON.\n" +
-				"Standard error says how many targets are not under a domain that the organisation proved.\n" +
+				"after a check that it says what you sent and names your key.\n" +
+				whom + "It also says how many targets are not under a domain that the organisation proved.\n" +
+				"With --json the identifier and the tester are printed as JSON.\n" +
 				"Partial result: if the server gave no answer or the file could not be written, the draft may exist already. " +
-				"Run the same command again: you get the stored draft and no second one.",
+				"Run the same command again: you get the stored draft and no second one. " +
+				"If it was issued in the meantime, revoked or has ended, the command says so and exits with status 2. For a new draft with the same content give another -request-key.",
 		},
 		"tester status": {
 			summary: "Ask the server what became of a draft." + noSecret,
@@ -682,10 +818,11 @@ func init() {
 		},
 		"tester letter": {
 			summary: "Fetch the bundle of an issued grant, verify it with the log key that you trust, ask whether the grant was revoked and build the PDF letter. " +
-				"A bundle that does not verify, or a revoked grant, gives no letter." + noSecret,
-			output: "Final outcome: 'letter built' on standard output. The PDF is written to -out. Standard error says what was checked.\n" +
+				"A bundle that does not verify, a grant for another tester key or a revoked grant gives no letter." + noSecret,
+			output: "Final outcome: 'letter built' on standard output. The PDF is written to -out. Standard error says what was checked, " +
+				"and warns if a key that signed the grant was revoked later.\n" + whom + "\n" +
 				"The letter does not say that a target is in scope. Before you test, run 'scopex pdf verify' for the exact target and activity.\n" +
-				"With --json the grant ID, bundle_verified and revocation_checked are printed as JSON.",
+				"With --json the grant ID, bundle_verified, revocation_checked, key_revoked_after_issuance and the tester are printed as JSON.",
 		},
 	})
 }

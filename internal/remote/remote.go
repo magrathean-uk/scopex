@@ -166,9 +166,16 @@ type Request struct {
 // Do sends a request and returns the body of a 200 or 201 answer. A failure is
 // an *Error.
 func (c *Client) Do(ctx context.Context, r Request) ([]byte, error) {
+	data, _, err := c.DoStatus(ctx, r)
+	return data, err
+}
+
+// DoStatus is Do for a route on which 200 and 201 mean different things. It also
+// returns the HTTP status.
+func (c *Client) DoStatus(ctx context.Context, r Request) ([]byte, int, error) {
 	req, err := http.NewRequestWithContext(ctx, r.Method, c.origin+r.Path, bytes.NewReader(r.Body))
 	if err != nil {
-		return nil, &Error{Kind: ErrRefused, Class: "request"}
+		return nil, 0, &Error{Kind: ErrRefused, Class: "request"}
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Cache-Control", "no-cache")
@@ -180,23 +187,23 @@ func (c *Client) Do(ctx context.Context, r Request) ([]byte, error) {
 	}
 	res, err := c.client.Do(req)
 	if err != nil {
-		return nil, &Error{Kind: ErrUnreachable, Class: errorClass(err)}
+		return nil, 0, &Error{Kind: ErrUnreachable, Class: errorClass(err)}
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusCreated {
-		return nil, refusal(res)
+		return nil, res.StatusCode, refusal(res)
 	}
 	if res.ContentLength > int64(r.Limit) {
-		return nil, &Error{Kind: ErrInvalidAnswer, Status: res.StatusCode, Class: "too-large"}
+		return nil, res.StatusCode, &Error{Kind: ErrInvalidAnswer, Status: res.StatusCode, Class: "too-large"}
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, int64(r.Limit)+1))
 	if err != nil {
-		return nil, &Error{Kind: ErrUnreachable, Status: res.StatusCode, Class: errorClass(err)}
+		return nil, res.StatusCode, &Error{Kind: ErrUnreachable, Status: res.StatusCode, Class: errorClass(err)}
 	}
 	if len(data) > r.Limit {
-		return nil, &Error{Kind: ErrInvalidAnswer, Status: res.StatusCode, Class: "too-large"}
+		return nil, res.StatusCode, &Error{Kind: ErrInvalidAnswer, Status: res.StatusCode, Class: "too-large"}
 	}
-	return data, nil
+	return data, res.StatusCode, nil
 }
 
 var (

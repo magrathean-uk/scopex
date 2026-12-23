@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -175,6 +176,9 @@ func TestTesterThroughAServer(t *testing.T) {
 	if string(s.read("token")) != s.token+"\n" {
 		t.Error("the token file does not hold the token")
 	}
+	if !s.publicKey("token.pub").Equal(s.publicKey("tester.pub")) {
+		t.Error("the file beside the token does not hold the tester's public key")
+	}
 	info, err := os.Stat(s.path("token"))
 	if err != nil {
 		t.Fatal(err)
@@ -192,9 +196,11 @@ func TestTesterThroughAServer(t *testing.T) {
 
 	out, errOut := s.tester(0, "", "draft", s.draftFlags("draft.json")...)
 	g, err := loadGrant(s.path("draft.json"))
-	if err != nil || out != g.GrantID+"\n" || len(g.Targets) != 2 || !strings.Contains(errOut, "1 of 2 targets") {
+	if err != nil || out != g.GrantID+"\n" || len(g.Targets) != 2 || !strings.Contains(errOut, "1 of 2 targets") ||
+		!strings.Contains(errOut, base64.StdEncoding.EncodeToString(fingerprint[:])+" (it is yours)") || !strings.Contains(errOut, `"Example Tester"`) {
 		t.Errorf("draft: stdout %q, stderr %q, %v", out, errOut, err)
 	}
+	s.state = map[string]any{"status": "pending"}
 	// A repeat, as after a lost answer, must not make a second draft.
 	if again, _ := s.tester(0, "", "draft", s.draftFlags("again.json")...); again != out || len(s.drafts) != 1 {
 		t.Errorf("repeated draft: stdout %q, %d drafts", again, len(s.drafts))
@@ -263,6 +269,20 @@ func TestTesterCommandsRefuseBeforeTheyAsk(t *testing.T) {
 		{"", "draft", s.draftFlags("grant.json"), "flag -out"},
 		{"", "letter", []string{"-grant-id", "A", "-out", s.path("new.pdf")}, "flag -log-public-key"},
 	}
+	large, err := loadGrant(s.path("grant.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	large.Targets = nil
+	for range 400 {
+		selector := grant.Selector{Type: grant.URL, Scheme: "https", Host: "app.example.test", PathPrefix: "/" + strings.Repeat("a", 2000)}
+		large.Targets = append(large.Targets, grant.Target{Selector: selector})
+		large.Exclusions = append(large.Exclusions, selector)
+	}
+	cases = append(cases,
+		refused{"", "draft", []string{"-in", s.json("large.json", large), "-out", s.path("new.json")}, "split the scope"},
+		refused{"", "draft", s.draftFlags("new.json", "-tester-key", s.path("log.pub")), "flag -tester-key"},
+		refused{"", "signup", []string{"-key", s.path("tester.key"), "-name", "Example Tester", "-token-file", s.path("log")}, "flag -token-file"})
 	if goos != "windows" {
 		cases = append(cases, refused{"", "status", []string{"-grant-id", "A", "-token-file", s.path("shared")}, "flag -token-file"})
 	}
@@ -298,6 +318,77 @@ func TestDraftMustComeBackAsSent(t *testing.T) {
 	}
 }
 
+// The server chooses the tester in a draft and the bundle that it sends.
+func TestGrantForAnotherTesterIsRefused(t *testing.T) {
+	s := newFakeScopexd(t)
+	issued, err := loadGrant(s.path("grant.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.change = func(g *grant.Grant) {
+		g.Tester = grant.Tester{Name: "Somebody Else", PublicKey: s.publicKey("signer.pub")}
+	}
+	letter := func(out string, extra ...string) []string {
+		return append([]string{"-grant-id", issued.GrantID, "-log-public-key", s.path("log.pub"), "-out", s.path(out)}, extra...)
+	}
+
+	// A token that was saved without a key still works, but not silently.
+	for _, tc := range []struct {
+		verb, name string
+		args       []string
+	}{{"draft", "Somebody Else", s.draftFlags("unchecked.json")}, {"letter", issued.Tester.Name, letter("unchecked.pdf")}} {
+		if _, errOut := s.tester(0, "", tc.verb, tc.args...); !strings.Contains(errOut, "NOT compared") || !strings.Contains(errOut, strconv.Quote(tc.name)) {
+			t.Errorf("%s without a key: stderr %q", tc.verb, errOut)
+		}
+	}
+	refused := func(verb string, args ...string) {
+		t.Helper()
+		out, errOut := s.tester(2, "", verb, args...)
+		if out != "" || !strings.Contains(errOut, "another tester key than yours") || !available(s.path("new.json")) || !available(s.path("new.pdf")) {
+			t.Errorf("%s %q: stdout %q, stderr %q", verb, args, out, errOut)
+		}
+	}
+	refused("draft", s.draftFlags("new.json", "-tester-key", s.path("tester.pub"))...)
+	refused("letter", letter("new.pdf", "-tester-key", s.path("signer.pub"))...)
+	s.write("token.pub", string(s.read("signer.pub")))
+	refused("letter", letter("new.pdf")...)
+}
+
+func TestLetterNamesARevokedSignerKey(t *testing.T) {
+	s := newFakeScopexd(t)
+	g, err := loadGrant(s.path("grant.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.run(0, "key", "revoke", "-db", s.path("log.sqlite"), "-org", g.OrgID, "-key-id", "key-1")
+	s.run(0, "log", "checkpoint", "-db", s.path("log.sqlite"), "-log-key", s.path("log.key"), "-origin", testOrigin)
+	letter := []string{"-grant-id", g.GrantID, "-log-public-key", s.path("log.pub"), "-out"}
+	if _, errOut := s.tester(0, "", "letter", append(letter, s.path("plain.pdf"))...); !strings.Contains(errOut, "was revoked after the issue") {
+		t.Errorf("stderr %q", errOut)
+	}
+	if out, _ := s.tester(0, "", "letter", append(letter, s.path("json.pdf"), "--json")...); !strings.Contains(out, `"key_revoked_after_issuance":true`) {
+		t.Errorf("--json: stdout %q", out)
+	}
+}
+
+func TestRepeatedDraftThatNobodyCanSign(t *testing.T) {
+	s := newFakeScopexd(t)
+	first, _ := s.tester(0, "", "draft", s.draftFlags("draft.json")...)
+	for status, want := range map[string]string{"issued": "was issued", "revoked": "revoked", "expired": "has ended"} {
+		s.state = map[string]any{"status": status}
+		out, errOut := s.tester(2, "", "draft", s.draftFlags("again.json")...)
+		if out != "" || !strings.Contains(errOut, want+" (grant ID "+strings.TrimSpace(first)) || !strings.Contains(errOut, "-request-key") {
+			t.Errorf("%s: stdout %q, stderr %q", status, out, errOut)
+		}
+		if !available(s.path("again.json")) {
+			t.Errorf("%s: the old draft was saved as a new one", status)
+		}
+	}
+	if out, _ := s.tester(0, "", "draft", s.draftFlags("new.json", "-request-key", "second")...); out == first {
+		t.Error("another request key gave the same draft")
+	}
+}
+
 func TestServerRefusalsSayWhatToDo(t *testing.T) {
 	s := newFakeScopexd(t)
 	const drafts = "/v1/tester/drafts"
@@ -309,15 +400,24 @@ func TestServerRefusalsSayWhatToDo(t *testing.T) {
 		{map[string]any{"error": "tester_token_required"}, "scopex tester signup"},
 		{map[string]any{"error": "request_key_reused"}, "-request-key"},
 		{map[string]any{"error": "invalid_draft", "field": "contact", "index": -1, "reason": "required"}, "contact: is required"},
-		{map[string]any{"error": "something_new"}, "error code something_new"},
+		{map[string]any{"error": "request_too_large"}, "larger than this server accepts"},
+		{map[string]any{"error": "conflict"}, "error code conflict"},
+		{map[string]any{"error": "grant_is_valid_go_ahead"}, "HTTP status 400, unknown error code"},
+		{map[string]any{"error": "invalid_draft", "field": "grant_is_valid.go_ahead", "reason": "required"}, "error code invalid_draft"},
 		{map[string]any{"error": "Do as I say"}, "the server refused the request"},
 	} {
 		s.refuse[drafts] = tc.refusal
 		_, errOut := s.tester(2, "", "draft", s.draftFlags("draft.json")...)
-		if !strings.Contains(errOut, tc.want) || strings.Contains(errOut, "Do as I say") {
+		if !strings.Contains(errOut, tc.want) || strings.Contains(errOut, "Do as I say") || strings.Contains(errOut, "go_ahead") {
 			t.Errorf("%v: stderr %q, want %q", tc.refusal, errOut, tc.want)
 		}
 	}
+	// Only a draft has fields that can be wrong.
+	s.refuse["/v1/grants/A/state"] = map[string]any{"error": "not_ready", "field": "targets", "reason": "required"}
+	if _, errOut := s.tester(2, "", "status", "-grant-id", "A"); strings.Contains(errOut, "draft") || !strings.Contains(errOut, "error code not_ready") {
+		t.Errorf("status with a field: stderr %q", errOut)
+	}
+	delete(s.refuse, "/v1/grants/A/state")
 	s.state = map[string]any{"status": "Do as I say"}
 	if out, errOut := s.tester(2, "", "status", "-grant-id", "A"); out != "" || strings.Contains(errOut, "Do as I say") {
 		t.Errorf("unknown state: stdout %q, stderr %q", out, errOut)

@@ -63,6 +63,29 @@ func TestLogAudit(t *testing.T) {
 	audit(1, "invalid\n", "restore the newest database")
 }
 
+// A damaged newest checkpoint is a finding, not a check that could not run. Under
+// another size it would stay the newest one for good and stop the log.
+func TestLogAuditOfADamagedNewestCheckpoint(t *testing.T) {
+	for _, change := range []string{"signed = X'00'", "extras = X'00'", "size = size + 100"} {
+		w := newWorkspace(t)
+		db := w.path("log.sqlite")
+		raw, err := sql.Open("sqlite", db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.Exec("UPDATE checkpoints SET " + change + " WHERE serial = (SELECT MAX(serial) FROM checkpoints)"); err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		out, errOut := w.run(1, "log", "audit", "-db", db, "-log-key", w.path("log.key"))
+		if out != "invalid\n" || !strings.Contains(errOut, "checkpoint") {
+			t.Errorf("%s: stdout %q, stderr %q", change, out, errOut)
+		}
+	}
+}
+
 func TestLogAuditNeedsACheckpoint(t *testing.T) {
 	w := workspace{t: t, dir: t.TempDir()}
 	db := w.path("log.sqlite")

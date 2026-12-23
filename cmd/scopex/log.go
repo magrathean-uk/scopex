@@ -401,8 +401,10 @@ func init() {
 			output:  proofOutput,
 		},
 		"log audit": {
-			summary: "Check the whole database of a log against its newest signed checkpoint: every entry, every tree hash, " +
-				"and the tables that say which key or grant was revoked. The log is not changed, and scopexd may keep running.",
+			summary: "Check the database of a log against its newest signed checkpoint: every entry, every tree hash, every saved checkpoint, " +
+				"and the tables that say which key or grant was revoked. Nothing is changed, and scopexd may keep running.\n" +
+				"Not covered: identity evidence and older checkpoints that were deleted, witness cosignatures and Bitcoin timestamps, " +
+				"the signatures of passkeys on stored grants, and the accounts, drafts and settings of scopexd.",
 			output: "Final outcome: the word valid or invalid on standard output. The exit status is 0 for valid and 1 for " +
 				"invalid: the database was changed outside the log, is an older copy, has entries that no checkpoint covers yet, " +
 				"or belongs to another log key. Standard error says which. Status 2 means the check could not run, and the reason is on standard error.\n" +

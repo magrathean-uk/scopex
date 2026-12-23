@@ -305,26 +305,65 @@ func (t *transaction) loadGrant(row *sql.Row) (IssuedGrant, error) {
 }
 
 func (t *transaction) LatestCheckpoint() (Checkpoint, error) {
-	return loadCheckpoint(t.row("SELECT signed, extras FROM checkpoints ORDER BY size DESC, serial DESC LIMIT 1"))
+	return loadCheckpoint(t.row("SELECT size, signed, extras FROM checkpoints ORDER BY size DESC, serial DESC LIMIT 1"))
 }
 
 func (t *transaction) Checkpoint(size int64) (Checkpoint, error) {
-	return loadCheckpoint(t.row("SELECT signed, extras FROM checkpoints WHERE size = ? ORDER BY serial DESC LIMIT 1", size))
+	return loadCheckpoint(t.row("SELECT size, signed, extras FROM checkpoints WHERE size = ? ORDER BY serial DESC LIMIT 1", size))
 }
 
+func (t *transaction) NextCheckpoint(serial int64) (Checkpoint, int64, error) {
+	var next int64
+	if err := t.row("SELECT serial FROM checkpoints WHERE serial > ? ORDER BY serial LIMIT 1", serial).Scan(&next); err != nil {
+		return Checkpoint{}, 0, storageError(err)
+	}
+	cp, err := loadCheckpoint(t.row("SELECT size, signed, extras FROM checkpoints WHERE serial = ?", next))
+	return cp, next, err
+}
+
+// loadCheckpoint refuses a row that does not hold what was saved. The size column
+// decides which checkpoint is the newest, so it must be the signed size.
 func loadCheckpoint(row *sql.Row) (Checkpoint, error) {
 	var cp Checkpoint
+	var size int64
 	var extras []byte
-	if err := row.Scan(&cp.Signed, &extras); err != nil {
+	if err := row.Scan(&size, &cp.Signed, &extras); err != nil {
 		return Checkpoint{}, storageError(err)
 	}
 	head, err := tlog.ReadCheckpoint(cp.Signed)
 	if err != nil {
-		return Checkpoint{}, err
+		return Checkpoint{}, fmt.Errorf("%w: a saved checkpoint is damaged: %w", ErrInconsistent, err)
+	}
+	if head.Size != size {
+		return Checkpoint{}, fmt.Errorf("%w: a saved checkpoint is filed under another size than it was signed for", ErrInconsistent)
 	}
 	cp.Head = head
 	if err := canon.Decode(extras, &cp.Extras); err != nil {
-		return Checkpoint{}, err
+		return Checkpoint{}, fmt.Errorf("%w: the evidence saved with a checkpoint is damaged: %w", ErrInconsistent, err)
 	}
 	return cp, nil
+}
+
+func (t *transaction) RowCounts(size int64) (RowCounts, error) {
+	leaves, err := t.LeafCount()
+	if err != nil {
+		return RowCounts{}, err
+	}
+	counts := RowCounts{Records: make(map[tlog.EntryType]int64)}
+	for kind, query := range map[tlog.EntryType]string{
+		tlog.OrgRegister: "SELECT COUNT(*) FROM organisations WHERE register_idx < ? OR register_idx >= ?",
+		tlog.KeyAdd:      "SELECT COUNT(*) FROM signer_keys WHERE add_idx < ? OR add_idx >= ?",
+		tlog.KeyRevoke:   "SELECT COUNT(*) FROM signer_keys WHERE revoke_idx < ? OR revoke_idx >= ?",
+		tlog.GrantIssue:  "SELECT COUNT(*) FROM grants WHERE issue_idx < ? OR issue_idx >= ?",
+		tlog.GrantRevoke: "SELECT COUNT(*) FROM grants WHERE revoke_idx < ? OR revoke_idx >= ?",
+	} {
+		var count int64
+		// A row that points behind the last leaf counts too: no leaf stands behind it.
+		if err := t.row(query, size, leaves).Scan(&count); err != nil {
+			return RowCounts{}, storageError(err)
+		}
+		counts.Records[kind] = count
+	}
+	err = t.row("SELECT COALESCE(MAX(idx)+1,0) FROM hashes").Scan(&counts.Hashes)
+	return counts, storageError(err)
 }
