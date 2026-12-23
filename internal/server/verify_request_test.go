@@ -166,6 +166,32 @@ func TestSlowVerificationHoldsNothingOthersNeed(t *testing.T) {
 	expect(t, f.call(http.MethodGet, "/readyz", nil, nil, nil), http.StatusOK)
 }
 
+// Verifications that wait for DNS keep a work slot, so they must stay few.
+func TestVerificationsWaitingForDNSAreFew(t *testing.T) {
+	resolver := &waitingResolver{answer: make(chan struct{})}
+	f := newServer(t, nil, Options{Resolver: resolver})
+	x := issueOne(t, f)
+	body := map[string]any{"bundle": jsontext.Value(x.raw), "target": issuedTarget}
+	var requests sync.WaitGroup
+	defer requests.Wait()
+	defer close(resolver.answer)
+	for i := range verificationsPerClient {
+		r := verifyFrom(t, "198.51.100.1:1", body)
+		requests.Go(func() { f.serve(r) })
+		waitUntil(t, "the DNS question", func() bool { return resolver.asked.Load() == int64(i+1) })
+	}
+	expectCode(t, f.serve(verifyFrom(t, "198.51.100.1:1", body)), http.StatusServiceUnavailable, "busy")
+	for i := range maxStarted - verificationsPerClient {
+		if _, ok := f.app.gate.started.take(fmt.Sprint(i), verificationsPerClient, maxStarted); !ok {
+			t.Fatal("no place left too early")
+		}
+	}
+	expectCode(t, f.serve(verifyFrom(t, "198.51.100.2:1", body)), http.StatusServiceUnavailable, "busy")
+	if maxStarted > cap(f.app.inflight)/2 {
+		t.Fatalf("%d waiting verifications could take most of the %d work slots", maxStarted, cap(f.app.inflight))
+	}
+}
+
 func TestVerificationsAreLimited(t *testing.T) {
 	f := newServer(t, nil, Options{Resolver: fakeResolver{}})
 	x := issueOne(t, f)

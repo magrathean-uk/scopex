@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/magrathean-uk/scopex/internal/authz"
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
@@ -31,20 +32,91 @@ const (
 	bodyTimeout     = 10 * time.Second
 	bodiesPerClient = 16
 	maxBodies       = 256
+	// answerTimeout is the time a client has to take an answer that is ready.
+	answerTimeout    = 15 * time.Second
+	answersPerClient = 32
+	maxAnswers       = 512
 	// Verifications of one client, and of all, that use the processor at a time.
 	verificationsPerClient = 4
 	maxVerifications       = 16
-	proxyWarningInterval   = time.Hour
+	// maxStarted also counts the verifications that wait for name servers. Each
+	// holds a work slot, so there have to be far fewer than slots.
+	maxStarted           = 48
+	proxyWarningInterval = time.Hour
 )
 
 // requestGate holds what limits and watches requests before their handlers run.
 // Its zero value is ready for use.
 type requestGate struct {
 	bodies        clientSlots // bodies that have not arrived in full
+	answers       clientSlots // requests that arrived and whose answer is not sent
 	verifications clientSlots
+	started       clientSlots // verifications, also while they wait for name servers
+
+	members, testers, essential reservedPlaces
 
 	mu     sync.Mutex
 	warned map[string]time.Time
+}
+
+// reservedPlaces are for one kind of request, and only for when the places that
+// everybody can take are gone: otherwise anonymous load could stop a revocation.
+type reservedPlaces [3]clientSlots
+
+const (
+	forBody = iota
+	forAnswer
+	forWork
+)
+
+// reservation is the right of one request to reserved places. Its zero value is
+// no right.
+type reservation struct {
+	places           *reservedPlaces
+	holder           string
+	perHolder, total int
+}
+
+func (x reservation) take(use int) (release func(), ok bool) {
+	if x.places == nil {
+		return nil, false
+	}
+	return x.places[use].take(x.holder, x.perHolder, x.total)
+}
+
+// statusQueryRoute has a body limit of its own.
+const statusQueryRoute = "POST /v1/revocation-status"
+
+// essentialRoutes need no session or token, and without them nobody could learn
+// of a revocation or sign in to make one.
+var essentialRoutes = map[string]bool{
+	statusQueryRoute: true,
+	"GET /v1/log/orgs/{org}/grants/{digest}/revocation": true,
+	"GET /v1/log/orgs/{org}/keys/{key}/revocation":      true,
+	"GET /login":                        true,
+	"GET /v1/login/{provider}":          true,
+	"GET /v1/login/{provider}/callback": true,
+}
+
+// reservation finds the reserved places of a request. Only a live session or
+// token counts, because anybody can send a header that looks like one. Members
+// and testers are apart, because anybody can sign up as a tester.
+func (s *Server) reservation(r *http.Request, route, client string) reservation {
+	if essentialRoutes[route] {
+		return reservation{&s.gate.essential, client, 2, 128}
+	}
+	if x, _, ok, err := s.currentSession(r); err == nil && ok {
+		return reservation{&s.gate.members, x.org, 4, 64}
+	}
+	if token := bearerToken(r); token != "" {
+		digest := authz.Digest(token)
+		var tester string
+		if err := s.state.QueryRowContext(r.Context(), "SELECT tester FROM server_tokens WHERE digest=? AND expires>?",
+			digest[:], s.now().Unix()).Scan(&tester); err == nil {
+			return reservation{&s.gate.testers, tester, 2, 16}
+		}
+	}
+	return reservation{}
 }
 
 // clientSlots counts work in progress for each client and in all, so that one
@@ -56,26 +128,43 @@ type clientSlots struct {
 }
 
 // take reserves a place. The returned function gives it back and may be called
-// more than once.
+// more than once. One site often holds a whole IPv6 /48, so that counts as well,
+// with the share of four clients but at most half of all places.
 func (c *clientSlots) take(client string, perClient, total int) (release func(), ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.held[client] >= perClient || c.total >= total {
+	network := ipv6Site(client)
+	if c.held[client] >= perClient || c.total >= total ||
+		(network != "" && c.held[network] >= min(4*perClient, total/2)) {
 		return nil, false
 	}
 	if c.held == nil {
 		c.held = make(map[string]int)
 	}
 	c.held[client]++
+	if network != "" {
+		c.held[network]++
+	}
 	c.total++
 	return sync.OnceFunc(func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.total--
-		if c.held[client]--; c.held[client] == 0 {
-			delete(c.held, client)
+		for _, key := range []string{client, network} {
+			if c.held[key]--; c.held[key] <= 0 {
+				delete(c.held, key)
+			}
 		}
 	}), true
+}
+
+// ipv6Site returns the /48 of an IPv6 client key, and nothing for another key.
+func ipv6Site(client string) string {
+	prefix, err := netip.ParsePrefix(client)
+	if err != nil {
+		return ""
+	}
+	return netip.PrefixFrom(prefix.Addr(), 48).Masked().String()
 }
 
 // inUse reports the places taken by all clients.
@@ -92,24 +181,42 @@ func requestID(ctx context.Context) string {
 	return value
 }
 
+// statusWriter keeps an answer in memory until send, so that a client that does
+// not read it holds up nothing that others need.
 type statusWriter struct {
 	http.ResponseWriter
 	status int
+	body   bytes.Buffer
 	cause  error // behind an internal_error answer, for its class in the log
 }
 
 func (w *statusWriter) WriteHeader(code int) {
 	if w.status == 0 {
 		w.status = code
-		w.ResponseWriter.WriteHeader(code)
 	}
 }
 
 func (w *statusWriter) Write(data []byte) (int, error) {
+	w.WriteHeader(http.StatusOK)
+	return w.body.Write(data)
+}
+
+func (w *statusWriter) send() {
 	if w.status == 0 {
-		w.WriteHeader(http.StatusOK)
+		return
 	}
-	return w.ResponseWriter.Write(data)
+	// A writer without a connection has no deadline to set.
+	control := http.NewResponseController(w.ResponseWriter)
+	control.SetWriteDeadline(time.Now().Add(answerTimeout))
+	if w.body.Len() == 0 {
+		w.ResponseWriter.WriteHeader(w.status)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(w.body.Len()))
+	w.ResponseWriter.WriteHeader(w.status)
+	w.ResponseWriter.Write(w.body.Bytes())
+	// Without this the last part would go out after the request was counted as done.
+	control.Flush()
 }
 
 func (s *Server) ServeHTTP(out http.ResponseWriter, r *http.Request) {
@@ -128,6 +235,8 @@ func (s *Server) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 
 	// Route templates avoid logging credentials, query parameters and IDs.
 	route := "unmatched"
+	var sent func()
+	// This runs after the work slot is given back.
 	defer func() {
 		// The value of a panic can hold private data: log its type only.
 		if value := recover(); value != nil {
@@ -137,6 +246,10 @@ func (s *Server) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			s.logger.Error("request panic", "request_id", requestID(r.Context()), "route", route,
 				"panic_type", fmt.Sprintf("%T", value), "stack", callStack())
 		}
+		if sent != nil {
+			defer sent()
+		}
+		w.send()
 		if w.cause != nil {
 			s.logFailure(r.Context(), "request failed", w.cause, "operation", route)
 		}
@@ -174,36 +287,58 @@ func (s *Server) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		return
 	}
 	route = pattern
-	// Take a work slot only for a request that has arrived in full: otherwise a
-	// few slow clients could hold all of them.
-	if hasBody(r) && !s.receiveBody(w, out, r, client) {
+	if alive {
+		s.mux.ServeHTTP(w, r)
 		return
 	}
-	if !alive {
-		select {
-		case s.inflight <- struct{}{}:
-			defer func() { <-s.inflight }()
-		default:
+	reserved := sync.OnceValue(func() reservation { return s.reservation(r, pattern, client) })
+	// Take a work slot only for a request that has arrived in full: otherwise a
+	// few slow clients could hold all of them.
+	if hasBody(r) && !s.receiveBody(w, out, r, pattern, client, reserved) {
+		return
+	}
+	// The place for the answer comes before the work, because a change that was
+	// made must not be answered with a refusal.
+	var ok bool
+	if sent, ok = s.gate.answers.take(client, answersPerClient, maxAnswers); !ok {
+		if sent, ok = reserved().take(forAnswer); !ok {
 			busy(w, r)
 			return
 		}
+	}
+	select {
+	case s.inflight <- struct{}{}:
+		defer func() { <-s.inflight }()
+	default:
+		done, ok := reserved().take(forWork)
+		if !ok {
+			busy(w, r)
+			return
+		}
+		defer done()
 	}
 	s.mux.ServeHTTP(w, r)
 }
 
 // receiveBody reads the whole body into memory, within the size and time limits.
 // conn is the writer of the HTTP server, which knows the connection.
-func (s *Server) receiveBody(w, conn http.ResponseWriter, r *http.Request, client string) bool {
+func (s *Server) receiveBody(w, conn http.ResponseWriter, r *http.Request, route, client string, reserved func() reservation) bool {
 	release, ok := s.gate.bodies.take(client, bodiesPerClient, maxBodies)
 	if !ok {
-		busy(w, r)
-		return false
+		if release, ok = reserved().take(forBody); !ok {
+			busy(w, r)
+			return false
+		}
 	}
 	defer release()
+	limit := s.cfg.MaxRequestBytes
+	if route == statusQueryRoute {
+		limit = min(limit, maxRevocationQuery)
+	}
 	// A writer without a connection has no deadline to set and nothing to wait for.
 	control := http.NewResponseController(conn)
 	control.SetReadDeadline(time.Now().Add(bodyTimeout))
-	raw, err := io.ReadAll(http.MaxBytesReader(conn, r.Body, s.cfg.MaxRequestBytes))
+	raw, err := io.ReadAll(http.MaxBytesReader(conn, r.Body, limit))
 	var tooLarge *http.MaxBytesError
 	switch {
 	case errors.As(err, &tooLarge):
@@ -400,9 +535,10 @@ func failed(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, errDNS):
 		problem(w, r, http.StatusServiceUnavailable, "dns_unavailable")
 	case errors.Is(err, errQuota):
-		// A caller that knows when there is room again has set the header.
-		if w.Header().Get("Retry-After") == "" {
-			retryAfter(w, time.Hour)
+		// Retry-After goes out only with a true time: from here, or set by the
+		// caller. Often only a person can make room.
+		if limit, ok := errors.AsType[dailyLimitError](err); ok {
+			retryAfter(w, limit.wait)
 		}
 		problem(w, r, http.StatusTooManyRequests, "quota_exceeded")
 	case errors.Is(err, errForbidden):

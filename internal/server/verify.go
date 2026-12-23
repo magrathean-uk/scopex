@@ -95,7 +95,14 @@ func (s *Server) verifyGrant(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	release, ok := s.gate.verifications.take(clientKey(s.clientIP(r)), verificationsPerClient, maxVerifications)
+	client := clientKey(s.clientIP(r))
+	finished, ok := s.gate.started.take(client, verificationsPerClient, maxStarted)
+	if !ok {
+		busy(w, r)
+		return
+	}
+	defer finished()
+	release, ok := s.gate.verifications.take(client, verificationsPerClient, maxVerifications)
 	if !ok {
 		busy(w, r)
 		return
@@ -153,7 +160,8 @@ func (s *Server) verifyGrant(w http.ResponseWriter, r *http.Request) {
 
 // identityWithoutSlot gives the place of a verification back before it asks name
 // servers. The costly checks are done by then, and an organisation with slow
-// name servers must not keep others from being verified.
+// name servers must not keep others from being verified. The work slot stays
+// taken, so maxStarted bounds how many wait.
 type identityWithoutSlot struct {
 	verify.KeyIdentityVerifier
 	release func()

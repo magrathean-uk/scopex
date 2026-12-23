@@ -88,10 +88,148 @@ func TestHealthCheckAnswersUnderFullLoad(t *testing.T) {
 	expect(t, f.call(http.MethodGet, "/healthz", nil, nil, nil), http.StatusOK)
 }
 
+// unreadAnswer stands for a client that does not read its answer.
+type unreadAnswer struct {
+	*httptest.ResponseRecorder
+	started, read chan struct{}
+}
+
+func (u unreadAnswer) Write(data []byte) (int, error) {
+	u.started <- struct{}{}
+	<-u.read
+	return u.ResponseRecorder.Write(data)
+}
+
+func TestUnreadAnswersHoldNoWorkSlot(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	started, read := make(chan struct{}, cap(f.app.inflight)), make(chan struct{})
+	var requests sync.WaitGroup
+	defer requests.Wait()
+	defer close(read)
+	get := func(client int) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, fakeOrigin+"/v1/log/entries?from=0", nil)
+		r.RemoteAddr = fmt.Sprintf("198.51.100.%d:1", client)
+		return r
+	}
+	for i := range cap(f.app.inflight) {
+		requests.Go(func() {
+			f.app.ServeHTTP(unreadAnswer{httptest.NewRecorder(), started, read}, get(i/answersPerClient))
+		})
+	}
+	for range cap(f.app.inflight) {
+		<-started
+	}
+	if n := len(f.app.inflight); n != 0 {
+		t.Fatalf("%d answers that nobody reads hold a work slot", n)
+	}
+	expectCode(t, f.serve(get(0)), http.StatusServiceUnavailable, "busy")
+	expect(t, f.serve(get(200)), http.StatusOK)
+}
+
+// Whatever anonymous clients hold, members can revoke, anybody can ask for the
+// status of a grant, and a sign-in can start.
+func TestAnonymousLoadLeavesRoomForRevocation(t *testing.T) {
+	for name, fill := range map[string]func(*Server){
+		"bodies": func(s *Server) {
+			for i := range maxBodies {
+				s.gate.bodies.take(fmt.Sprint(i), bodiesPerClient, maxBodies)
+			}
+		},
+		"answers": func(s *Server) {
+			for i := range maxAnswers {
+				s.gate.answers.take(fmt.Sprint(i), answersPerClient, maxAnswers)
+			}
+		},
+		"work slots": func(s *Server) {
+			for range cap(s.inflight) {
+				s.inflight <- struct{}{}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newServer(t, nil, Options{})
+			x := issueOne(t, f)
+			fill(f.app)
+
+			invitation := map[string]string{"code": authz.Token()}
+			made := map[string]string{"Authorization": "Bearer " + authz.Token()}
+			expectCode(t, f.call(http.MethodPost, "/v1/tester/invitations", invitation, made, nil), http.StatusServiceUnavailable, "busy")
+			cookie := &http.Cookie{Name: sessionCookie, Value: authz.Token()}
+			expectCode(t, f.call(http.MethodPost, "/v1/verify", []byte("{}"), nil, cookie), http.StatusServiceUnavailable, "busy")
+
+			if w := f.tester(x.tester, http.MethodPost, "/v1/tester/invitations", invitation); w.Code == http.StatusServiceUnavailable {
+				t.Fatalf("a tester is refused: %s", w.Body)
+			}
+			expect(t, f.call(http.MethodGet, "/v1/login/fake", nil, nil, nil), http.StatusFound)
+			expect(t, f.call(http.MethodPost, "/v1/revocation-status", verify.RevocationQuery{V: verify.RevocationStatusVersion,
+				OrgID: x.org.org, GrantDigest: x.bundle.Issue.Entry.GrantDigest, SignerKeyIDs: []string{x.key.KeyID},
+				From: x.bundle.Issue.Proof.Index + 1}, nil, nil), http.StatusOK)
+			request, _ := f.revocation(x.org, x.private, x.key.KeyID, x.grant.GrantID)
+			expect(t, f.org(x.org, http.MethodPost, "/v1/org/grants/"+x.grant.GrantID+"/revoke", request), http.StatusOK)
+
+			// One organisation cannot use up what is kept for all.
+			members := reservation{&f.app.gate.members, x.org.org, 4, 64}
+			for {
+				release, ok := members.take(forWork)
+				if !ok {
+					break
+				}
+				defer release()
+			}
+			if n := f.app.gate.members[forWork].inUse(); n != members.perHolder {
+				t.Fatalf("one organisation holds %d places", n)
+			}
+		})
+	}
+}
+
+func TestClientsOfOneIPv6SiteShareALimit(t *testing.T) {
+	var places clientSlots
+	var held []func()
+	for i := 0; ; i++ {
+		release, ok := places.take(clientKey(fmt.Sprintf("2001:db8:0:%x::1", i)), 4, 100)
+		if !ok {
+			break
+		}
+		held = append(held, release)
+	}
+	if len(held) != 16 {
+		t.Fatalf("one /48 holds %d places, want 16", len(held))
+	}
+	if _, ok := places.take(clientKey("2001:db8:1::1"), 4, 100); !ok {
+		t.Fatal("another site is refused")
+	}
+	for _, release := range held {
+		release()
+		release()
+	}
+	if _, ok := places.take(clientKey("2001:db8::1"), 4, 100); !ok || places.inUse() != 2 {
+		t.Fatalf("%d places in use after the release", places.inUse())
+	}
+}
+
+func TestQuotaNamesNoWaitThatIsNotKnown(t *testing.T) {
+	for want, err := range map[string]error{"": errQuota, "90": dailyLimitError{90 * time.Second}} {
+		w := httptest.NewRecorder()
+		w.Header().Set("X-Request-ID", "test") // for expect
+		failed(w, httptest.NewRequest(http.MethodPost, fakeOrigin+"/v1/org/drafts", nil), err)
+		expectCode(t, w, http.StatusTooManyRequests, "quota_exceeded")
+		if got := w.Header().Get("Retry-After"); got != want {
+			t.Errorf("Retry-After %q, want %q", got, want)
+		}
+	}
+}
+
 // deadlineRecorder stands for a connection.
 type deadlineRecorder struct {
 	*httptest.ResponseRecorder
 	deadlines []time.Time
+	write     time.Time
+}
+
+func (d *deadlineRecorder) SetWriteDeadline(at time.Time) error {
+	d.write = at
+	return nil
 }
 
 func (d *deadlineRecorder) SetReadDeadline(at time.Time) error {
@@ -117,6 +255,9 @@ func TestBodyHasItsOwnTimeLimit(t *testing.T) {
 	expect(t, complete.ResponseRecorder, http.StatusBadRequest)
 	if len(complete.deadlines) != 2 || !complete.deadlines[1].IsZero() {
 		t.Fatalf("read deadlines of a complete body: %v", complete.deadlines)
+	}
+	if left := time.Until(complete.write); left <= 0 || left > answerTimeout {
+		t.Fatalf("the client has %s to take its answer", left)
 	}
 }
 
