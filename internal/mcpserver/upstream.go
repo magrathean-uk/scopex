@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/base64"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -31,7 +34,7 @@ var errUpstream = errors.New("Scopex request failed")
 
 // origin accepts only an origin, with local HTTP confined to loopback IPs.
 func origin(raw string) (string, error) {
-	invalid := errors.New("Scopex server URL must be an HTTPS origin or a loopback HTTP origin")
+	invalid := errors.New("must be an HTTPS origin or a loopback HTTP origin")
 	if len(raw) > maxURLBytes || strings.ContainsAny(raw, "?#") {
 		return "", invalid
 	}
@@ -78,17 +81,18 @@ type upstream struct {
 	base   string
 	token  string
 	client *http.Client
+	log    *slog.Logger
 }
 
 func newUpstream(raw, token string) (*upstream, error) {
 	base, err := origin(raw)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("--server-url: %w", err)
 	}
 	if token != "" {
 		decoded, err := base64.RawURLEncoding.Strict().DecodeString(token)
 		if err != nil || len(decoded) != 32 || len(token) != 43 {
-			return nil, errors.New("invalid Scopex server token")
+			return nil, errors.New("--server-token-file: not a Scopex bearer token")
 		}
 	}
 	t := &http.Transport{
@@ -104,7 +108,7 @@ func newUpstream(raw, token string) (*upstream, error) {
 		DisableCompression:     true,
 	}
 	return &upstream{
-		base: base, token: token,
+		base: base, token: token, log: slog.New(slog.DiscardHandler),
 		client: &http.Client{
 			Transport: t,
 			Timeout:   requestTimeout,
@@ -115,10 +119,37 @@ func newUpstream(raw, token string) (*upstream, error) {
 	}, nil
 }
 
-func (u *upstream) request(ctx context.Context, method, path string, body []byte, limit int, private bool) ([]byte, error) {
+// fail logs a failed call. The route is the template, never the path, which can
+// hold a grant ID, and the class never quotes the error, which can hold the URL.
+func (u *upstream) fail(route string, status int, class string) error {
+	u.log.Warn("Scopex service call failed", "route", route, "status", status, "class", class)
+	return errUpstream
+}
+
+func errorClass(err error) string {
+	var dns *net.DNSError
+	var certificate *tls.CertificateVerificationError
+	var timeout net.Error
+	var connection *net.OpError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.As(err, &dns):
+		return "dns"
+	case errors.As(err, &certificate):
+		return "certificate"
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	case errors.As(err, &connection):
+		return "connection"
+	}
+	return "other"
+}
+
+func (u *upstream) request(ctx context.Context, method, route, path string, body []byte, limit int, private bool) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, u.base+path, bytes.NewReader(body))
 	if err != nil {
-		return nil, errUpstream
+		return nil, u.fail(route, 0, "request")
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Cache-Control", "no-cache")
@@ -130,28 +161,36 @@ func (u *upstream) request(ctx context.Context, method, path string, body []byte
 	}
 	res, err := u.client.Do(req)
 	if err != nil {
-		return nil, errUpstream
+		return nil, u.fail(route, 0, errorClass(err))
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK || res.ContentLength > int64(limit) {
-		return nil, errUpstream
+	if res.StatusCode != http.StatusOK {
+		return nil, u.fail(route, res.StatusCode, "status")
+	}
+	if res.ContentLength > int64(limit) {
+		return nil, u.fail(route, res.StatusCode, "too-large")
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, int64(limit)+1))
-	if err != nil || len(data) > limit {
-		return nil, errUpstream
+	if err != nil {
+		return nil, u.fail(route, res.StatusCode, errorClass(err))
+	}
+	if len(data) > limit {
+		return nil, u.fail(route, res.StatusCode, "too-large")
 	}
 	return data, nil
 }
 
 func (u *upstream) bundle(ctx context.Context, id string) ([]byte, error) {
+	const route = "/v1/grants/{grant_id}/bundle"
 	if u.token == "" {
-		return nil, errUpstream
+		return nil, u.fail(route, 0, "no-server-token")
 	}
-	return u.request(ctx, http.MethodGet, "/v1/grants/"+id+"/bundle", nil, canon.MaxJSONBytes, true)
+	return u.request(ctx, http.MethodGet, route, "/v1/grants/"+id+"/bundle", nil, canon.MaxJSONBytes, true)
 }
 
 func (u *upstream) prove(ctx context.Context, wire []byte, target string, key ed25519.PrivateKey, now time.Time) (*verify.TesterProof, error) {
-	data, err := u.request(ctx, http.MethodGet, "/v1/verify/nonce", nil, 1024, false)
+	const nonceRoute, verifyRoute = "/v1/verify/nonce", "/v1/verify"
+	data, err := u.request(ctx, http.MethodGet, nonceRoute, nonceRoute, nil, 1024, false)
 	if err != nil {
 		return nil, err
 	}
@@ -161,13 +200,16 @@ func (u *upstream) prove(ctx context.Context, wire []byte, target string, key ed
 	}
 	if canon.Decode(data, &challenge) != nil || len(challenge.Nonce) != len(verify.TesterNonce{}) ||
 		!grant.ValidInstant(challenge.Expires) || !challenge.Expires.After(now) || challenge.Expires.After(now.Add(6*time.Minute)) {
-		return nil, errUpstream
+		return nil, u.fail(nonceRoute, http.StatusOK, "invalid-answer")
 	}
 	nonce := verify.TesterNonce(challenge.Nonce)
 	if nonce == (verify.TesterNonce{}) {
-		return nil, errUpstream
+		return nil, u.fail(nonceRoute, http.StatusOK, "invalid-answer")
 	}
 	proof := &verify.TesterProof{ExpectedNonce: nonce, Signature: ed25519.Sign(key, verify.TesterMessage(nonce))}
+	// Matching ignores the query of a URL target, and a query can hold a session
+	// token. A verified target holds "?" only where its query starts.
+	target, _, _ = strings.Cut(target, "?")
 	request := struct {
 		Target string `json:"target"`
 		Proof  struct {
@@ -185,14 +227,14 @@ func (u *upstream) prove(ctx context.Context, wire []byte, target string, key ed
 	body = append(body, wire...)
 	body = append(body, ',')
 	body = append(body, args[1:]...)
-	data, err = u.request(ctx, http.MethodPost, "/v1/verify", body, 256<<10, false)
+	data, err = u.request(ctx, http.MethodPost, verifyRoute, verifyRoute, body, 256<<10, false)
 	if err != nil {
 		return nil, err
 	}
 	var result verify.Verdict
 	if canon.Decode(data, &result) != nil || result.V != verify.VerdictVersion || !result.TesterBound ||
 		(result.Status != verify.Valid && result.Status != verify.ValidWithWarnings) {
-		return nil, errUpstream
+		return nil, u.fail(verifyRoute, http.StatusOK, "proof-not-accepted")
 	}
 	return proof, nil
 }
@@ -221,12 +263,13 @@ func (s *signedStatus) LookupRevocations(ctx context.Context, q verify.Revocatio
 	}
 	s.query = body
 	s.status, s.err = verify.RevocationStatus{}, errUpstream
-	data, err := s.upstream.request(ctx, http.MethodPost, revocationStatusPath, body, verify.MaxRevocationStatusBytes, false)
+	data, err := s.upstream.request(ctx, http.MethodPost, revocationStatusPath, revocationStatusPath, body, verify.MaxRevocationStatusBytes, false)
 	if err != nil {
 		return s.status, s.err
 	}
 	status, err := verify.DecodeRevocationStatus(data)
 	if err != nil {
+		s.err = s.upstream.fail(revocationStatusPath, http.StatusOK, "invalid-answer")
 		return s.status, s.err
 	}
 	s.status, s.err = status, nil
