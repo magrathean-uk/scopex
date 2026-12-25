@@ -4,9 +4,32 @@ Scopex lets the organisation that owns a system issue a penetration-test authori
 
 ## Problem
 
-Today a tester shows an AI model a scope letter. The model reads pixels. A forged letter is indistinguishable from a real one. Existing work either gates one vendor's own scanner on DNS proof (proprietary, per vendor), vets the tester's organisation (model providers' verification programmes), or publishes machine-readable disclosure policy that explicitly proves no ownership or authorisation (IETF draft-behring-cvd-policy). Nothing gives a vendor-neutral, per-engagement, cryptographically signed grant.
+Today a tester shows an AI model a scope letter. The model reads pixels. A forged letter is indistinguishable from a real one. Existing work includes scanners that gate their own runs on a proof of ownership such as a DNS record, programmes in which a model provider vets the tester's organisation, a proposed machine-readable disclosure policy that says it does not prove ownership or establish authorisation (the IETF Internet-Draft draft-behring-cvd-policy), and tools that check a signed scope file before they test. Scopex is therefore not the first to sign an authorisation. [Related work](#related-work) names the closest ones that we found and says what Scopex combines.
 
 Constraints: a small testing firm cannot get DNS changed at the client for each job; email approval is too weak; the artefact should be a document signed with a key held by the client's head of security; verification should rest on a public ledger; the service is free to use and can be run by anyone.
+
+## Related work
+
+Checked on 25 December 2026 against each project's public pages and repository. We did not run any of them, and the search was not exhaustive. Where an entry says that a project describes no feature, we found none in what we read.
+
+- [Archytan Hoplite and its SROE format](https://high-archy.tech/hoplite), the closest one: SROE is described as an open, vendor-neutral JSON format. The client and the testing firm both sign the same rules of engagement with Ed25519 (for public bug bounty programmes only the firm signs), and the testing tool checks every test against them, refuses what is outside them and keeps a signed, hash-chained record, with an optional RFC 3161 timestamp. The product page, which is what we read, describes no public log of authorisations and no revocation.
+- [OWASP Autonomous Penetration Testing Standard](https://owasp.github.io/APTS/standard/1_Scope_Enforcement/): APTS-SE-001 requires a platform to load machine-readable rules of engagement that refer to signed engagement documentation, and its verification steps test that a missing or invalid signature fails. It is a set of requirements, not a grant format, and its [template](https://owasp.github.io/APTS/standard/appendix/Rules_of_Engagement_Template.md) prescribes none.
+- [WARDEN](https://github.com/ma7bor/warden): client and tester both sign the contract with Ed25519, and a gate, an egress proxy and kernel rules keep the agent inside it, with a hash-chained ledger and a stop switch. It describes no public log.
+- [aptagent](https://github.com/dyh1213-wq/c2-agent) checks an Ed25519 signature over the rules of engagement, with an `--allow-unsigned` option for lab work. [vervet](https://github.com/copyleftdev/vervet) requires an Ed25519-signed scope manifest for every state-changing technique.
+- [ScopeSeal](https://github.com/theguynextd0r/scopeseal): the client records the engagement in a smart contract on the Stellar test network and can revoke it, and anyone can ask whether a tester may test a target now. The targets are public on the chain, and its README says that it does not show which real organisation holds the signing address.
+- [From Capability to Assurance in Autonomous Penetration-Testing Harnesses](https://arxiv.org/abs/2609.22664): asks for a signed, expiring and revocable scope grant and an externally anchored audit log. Its reference implementation authenticates the grant with a shared secret (HMAC), and external anchoring is design-only there. The paper recommends an asymmetric signature as the next step.
+- [ROE Gate](https://roegate.io/): a gate checks each action of an agent against a rules-of-engagement file and signs a short-lived token for it. The token is the gate's signature, not the client's.
+- [PentSeal](https://pentseal.com/): a product that describes DNS or HTTP ownership challenges, a sign-off by a client signer, an enforced window and a tamper-evident proof pack. Its page does not say how a third party could check the sign-off.
+
+Several of these do things that Scopex does not: the tester signs the scope too, the tool itself blocks what is outside it, or a record shows what was done. Scopex answers a verifier that asks; it does not sit in the network path. What we did not find in any of them is all of this together:
+
+- a public transparency log that links a salted digest of each grant to the organisation, so that the organisation can watch what is issued in its name. The log does not publish the targets, the tester or the test window of a grant, but it does show the organisation, its registered domains and that a grant was issued;
+- signing by the organisation with a passkey, so that the signer installs nothing;
+- a signed revocation status that a verifier asks for live;
+- independent witnesses that cosign the log, where they are configured;
+- a check of the grant by anyone who holds the letter, without the testing tool. A plain `valid` also needs a live revocation status from the operator, and detecting a stolen grant needs proof of the tester's key.
+
+This is not proof of who the organisation is. By default that rests on the operator's statement, see [Model](#model).
 
 ## Model
 
@@ -19,7 +42,7 @@ Trust goal: the operator cannot change a grant that a signer made and cannot use
 - Hiding, which means showing a verifier a log that monitors do not see: comparing checkpoints between independent readers detects it, and so do witness cosignatures, checked in grant verification when the verifier has witness keys, or separately with `scopex anchor verify`.
 - Rewriting: the consistency check against a checkpoint that a monitor or witness saved earlier detects it. A Bitcoin timestamp shows that a checkpoint existed by a given time.
 
-None of these controls is on by default, except the DNS lookup in `scopex-mcp` and in `/v1/verify` of `scopexd`. It finds a key that is missing from published key records but not one of an organisation that publishes none. Monitors, witnesses and timestamps have to be set up. Grant verification checks cosignatures only with witness keys, and never other readers' checkpoints. [LIMITATIONS.md](LIMITATIONS.md) lists what remains.
+None of these controls is on by default, except a DNS lookup in two places: `scopex-mcp` (`--dns-check`, on unless set to `false`) and `/v1/verify` of `scopexd` (always). `scopex bundle verify` and `scopex pdf verify` look nothing up unless asked. The lookup warns about a signing key that is missing from the key records that an organisation publishes. It cannot show that a key is forged when the organisation publishes none, and neither default sets `--require-independent-identity`, so such a grant can still verify as `valid`. The lookup of `/v1/verify` is made by the operator's own server, so it is no check on that operator. Monitors, witnesses and timestamps have to be set up. Grant verification checks cosignatures only with witness keys, and never other readers' checkpoints. [LIMITATIONS.md](LIMITATIONS.md) lists what remains.
 
 ### Organisation identity (one-time, done by the organisation, not the tester)
 
@@ -48,9 +71,9 @@ Targets are typed: `domain` (exact or `*.` wildcard), `url` (scheme, host, port,
 
 Signatures are detached, in an envelope naming `key_id` and `alg` (`ed25519` or `webauthn` with authenticator data and client data JSON). Each one covers its purpose (grant or revocation) and the SHA-256 of what is signed. [WIRE.md](WIRE.md) defines the exact message.
 
-### Transparency log ("blockchain or similar")
+### Transparency log
 
-An append-only Merkle tree (RFC 6962 hashing), with signed checkpoints in the C2SP signed-note format, the same construction as Certificate Transparency and Sigstore Rekor. No coin, no chain to run. Entry types:
+An append-only Merkle tree (RFC 6962 hashing), with signed checkpoints in the C2SP signed-note format, the same construction as Certificate Transparency and Sigstore Rekor. It is not a blockchain: one operator keeps it, with no consensus between parties, no coin and no chain to run. Entry types:
 
 - `org.register` (org id, domains, method, level, evidence digest)
 - `key.add`, `key.revoke` (org id, key id, public key, alg, signer assurance, role title)
