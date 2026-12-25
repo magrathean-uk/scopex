@@ -10,6 +10,7 @@
 - The organisation that owns a system signs a **grant** (targets, exclusions, window, activities, tester) with a passkey or an Ed25519 key.
 - The grant's digest goes into a public append-only transparency log. Targets, tester names and test windows are not published.
 - An AI agent, tool or person verifies the grant before touching the target and gets one decision: in scope for this exact target and activity, or not. An altered grant fails, and an expired or out-of-scope one is reported as such. A stolen grant is reported when the tester's key is checked, a revoked one when revocation is checked live. Without that live check no result is plain `valid`. The visible text of the PDF is never checked, so read the grant from the verifier and not from the page.
+- By default the operator's word is what ties a signer's key to an organisation. By default `scopex-mcp` also looks for the organisation's keys in DNS, which helps only if the organisation publishes them there. The server's verify API does the same lookup, but the operator's own server makes it, so it is no check on the operator. `scopex bundle verify` and `scopex pdf verify` look only with `--dns-check`. See [Limitations](docs/LIMITATIONS.md).
 - Written in Go with no cgo. Linux first, also macOS and Windows.
 
 > [!NOTE]
