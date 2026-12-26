@@ -6,7 +6,7 @@ set -euo pipefail
 
 cd -- "$(dirname -- "$0")/.."
 name="scopexd-check-$$"
-nginx=docker.io/library/nginx:1.30.9@sha256:3365b0811db5367912f2591c660ec6b4ec3795f3a9e02f675104d1bd25bbb652
+nginx=docker.io/library/nginx:1.31.11@sha256:b7045cf4e8f06ed868be035be6769cf74868104a44c0f137edb65385c9ebbae1
 version="$(git rev-parse HEAD)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/scopexd-image.XXXXXXXX")"
 fail() { printf '%s\n' "$1" >&2; exit 1; }
