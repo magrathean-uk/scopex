@@ -98,7 +98,7 @@ Quick local check without clang: `cd fuzz && go test ./...` replays all seeds th
 `go test ./harness -fuzz FuzzBundleDecodeVerify` runs Go's own engine (inside `fuzz/`). That engine writes a failing
 input to `fuzz/harness/testdata/fuzz/`; move it out of the checkout before you commit anything.
 
-Image: `fuzz/Containerfile` (Ubuntu 24.04, Go 1.27.5 pinned by checksum for amd64 and arm64, clang 18, module cache and a
+Image: `fuzz/Containerfile` (Ubuntu 26.10, Go 1.27.5 pinned by checksum for amd64 and arm64, clang 22, module cache and a
 prebuilt go-118-fuzz-build, no network at build time).
 
 ## Reproduce a crash
