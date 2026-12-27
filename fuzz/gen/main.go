@@ -29,9 +29,11 @@ import (
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/evidence"
 	"github.com/magrathean-uk/scopex/internal/grant"
+	"github.com/magrathean-uk/scopex/internal/pdfcarrier"
 	"github.com/magrathean-uk/scopex/internal/sig"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
+	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
 func seedKey(b byte) ed25519.PrivateKey {
@@ -188,14 +190,16 @@ func main() {
 		passkeyAt("passkey", fixture.WebAuthn),
 	}
 
-	universe := filepath.Join(root, "fuzz", "oracle", "universe")
-	must(os.RemoveAll(universe))
-	must(os.MkdirAll(universe, 0o755))
+	logKey, logVerifier, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{4}, 32)), fixture.LogOrigin)
+	must(err)
+	policy := verify.Policy{LogOrigin: fixture.LogOrigin, LogVerifierKey: logVerifier, WebAuthn: fixture.WebAuthn}
+	universe := map[string][]byte{}
 	wires := map[string][]byte{}
 	for _, v := range variants {
 		wire := build(v)
+		must(authenticates(v.name, wire, policy))
 		wires[v.name] = wire
-		must(os.WriteFile(filepath.Join(universe, v.name+".json"), wire, 0o644))
+		universe[v.name+".json"] = wire
 	}
 	golden, err := os.ReadFile(filepath.Join(root, "testdata", "golden", "bundle.json"))
 	must(err)
@@ -204,7 +208,6 @@ func main() {
 	}
 
 	// Bundle seeds: every universe bundle, near-valid mutations of some, a few schema probes.
-	seeds := filepath.Join(root, "fuzz", "seeds")
 	bundleSeeds := maps.Clone(wires)
 	for name, mut := range mutations(golden) {
 		bundleSeeds["mut-"+name] = mut
@@ -242,16 +245,11 @@ func main() {
 		b.Signatures[1].Signature[0] ^= 1
 	})
 	must(err)
-	logKey, _, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{4}, 32)), fixture.LogOrigin)
-	must(err)
 	dishonest := map[string][]byte{}
 	for name, change := range dishonestLogs {
 		dishonest[name], err = relogged(wires["two-signers"], logKey, change)
 		must(err)
 	}
-	// These are no seeds. The log key really signed them, so one that a fuzzer makes valid again, by leaving out
-	// a revocation for example, is not the forgery that the oracle would report.
-	writeSeeds(must, filepath.Join(root, "fuzz", "dishonest"), dishonest)
 	// The passkey really signed these, but where the policy does not accept it: a signer lured to another site,
 	// or an authenticator that did not verify its user.
 	for name, change := range map[string]func(*sig.WebAuthnPolicy){
@@ -284,7 +282,6 @@ func main() {
 	bundleSeeds["empty-object"] = []byte(`{}`)
 	bundleSeeds["version-only"] = []byte(`{"v":1}`)
 	bundleSeeds["pretty-golden"] = prettify(golden)
-	writeSeeds(must, filepath.Join(seeds, "bundle_decode_verify"), bundleSeeds)
 
 	// Scope seeds: target selector, exclusion selector and query, one on each line.
 	scopeSeeds := map[string][]byte{}
@@ -310,7 +307,6 @@ func main() {
 	} {
 		scopeSeeds[name] = []byte(strings.Join(lines[:], "\n"))
 	}
-	writeSeeds(must, filepath.Join(seeds, "scope_match"), scopeSeeds)
 
 	// PDF seeds: carriers written by the repo's own writer, plus structural damage and hand-made edge cases.
 	const verifyURL = "https://scopex.example.test/verify"
@@ -342,17 +338,32 @@ func main() {
 	for name, pdf := range pdfEdgeCases(withURL) {
 		pdfSeeds["edge-"+name] = pdf
 	}
-	writeSeeds(must, filepath.Join(seeds, "pdfcarrier_extract"), pdfSeeds)
-	// The existing FuzzExtract target takes the same carriers.
-	writeSeeds(must, filepath.Join(seeds, "extract"), pdfSeeds)
+	for _, name := range []string{"edge-objstm-xrefstm", "edge-incremental-update"} {
+		if wire, err := pdfcarrier.Extract(context.Background(), pdfSeeds[name]); err != nil || !bytes.Equal(wire, golden) {
+			must(fmt.Errorf("%s does not give its bundle back: %v", name, err))
+		}
+	}
+
+	// Everything is built and checked by now, so a generator that fails has not touched the previous set.
+	must(replaceFolders(filepath.Join(root, "fuzz"), map[string]map[string][]byte{
+		"oracle/universe": universe,
+		// These are no seeds. The log key really signed them, so one that a fuzzer makes valid again, by leaving
+		// out a revocation for example, is not the forgery that the oracle would report.
+		"dishonest":                  dishonest,
+		"seeds/bundle_decode_verify": bundleSeeds,
+		"seeds/scope_match":          scopeSeeds,
+		"seeds/pdfcarrier_extract":   pdfSeeds,
+		"seeds/extract":              pdfSeeds, // the existing FuzzExtract target takes the same carriers
+	}))
 }
 
-func writeSeeds(must func(error), dir string, files map[string][]byte) {
-	must(os.RemoveAll(dir))
-	must(os.MkdirAll(dir, 0o755))
-	for name, data := range files {
-		must(os.WriteFile(filepath.Join(dir, name), data, 0o644))
+// authenticates refuses a universe bundle that the verifier does not accept as signed and logged.
+func authenticates(name string, wire []byte, policy verify.Policy) error {
+	v := verify.VerifyBytes(context.Background(), wire, "example.test", fixture.Time, policy, nil)
+	if v.Untrusted == nil {
+		return fmt.Errorf("generated bundle %s does not authenticate: %s %v", name, v.Status, v.Reasons)
 	}
+	return nil
 }
 
 func build(v variant) []byte {
