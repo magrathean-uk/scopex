@@ -22,3 +22,5 @@ timeout-*
 oom-*
 slow-unit-*
 /corpus/
+# What a stopped run of fuzz/gen leaves behind
+/fuzz/.gen-*/

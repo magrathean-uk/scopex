@@ -63,11 +63,14 @@ func swap(root, stage, name string) error {
 	return os.Rename(filepath.Join(stage, "new", name), live)
 }
 
-// putBack undoes a swap, also one that stopped half way. A folder that did not exist before keeps its new files.
+// putBack undoes a swap, also one that stopped half way. A folder that did not exist before is removed again.
 func putBack(root, stage, name string) error {
 	live, old := filepath.Join(root, name), filepath.Join(stage, "old", name)
 	if _, err := os.Lstat(old); errors.Is(err, fs.ErrNotExist) {
-		return nil
+		if _, err := os.Lstat(filepath.Join(stage, "new", name)); err == nil {
+			return nil // the swap moved nothing, so what is there now is not ours
+		}
+		return os.RemoveAll(live)
 	}
 	if err := os.RemoveAll(live); err != nil {
 		return err

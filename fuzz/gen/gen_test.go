@@ -89,6 +89,7 @@ func TestReplaceFolders(t *testing.T) {
 		folders map[string]map[string][]byte
 	}{
 		{"a file cannot be written", map[string]map[string][]byte{"a": files, "b": {"no/such/folder": nil}}},
+		{"a new folder comes before the failed swap", map[string]map[string][]byte{"a": files, "added": files, "file/b": files}},
 		{"a folder cannot be swapped", map[string]map[string][]byte{"a": files, "file/b": files}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
