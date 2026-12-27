@@ -324,6 +324,32 @@ func TestLogProveOutputPaths(t *testing.T) {
 		empty()
 	}
 
+	// The system follows the link before "..", so these paths lead to the folder
+	// that holds the target of the link, not the link.
+	nested := filepath.Join(folder, "nested")
+	if err := os.Mkdir(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(nested, filepath.Join(other, "link")); err == nil && goos != "windows" {
+		through := filepath.Join(other, "link") + "/../proof"
+		if _, errOut := w.run(2, append(prove, "-out", through, "-entry-out", proof)...); !strings.Contains(errOut, "flag -entry-out must differ from -out") {
+			t.Errorf("%s: stderr %q", through, errOut)
+		}
+		if !available(proof) {
+			t.Error("a refused command wrote the proof")
+		}
+		w.run(0, append(prove, "-out", through, "-entry-out", filepath.Join(other, "proof"))...)
+		for _, path := range []string{proof, filepath.Join(other, "proof")} {
+			if err := os.Remove(path); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if err := os.Remove(nested); err != nil {
+		t.Fatal(err)
+	}
+	empty()
+
 	// A file that is there already stays as it is, and the other one is not written.
 	kept := w.write("kept", "kept")
 	for _, args := range [][]string{{"-out", kept, "-entry-out", proof}, {"-out", proof, "-entry-out", kept}, {"-out", kept, "-entry-out", kept}} {
