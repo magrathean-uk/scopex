@@ -12,7 +12,7 @@ if [[ -z "$release" ]]; then
     echo "No time zone release found in $source/update.bash" >&2
     exit 1
 fi
-install -m 644 -- "$source/zoneinfo.zip" zoneinfo.zip
+go run packzoneinfo.go "$source/zoneinfo.zip"
 sum="$(sha256sum zoneinfo.zip | cut -d ' ' -f 1)"
 sed -i -e "s/^const TimeZoneRelease = .*/const TimeZoneRelease = \"$release\"/" \
     -e "s/^const zoneArchiveSHA256 = .*/const zoneArchiveSHA256 = \"$sum\"/" zones.go

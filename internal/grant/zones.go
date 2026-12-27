@@ -13,7 +13,7 @@ import (
 // zoneinfo.zip. update-zoneinfo.sh replaces the archive and both constants.
 const TimeZoneRelease = "2026c"
 
-const zoneArchiveSHA256 = "b2d18a7c8fa8142097a48c99609fb3c92db5ee98bc740294e57eab8ae9f94779"
+const zoneArchiveSHA256 = "14b0d93fff0d885b2f026a4528426363a4f69c1e9a9e172a47ac8be3d66b7111"
 
 // The archive is embedded so that a time zone means the same on every machine:
 // time.LoadLocation would prefer the files of the system.

@@ -16,13 +16,18 @@ func TestTimeZoneArchive(t *testing.T) {
 	if len(zoneFiles()) == 0 {
 		t.Fatal("no time zones")
 	}
-	for name := range zoneFiles() {
+	var unpacked uint64
+	for name, file := range zoneFiles() {
+		unpacked += file.UncompressedSize64
 		if _, ok := Location(name); !ok {
 			t.Errorf("cannot load %s", name)
 		}
 		if !zoneName.MatchString(name) {
 			t.Errorf("a grant cannot name %s", name)
 		}
+	}
+	if uint64(len(zoneArchive)) >= unpacked {
+		t.Errorf("embedded archive takes %d bytes for %d bytes of time zone data", len(zoneArchive), unpacked)
 	}
 }
 
