@@ -21,7 +21,6 @@ import (
 )
 
 func init() {
-	extraCommands["demo"] = func(c *command) handler { return c.demo }
 	addHelp(map[string]cmdHelp{
 		"demo": {
 			summary: "Make a sample grant to try: a new folder with synthetic keys, a small log, a grant for example.test, its bundle and PDF letter, " +

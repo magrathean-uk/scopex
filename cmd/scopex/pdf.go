@@ -14,12 +14,6 @@ import (
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
-func init() {
-	extraCommands["pdf build"] = func(c *command) handler { return c.pdfBuild }
-	extraCommands["pdf extract"] = func(c *command) handler { return c.pdfExtract }
-	extraCommands["pdf verify"] = func(c *command) handler { return c.pdfVerify }
-}
-
 // Accept a leading file as well as the named flag used by the rest of the CLI.
 func (c *command) parsePDF(f *flag.FlagSet, args []string, input *string) error {
 	var positional string

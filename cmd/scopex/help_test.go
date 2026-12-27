@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -30,9 +31,20 @@ func runCLI(args ...string) (code int, stdout, stderr string) {
 	return code, out.String(), errOut.String()
 }
 
+// Printing top-level help must not allocate a handler for every command.
+func TestDispatchAllocations(t *testing.T) {
+	c := command{out: io.Discard}
+	allocs := testing.AllocsPerRun(100, func() {
+		c.run(t.Context(), []string{"--help"})
+	})
+	if allocs >= float64(len(allCommands)) {
+		t.Errorf("top-level help used %.0f allocations for %d commands", allocs, len(allCommands))
+	}
+}
+
 func TestCommandTableAndUsage(t *testing.T) {
 	want := slices.Sorted(slices.Values(allCommands))
-	if got := slices.Sorted(maps.Keys(new(command).commands())); !slices.Equal(got, want) {
+	if got := slices.Sorted(maps.Keys(commands)); !slices.Equal(got, want) {
 		t.Errorf("commands %q, want %q", got, want)
 	}
 	var listed []string
