@@ -470,3 +470,57 @@ func TestOrgLeaves(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReadHashes(t *testing.T) {
+	f := newLogFixture(t)
+	if err := f.db.View(t.Context(), func(r Reader) error {
+		for _, indices := range [][]int64{nil, {0}, {0, 1, 5, 7, 8, 14}, {5, 7, 1, 1, 0, 14}} {
+			got, err := r.ReadHashes(indices)
+			if err != nil || got == nil || len(got) != len(indices) {
+				t.Fatalf("hashes for %v: got %d and %v", indices, len(got), err)
+			}
+			for i, index := range indices {
+				one, err := r.ReadHashes([]int64{index})
+				if err != nil || got[i] != one[0] {
+					t.Fatalf("hash %d at position %d differs: %v", index, i, err)
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.tamper(t, "DELETE FROM hashes WHERE idx = 5")
+	if err := f.db.View(t.Context(), func(r Reader) error {
+		for _, indices := range [][]int64{{5, 6, 7, 8}, {1, 2, 5, 7}, {1, 2, 3, 5}} {
+			if got, err := r.ReadHashes(indices); !errors.Is(err, ErrNotFound) || got != nil {
+				t.Fatalf("hashes for %v: got %d and %v, want no hashes and ErrNotFound", indices, len(got), err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Reading a proof should cost substantially less than fetching its hashes one at a time.
+func TestReadHashesAllocations(t *testing.T) {
+	f := newLogFixture(t)
+	if err := f.db.View(t.Context(), func(r Reader) error {
+		allocs := func(indices []int64) float64 {
+			return testing.AllocsPerRun(20, func() {
+				if _, err := r.ReadHashes(indices); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+		indices := []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+		batch, separate := allocs(indices), float64(len(indices))*allocs(indices[:1])
+		if batch >= separate/2 {
+			t.Errorf("%.0f allocations for a batch, want less than half of %.0f", batch, separate)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

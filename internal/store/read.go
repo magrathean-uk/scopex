@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	merkle "golang.org/x/mod/sumdb/tlog"
 
@@ -28,16 +29,57 @@ func (t *transaction) Leaf(index int64) ([]byte, error) {
 }
 
 func (t *transaction) ReadHashes(indices []int64) ([]tlog.Hash, error) {
+	// Batch proof reads, keeping short lookups simple and the SQL bounded.
+	// IN drops duplicates and ORDER BY sorts, so only batch increasing indices.
+	batch := len(indices) >= 4 && len(indices) <= 128
+	for i := 1; batch && i < len(indices); i++ {
+		batch = indices[i-1] < indices[i]
+	}
+	var rows *sql.Rows
+	if batch {
+		args := make([]any, len(indices))
+		for i, index := range indices {
+			args[i] = index
+		}
+		query := "SELECT idx, hash FROM hashes WHERE idx IN (?" + strings.Repeat(",?", len(args)-1) + ") ORDER BY idx"
+		var err error
+		rows, err = t.tx.QueryContext(t.ctx, query, args...)
+		if err != nil {
+			return nil, storageError(err)
+		}
+		defer rows.Close()
+	}
 	out := make([]tlog.Hash, len(indices))
 	for i, index := range indices {
 		var data []byte
-		if err := t.row("SELECT hash FROM hashes WHERE idx = ?", index).Scan(&data); err != nil {
-			return nil, storageError(err)
+		if rows == nil {
+			if err := t.row("SELECT hash FROM hashes WHERE idx = ?", index).Scan(&data); err != nil {
+				return nil, storageError(err)
+			}
+		} else {
+			if !rows.Next() {
+				if err := rows.Err(); err != nil {
+					return nil, storageError(err)
+				}
+				return nil, ErrNotFound
+			}
+			var got int64
+			if err := rows.Scan(&got, &data); err != nil {
+				return nil, storageError(err)
+			}
+			if got != index {
+				return nil, ErrNotFound
+			}
 		}
 		if len(data) != len(out[i]) {
 			return nil, errors.New("invalid stored Merkle hash")
 		}
 		out[i] = tlog.Hash(data)
+	}
+	if rows != nil {
+		if err := rows.Close(); err != nil {
+			return nil, storageError(err)
+		}
 	}
 	return out, nil
 }
