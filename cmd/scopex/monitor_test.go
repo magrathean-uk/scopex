@@ -28,17 +28,21 @@ func TestMonitorFollowUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := []string{"monitor", "follow", "-once", "-server", "https://log.example.test", "-org-id", "alpha", "-log-public-key", key}
-	for _, test := range []struct {
+	type refused struct {
 		args []string
 		want string
-	}{
+	}
+	cases := []refused{
 		{[]string{"-webhook", ""}, "flag -webhook needs a value"},
 		{[]string{"-webhook", secret, "-webhook-file", open}, "flag -webhook-file cannot be combined"},
-		{[]string{"-webhook-file", open}, "only its owner can access"},
 		{[]string{"-heartbeat", "1h"}, "flag -heartbeat needs -webhook"},
 		{[]string{"-witness-quorum", "1"}, "witness"},
 		{[]string{"-rp-id", "example.test"}, "relying party ID and an allowed origin"},
-	} {
+	}
+	if goos != "windows" { // Windows has no file modes to check.
+		cases = append(cases, refused{[]string{"-webhook-file", open}, "only its owner can access"})
+	}
+	for _, test := range cases {
 		code, out, errOut := runCLI(append(base[:len(base):len(base)], test.args...)...)
 		if code != 2 || out != "" || !strings.Contains(errOut, test.want) || strings.Contains(errOut, "SECRETVALUE") {
 			t.Errorf("%v: exit %d, %q", test.args, code, errOut)

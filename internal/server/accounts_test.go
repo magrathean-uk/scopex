@@ -141,10 +141,19 @@ func TestDraftLimitsPerKeyAndForTesters(t *testing.T) {
 			FROM server_drafts AS d, n WHERE d.id=?`, n, prefix, id)
 	}
 	copyDraft(f.draftAs(first, alice.org), "first-", maxDraftsPerTester-1)
-
-	// A second account with the same key shares the limit.
-	second := f.signUpWith("second account", private)
 	draft := draftData(t, alice.org, "")
+	expectCode(t, f.tester(first, http.MethodPost, "/v1/tester/drafts", draft), http.StatusTooManyRequests, "quota_exceeded")
+
+	// A second account with the same key shares the limit. Sign-up gives a key a
+	// second account only if the first one is from before it asked for a proof.
+	f.exec(`UPDATE server_testers SET fingerprint=NULL WHERE id=?`, first.TesterID)
+	second := f.signUpWith("second account", private)
+	if second.TesterID == first.TesterID || f.count(`SELECT count(*) FROM server_testers WHERE public_key=?`, []byte(private.Public().(ed25519.PublicKey))) != 2 {
+		t.Fatal("the key does not have two accounts")
+	}
+	if n := f.count(`SELECT count(*) FROM server_drafts WHERE tester=?`, second.TesterID); n != 0 {
+		t.Fatalf("the second account has %d drafts of its own", n)
+	}
 	expectCode(t, f.tester(second, http.MethodPost, "/v1/tester/drafts", draft), http.StatusTooManyRequests, "quota_exceeded")
 
 	// Testers stop at their share of the queue; the organisation does not.
