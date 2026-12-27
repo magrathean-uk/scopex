@@ -280,11 +280,7 @@ func (v *verifyFlags) policy(ctx context.Context, wire []byte) (verify.Policy, *
 // localProof makes the tester proof that this same process then checks. A
 // bundle that does not decode gets none: the verdict on it is invalid anyway.
 func localProof(key ed25519.PrivateKey, wire []byte, target string) (*verify.TesterProof, error) {
-	b, err := bundle.Decode(wire)
-	if err != nil {
-		return nil, nil
-	}
-	digest, err := b.Grant.Digest()
+	_, digest, err := bundle.DecodeWithDigest(wire)
 	if err != nil {
 		return nil, nil
 	}

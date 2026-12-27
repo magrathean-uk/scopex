@@ -311,9 +311,8 @@ func (s *Service) evaluate(ctx context.Context, raw []byte, targetCheck, summary
 
 	b, err := bundle.Decode(wire)
 	if err != nil {
-		policy := s.policy
-		policy.Activity = in.activity
-		return present(verify.VerifyBytes(ctx, wire, in.target, s.now().UTC(), policy, nil))
+		// The verdict of verify.VerifyBytes, which would decode the bytes again.
+		return present(verify.Verdict{V: verify.VerdictVersion, Status: verify.Invalid, Reasons: []verify.Reason{verify.SchemaInvalid}})
 	}
 	if in.grantID != "" && b.Grant.GrantID != in.grantID {
 		return failure(verify.Invalid, grantIDMismatch)
