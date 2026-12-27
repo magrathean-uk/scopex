@@ -11,14 +11,9 @@ func TestExpiringBindingExpiryAndConsumption(t *testing.T) {
 	now := time.Now()
 	state := NewExpiring[int](1)
 	key := Digest(Token())
-	if !state.Put(key, 42, now, time.Minute) {
-		t.Fatal("could not store first item")
-	}
+	state.PutFor("x", 1, key, 42, now, time.Minute)
 	if _, ok := state.Take(key, now, func(int) bool { return false }); ok {
 		t.Fatal("wrong binding consumed an item")
-	}
-	if state.Put(Digest(Token()), 10, now, time.Minute) {
-		t.Fatal("over capacity")
 	}
 	var read atomic.Int32
 	var readers sync.WaitGroup
@@ -33,12 +28,18 @@ func TestExpiringBindingExpiryAndConsumption(t *testing.T) {
 	if read.Load() != 1 {
 		t.Fatal("single-use item was not consumed once")
 	}
-	if !state.Put(key, 25, now, time.Minute) {
+	state.PutFor("x", 1, key, 25, now, time.Minute)
+	if v, ok := state.Get(key, now); !ok || v != 25 {
 		t.Fatal("could not reuse space")
 	}
 	if _, ok := state.Get(key, now.Add(time.Minute)); ok {
 		t.Fatal("expired item was returned")
 	}
+}
+
+func (l *Limiter) Allow(key string, now time.Time) bool {
+	ok, _ := l.AllowWait(key, now)
+	return ok
 }
 
 func TestLimiterRefill(t *testing.T) {
@@ -92,15 +93,30 @@ func TestLimiterWait(t *testing.T) {
 	}
 }
 
-// Abandoned entries of a table that refuses when it is full must make room.
+// Abandoned entries of a table must not stay until it is full.
 func TestExpiringRemovesAbandonedEntries(t *testing.T) {
 	now := time.Now()
-	state := NewExpiring[int](1)
-	if !state.Put(Digest(Token()), 1, now, 30*time.Second) || state.Put(Digest(Token()), 2, now, 30*time.Second) {
-		t.Fatal("wrong capacity")
-	}
-	if !state.Put(Digest(Token()), 3, now.Add(time.Minute), 30*time.Second) || state.Len() != 1 {
+	state := NewExpiring[int](2)
+	state.PutFor("x", 1, Digest(Token()), 1, now, 30*time.Second)
+	state.PutFor("y", 1, Digest(Token()), 2, now.Add(time.Minute), 30*time.Second)
+	if state.Len() != 1 {
 		t.Fatal("an expired entry still takes up space")
+	}
+}
+
+// Asking again for the same ceremony replaces its live entry, also for another
+// owner: the old entry must leave the table, the order and its owner's quota.
+func TestExpiringReplacesLiveEntry(t *testing.T) {
+	now := time.Now()
+	state := NewExpiring[int](2)
+	key := Digest(Token())
+	state.PutFor("before", 1, key, 1, now, time.Minute)
+	state.PutFor("after", 1, key, 2, now, time.Minute)
+	if v, ok := state.Get(key, now); !ok || v != 2 || state.Len() != 1 || state.order.Len() != 1 {
+		t.Fatal("the live entry was not replaced")
+	}
+	if state.owners["before"] != nil || state.owners["after"].Len() != 1 {
+		t.Fatal("the old owner is still charged")
 	}
 }
 
@@ -169,7 +185,7 @@ func TestExpiringMemberAndOrganisationQuotas(t *testing.T) {
 	}
 	// Every charge ends with its entry, or a quota would shrink over time.
 	put("other", "x", "last")
-	state.Put(Digest("sweep"), "", now.Add(time.Minute), time.Minute)
+	state.PutForAll(nil, Digest("sweep"), "", now.Add(time.Minute), time.Minute)
 	if len(state.owners) != 0 || state.Len() != 1 {
 		t.Fatalf("%d owners are still charged", len(state.owners))
 	}

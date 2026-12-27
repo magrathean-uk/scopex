@@ -311,14 +311,6 @@ func TestCurlFixture(t *testing.T) {
 	}
 }
 
-func readFixture(t *testing.T, dst any) {
-	t.Helper()
-	raw, err := os.ReadFile(os.Getenv("SCOPEX_FIXTURE_INPUT"))
-	if err != nil || canon.Decode(raw, dst) != nil {
-		t.Fatal("invalid fixture input")
-	}
-}
-
 func writeFixture(t *testing.T, value any) {
 	t.Helper()
 	raw, err := canon.Marshal(value)

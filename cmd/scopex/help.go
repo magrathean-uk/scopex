@@ -75,19 +75,6 @@ var (
 	}, ", ")
 )
 
-const verifyOutput = "Final outcome: one result word on standard output, " +
-	"spelled exactly as one of these: %s.\n" +
-	"The exit status is 0 for valid only. It is 1 for every other result word, " +
-	"including valid-with-warnings. Status 2 means the check could not run " +
-	"(for example an unreadable file or a bad flag): the reason is on standard error " +
-	"and nothing is printed on standard output.\n" +
-	"Without --json the verdict's reason codes follow on one line of standard error, if there are any. " +
-	"Read them for valid too, because some name a check that did not run: tester_unbound means that nobody " +
-	"proved to hold the tester key, activity_unchecked that no -activity was given, and witness_unchecked " +
-	"that no witness key was given. Without a source for revocation the code is revocation_unchecked and " +
-	"the result is valid-with-warnings at best.\n" +
-	"With --json the whole verdict is printed, with reasons and warnings, instead of the word alone."
-
 // flagsRequired reports the first of the named flags that has no value.
 func flagsRequired(f *flag.FlagSet, names ...string) error {
 	for _, name := range names {

@@ -30,7 +30,7 @@ cleanup() {
         kill -TERM "$fixture_pid" 2>/dev/null || true
         wait "$fixture_pid" 2>/dev/null || true
     fi
-    rm -f -- "$work"/{scopexd,scopex,fixture,fixture.log,server.log,config.json,provider.json,state.sqlite,state.sqlite-shm,state.sqlite-wal,state.sqlite.scopexd-lease,state.sqlite.scopexd-lease-journal,state.sqlite.head,keys,headers,body,alice.jar,amir.jar,log.key,log.pub,tester.key,tester.pub,alice.key,alice.pub,amir.key,amir.pub,grant.json,readback.json,bundle.json,alice.sig,amir.sig,nonce.json,proof.json,signup-nonce.json,signup.json,alice-options.json,alice-enrolment.json,amir-options.json,amir-enrolment.json,token,letter.pdf,letter-bundle.json,online-draft.json,old.note,new.note,consistency.json,intent.json,revoke.json,witness,witness.seed,witness.pub,witness.sqlite,witness.sqlite-shm,witness.sqlite-wal,witness.log,calendar.json,calendar.log,anchor.progress,anchoring.json,signed-status.json}
+    rm -f -- "$work"/{scopexd,scopex,fixture,fixture.log,server.log,config.json,provider.json,state.sqlite,state.sqlite-shm,state.sqlite-wal,state.sqlite.scopexd-lease,state.sqlite.scopexd-lease-journal,state.sqlite.head,headers,body,alice.jar,amir.jar,log.key,log.pub,tester.key,tester.pub,alice.key,alice.pub,amir.key,amir.pub,grant.json,readback.json,bundle.json,alice.sig,amir.sig,nonce.json,proof.json,signup-nonce.json,signup.json,alice-options.json,alice-enrolment.json,amir-options.json,amir-enrolment.json,token,old.note,new.note,consistency.json,intent.json,revoke.json,witness,witness.seed,witness.pub,witness.sqlite,witness.sqlite-shm,witness.sqlite-wal,witness.log,calendar.json,calendar.log,anchor.progress}
     rmdir -- "$work"
 }
 trap cleanup EXIT
