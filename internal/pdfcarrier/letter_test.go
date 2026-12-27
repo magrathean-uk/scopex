@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -499,5 +501,74 @@ func TestLetterOmissionCount(t *testing.T) {
 		if notice < 0 || shown+notice != n {
 			t.Fatalf("%d targets: %d shown, notice says %d", n, shown, notice)
 		}
+	}
+}
+
+// Breaking a row at a space wastes columns. A name of 40 characters stays
+// complete wherever its spaces are, even if every other character takes six.
+func TestLetterShowsFortyCharacterNamesWithSpaces(t *testing.T) {
+	b := baseBundle(t)
+	wide := "\u5c71"
+	for first := 1; first < 39; first++ {
+		for second := first + 2; second < 40; second++ {
+			name := []rune(strings.Repeat(wide, 40))
+			name[first], name[second] = ' ', ' '
+			b.Grant.Tester.Name, b.Grant.Contact = string(name), string(name)
+			all := strings.Join(texts(letter(b, "", "")), "\n")
+			if n := strings.Count(all, "U+5C71"); n != 2*38 || strings.Contains(all, "Further detail") {
+				t.Fatalf("spaces at %d and %d: %d of 76 characters are shown:\n%s", first, second, n, all)
+			}
+		}
+	}
+}
+
+func TestLetterDomainsFieldWorkIsBounded(t *testing.T) {
+	domains := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("d%05d.example.test", i)
+		}
+		return out
+	}
+	b := baseBundle(t)
+	field := func(n int) []string {
+		b.Grant.OrgDomains = domains(n)
+		rows := texts(letter(b, "", ""))
+		for i, r := range rows {
+			if strings.HasPrefix(r, "Domains ") {
+				end := i + 1
+				for end < len(rows) && strings.HasPrefix(rows[end], " ") {
+					end++
+				}
+				return rows[i:end]
+			}
+		}
+		t.Fatal("no domains field")
+		return nil
+	}
+	// Short lists and cut lists read as if the whole list had been wrapped.
+	for n := 1; n <= 40; n++ {
+		want := wrapHang("Domains       ", strings.Join(domains(n), ", "), fieldIndent)
+		if len(want) > 3 {
+			want = append(want[:2], strings.Repeat(" ", fieldIndent)+"Further detail in the attached bundle.")
+		}
+		if got := field(n); !slices.Equal(got, want) {
+			t.Fatalf("%d domains:\n got %q\nwant %q", n, got, want)
+		}
+	}
+	work := func(n int) uint64 {
+		b.Grant.OrgDomains = domains(n)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range 10 {
+			letter(b, "", "")
+		}
+		runtime.ReadMemStats(&after)
+		return (after.TotalAlloc - before.TotalAlloc) / 10
+	}
+	small, large := work(100), work(10000)
+	t.Logf("bytes allocated per letter: %d with 100 domains, %d with 10000", small, large)
+	if large > 2*small {
+		t.Errorf("layout work grows with the domain list: %d bytes against %d", large, small)
 	}
 }
