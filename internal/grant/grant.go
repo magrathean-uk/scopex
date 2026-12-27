@@ -384,7 +384,7 @@ func (g Grant) normalise() (Grant, error) {
 			// Only a draft lacks the basis. Validate refuses it whatever this gives.
 			g.Targets[i].Basis = selector.Basis(g.OrgDomains)
 		case t.Basis == Asserted:
-		case t.Basis == OrgDomain && slices.ContainsFunc(g.OrgDomains, selector.liesUnder):
+		case t.Basis == OrgDomain && selector.liesUnderAny(g.OrgDomains):
 		default:
 			return Grant{}, fieldError("targets", i, reasonInvalidBasis)
 		}
