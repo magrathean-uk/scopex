@@ -5,6 +5,8 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -286,6 +288,67 @@ func TestProofsForAServer(t *testing.T) {
 		w.run(2, append(enrol, "-origin", origin, "-out", w.path("wrong"))...)
 	}
 	w.run(0, append(signUp, "-origin", "http://localhost:8080", "-out", w.path("loopback"))...)
+}
+
+func TestLogProveOutputPaths(t *testing.T) {
+	w := newWorkspace(t)
+	prove := []string{"log", "prove", "-db", w.path("log.sqlite"), "-index", "1"}
+	folder, other := w.path("outputs"), w.path("other")
+	for _, dir := range []string{folder, other} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	empty := func() {
+		t.Helper()
+		if entries, err := os.ReadDir(folder); err != nil || len(entries) != 0 {
+			t.Errorf("files after a refused command: %v %v", entries, err)
+		}
+	}
+	proof := filepath.Join(folder, "proof")
+	spellings := []string{proof, folder + "/./proof", folder + "/../outputs/proof"}
+	if err := os.Symlink(folder, w.path("link")); err == nil {
+		spellings = append(spellings, filepath.Join(w.path("link"), "proof"))
+	}
+	// Whether these are two files depends on the file system.
+	if err := os.WriteFile(filepath.Join(other, "case"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !available(filepath.Join(other, "CASE")) {
+		spellings = append(spellings, filepath.Join(folder, "PROOF"))
+	}
+	for _, spelling := range spellings {
+		if _, errOut := w.run(2, append(prove, "-out", proof, "-entry-out", spelling)...); !strings.Contains(errOut, "flag -entry-out must differ from -out") {
+			t.Errorf("%s: stderr %q", spelling, errOut)
+		}
+		empty()
+	}
+
+	// A file that is there already stays as it is, and the other one is not written.
+	kept := w.write("kept", "kept")
+	for _, args := range [][]string{{"-out", kept, "-entry-out", proof}, {"-out", proof, "-entry-out", kept}, {"-out", kept, "-entry-out", kept}} {
+		w.run(2, append(prove, args...)...)
+		empty()
+		if string(w.read("kept")) != "kept" {
+			t.Errorf("%v: the existing file changed", args)
+		}
+	}
+
+	// Two names in one folder, and one name in two folders.
+	entry := filepath.Join(folder, "entry")
+	stdout, _ := w.run(0, append(prove, "-out", proof, "-entry-out", entry)...)
+	w.run(0, append(prove, "-out", filepath.Join(other, "proof"), "-entry-out", w.path("proof"))...)
+	for path, want := range map[string]string{proof: stdout, filepath.Join(other, "proof"): stdout} {
+		if data, err := os.ReadFile(path); err != nil || string(data)+"\n" != want {
+			t.Errorf("%s: %q %v, want %q", path, data, err, want)
+		}
+	}
+	if data, err := os.ReadFile(entry); err != nil || len(data) == 0 || !bytes.Equal(data, w.read("proof")) {
+		t.Errorf("entry %q %v, want %q", data, err, w.read("proof"))
+	}
+	if entries, err := os.ReadDir(folder); err != nil || len(entries) != 2 {
+		t.Errorf("files beside the proof and the entry: %v %v", entries, err)
+	}
 }
 
 func TestLogProofs(t *testing.T) {

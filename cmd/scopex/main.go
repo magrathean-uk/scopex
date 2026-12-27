@@ -249,6 +249,30 @@ func checkOutput(f *flag.FlagSet, name, path string, private bool) error {
 	return nil
 }
 
+// sameOutput says whether two unused paths that passed checkOutput name one
+// file. The folders can be links to each other, and only the file system knows
+// whether two spellings, such as Proof and proof, are one name. So it is asked
+// in an empty folder beside them.
+func sameOutput(a, b string) (bool, error) {
+	folderA, errA := os.Stat(filepath.Dir(a))
+	folderB, errB := os.Stat(filepath.Dir(b))
+	if err := errors.Join(errA, errB); err != nil {
+		return false, errors.New("could not compare the output paths")
+	}
+	if !os.SameFile(folderA, folderB) {
+		return false, nil
+	}
+	probe, err := os.MkdirTemp(filepath.Dir(a), ".scopex-*")
+	if err != nil {
+		return false, fmt.Errorf("could not compare the output paths: %w", cause(err))
+	}
+	defer os.RemoveAll(probe)
+	if err := os.WriteFile(filepath.Join(probe, filepath.Base(a)), nil, 0o600); err != nil {
+		return false, fmt.Errorf("could not compare the output paths: %w", cause(err))
+	}
+	return !available(filepath.Join(probe, filepath.Base(b))), nil
+}
+
 // writeFile publishes a complete file atomically, preserving an existing file.
 func writeFile(path string, data []byte, mode os.FileMode) error {
 	if !available(path) {

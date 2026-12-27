@@ -88,7 +88,7 @@ func (c *command) logProve(ctx context.Context, args []string) (int, error) {
 	index := f.Int64("index", -1, "Leaf `number` for an inclusion proof. Use this or -from.")
 	to := f.Int64("to", -1, "New tree `size`. Default: the size of the latest saved checkpoint, which standard error then names.")
 	out := f.String("out", "", newFile("proof")+" Optional. The proof is printed in full either way.")
-	entryOut := f.String("entry-out", "", newFile("log entry")+" Optional, only with -index. It gets the entry that the proof is about, as log verify-inclusion needs it.")
+	entryOut := f.String("entry-out", "", newFile("log entry")+" Optional, only with -index. It must differ from -out. It gets the entry that the proof is about, as log verify-inclusion needs it.")
 	if err := c.parse(f, args); err != nil {
 		return 2, err
 	}
@@ -103,6 +103,15 @@ func (c *command) logProve(ctx context.Context, args []string) (int, error) {
 			if err := checkOutput(f, name, path, false); err != nil {
 				return 2, err
 			}
+		}
+	}
+	if *out != "" && *entryOut != "" {
+		same, err := sameOutput(*out, *entryOut)
+		if err != nil {
+			return 2, err
+		}
+		if same {
+			return 2, flagError(f, "entry-out", "must differ from -out")
 		}
 	}
 	db, err := openExisting(ctx, *path)
