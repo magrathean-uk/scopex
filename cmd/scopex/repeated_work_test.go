@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"strings"
 	"testing"
 
@@ -37,8 +38,8 @@ func TestLocalProofReusesTheDigest(t *testing.T) {
 	}
 }
 
-// The proof is JSON anyway, so --json changes nothing, and the file holds the
-// same bytes.
+// The proof is JSON anyway, so --json changes nothing and costs nothing, and the
+// file holds the same bytes.
 func TestLogProvePrintsOneForm(t *testing.T) {
 	w := newWorkspace(t)
 	for _, query := range [][]string{{"-index", "1"}, {"-from", "2"}} {
@@ -48,5 +49,26 @@ func TestLogProvePrintsOneForm(t *testing.T) {
 		if plain != asJSON || notes != sameNotes || plain != string(w.read("proof"+query[0]))+"\n" || !strings.HasPrefix(plain, "{") {
 			t.Errorf("%v: %q, with --json %q; stderr %q and %q", query, plain, asJSON, notes, sameNotes)
 		}
+	}
+
+	// The database allocates now and then, so the lowest of many runs counts.
+	least := func(args ...string) float64 {
+		var lowest float64
+		for i := range 40 {
+			n := testing.AllocsPerRun(1, func() {
+				c := command{out: io.Discard, err: io.Discard}
+				if code := c.run(t.Context(), args); code != 0 {
+					t.Fatalf("%v: exit %d", args, code)
+				}
+			})
+			if i == 0 || n < lowest {
+				lowest = n
+			}
+		}
+		return lowest
+	}
+	args := []string{"log", "prove", "-db", w.path("log.sqlite"), "-index", "1"}
+	if plain, asJSON := least(args...), least(append(args, "--json")...); asJSON > plain+5 {
+		t.Errorf("%v allocations with --json, %v without: the proof is encoded again", asJSON, plain)
 	}
 }
