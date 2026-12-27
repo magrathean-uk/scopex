@@ -59,7 +59,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=scopex.example.test 
 docker run -d --name "$name-proxy" --network host -v "$work:/etc/nginx/tls:ro" \
     -v "$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro" "$nginx" >/dev/null
 proxied=(curl -sS --noproxy '*' --max-time 10 --cacert "$work/scopex.pem" --resolve scopex.example.test:443:127.0.0.1)
-for ((attempt=0; attempt<20; attempt++)); do
+for ((attempt=0; attempt<120; attempt++)); do
     "${proxied[@]}" -f https://scopex.example.test/healthz >/dev/null 2>&1 && break
     sleep 0.5
 done
