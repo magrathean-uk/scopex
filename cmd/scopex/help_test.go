@@ -148,6 +148,7 @@ func TestHelpKeyPhrases(t *testing.T) {
 		"tester draft":           {"Returned value:", "Run the same command again"},
 		"tester status":          {"pending, issued, revoked or expired"},
 		"tester letter":          {"'letter built'", "Required."},
+		"tester prove":           {"scopexd accepts at most 4,096 bytes."},
 		"demo":                   {"asks no server", "authorises nothing"},
 	}
 	for name, phrases := range cases {
