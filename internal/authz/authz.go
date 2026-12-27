@@ -98,9 +98,6 @@ func (s *Expiring[T]) remove(record *item[T]) {
 }
 
 func (s *Expiring[T]) insert(key Hash, owners []Owner, value T, expires time.Time) {
-	if old, exists := s.items[key]; exists {
-		s.remove(old)
-	}
 	record := &item[T]{key: key, value: value, expires: expires}
 	record.global = s.order.PushBack(record)
 	for _, owner := range owners {
@@ -112,18 +109,6 @@ func (s *Expiring[T]) insert(key Hash, owners []Owner, value T, expires time.Tim
 		record.charges = append(record.charges, charge{owner.Name, owned.PushBack(record)})
 	}
 	s.items[key] = record
-}
-
-// Put stores an authenticated caller's entry and refuses when the table is full.
-func (s *Expiring[T]) Put(key Hash, value T, now time.Time, ttl time.Duration) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.sweep(now)
-	if _, exists := s.items[key]; !exists && len(s.items) >= s.capacity {
-		return false
-	}
-	s.insert(key, nil, value, now.Add(ttl))
-	return true
 }
 
 // PutFor stores an anonymous entry charged to owner. The owner's oldest entry
@@ -220,11 +205,6 @@ func NewLimiter(perMinute, capacity int) *Limiter {
 // NewWindowLimiter allows n requests per window for each key.
 func NewWindowLimiter(n int, window time.Duration, capacity int) *Limiter {
 	return &Limiter{buckets: make(map[string]*bucket), order: list.New(), perMinute: float64(n), window: window, capacity: capacity}
-}
-
-func (l *Limiter) Allow(key string, now time.Time) bool {
-	ok, _ := l.AllowWait(key, now)
-	return ok
 }
 
 // AllowWait also tells a refused caller how long the next token takes.
