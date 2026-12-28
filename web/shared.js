@@ -11,7 +11,7 @@ const decode = (value) => Uint8Array.from(atob(value), (character) => character.
 function encode(bytes) {
   const all = new Uint8Array(bytes);
   let text = "";
-  for (let start = 0; start < all.length; start += 8192) text += String.fromCharCode(...all.subarray(start, start + 8192));
+  for (let start = 0; start < all.length; start += 8192) text += String.fromCharCode.apply(null, all.subarray(start, start + 8192));
   return btoa(text);
 }
 
