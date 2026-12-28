@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
@@ -271,10 +272,11 @@ func TestCalendarUpgradeAndExplorerLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof, err := client.Submit(t.Context(), digest, headers)
+	submission, err := client.Submit(t.Context(), digest, headers)
 	if err != nil {
 		t.Fatal(err)
 	}
+	proof := submission.Proof
 	if _, err := VerifyTimestamp(t.Context(), proof, digest, headers); !errors.Is(err, ErrTimestampPending) || bytes.Contains(proof, []byte(unknown.URL)) {
 		t.Fatalf("submitted proof should be pending at the configured calendar only: %v", err)
 	}
@@ -368,11 +370,11 @@ func TestHostileCalendarCannotBlockHonestOne(t *testing.T) {
 				deepest = sha256.Sum256(deepest[:])
 			}
 			headers := testHeaders{honestHeight: commitmentHeader(calendars.commitment()), deepHeight: commitmentHeader(deepest)}
-			proof, err := client.Submit(t.Context(), digest, headers)
+			submission, err := client.Submit(t.Context(), digest, headers)
 			if err != nil {
 				t.Fatal(err)
 			}
-			proof, _, err = client.Upgrade(t.Context(), proof, digest, headers)
+			proof, _, err := client.Upgrade(t.Context(), submission.Proof, digest, headers)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -539,11 +541,11 @@ func TestUpgradeReportsOutageBesidePendingProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest := canon.Sum([]byte("checkpoint"))
-	proof, err := client.Submit(t.Context(), digest, testHeaders{})
+	submission, err := client.Submit(t.Context(), digest, testHeaders{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = client.Upgrade(t.Context(), proof, digest, testHeaders{})
+	_, _, err = client.Upgrade(t.Context(), submission.Proof, digest, testHeaders{})
 	if !errors.Is(err, ErrTimestampPending) || !errors.Is(err, ErrCalendar) || !strings.Contains(err.Error(), "HTTP 503") {
 		t.Fatalf("a pending proof hid the calendar outage: %v", err)
 	}
@@ -844,4 +846,280 @@ type countingHeaders struct {
 func (h *countingHeaders) Header(ctx context.Context, height uint32) (BitcoinHeader, error) {
 	h.lookups++
 	return h.headers.Header(ctx, height)
+}
+
+func bitcoinAt(height uint32) []byte {
+	return testAttestation(bitcoinTag, binary.AppendUvarint(nil, uint64(height)))
+}
+
+// A proof that was verified and stored stays, whatever a later check says, and that
+// check never passes for a new confirmation.
+func TestStoredBitcoinPathSurvivesLaterChecks(t *testing.T) {
+	const height = 123
+	unconfirmed := headerFunc(func(uint32) (BitcoinHeader, error) {
+		return BitcoinHeader{}, fmt.Errorf("%w: 1 of 6 confirmations", ErrTimestampPending)
+	})
+	for _, test := range []struct {
+		name     string
+		headers  HeaderSource
+		want     error
+		resubmit time.Duration // Until the digest is submitted again. Negative: no submission is tested.
+	}{
+		{"explorer is down", testHeaders{}, ErrHeaderSource, resubmitAfter},
+		{"too few confirmations", unconfirmed, ErrTimestampPending, -1},
+		{"explorer shows another block", testHeaders{height: commitmentHeader(sha256.Sum256(nil))}, ErrTimestampPending, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := testStore(t)
+			private, _ := testLogKeys(t, logOrigin)
+			cp := addTestOrg(t, s, private, logOrigin, "alpha")
+			digest := canon.Sum(cp.Signed)
+			reply, submissions := bitcoinAt(height), 0
+			client, err := NewTimestampClient([]string{honestCalendar}, nil, testCalendar{
+				submit: func([32]byte) ([]byte, error) { submissions++; return reply, nil },
+				lookup: func([]byte) ([]byte, error) { return nil, ErrTimestampPending },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := testTime
+			var reports []error
+			good := testHeaders{height: commitmentHeader(digest)}
+			config := AnchorConfig{Timestamps: client, Headers: good, ProgressPath: filepath.Join(t.TempDir(), "progress.json"),
+				Now: func() time.Time { return now }, Report: func(err error) { reports = append(reports, err) }}
+			if err := AnchorOnce(t.Context(), s, config); err != nil {
+				t.Fatal(err)
+			}
+			stored := proofAt(t, s, cp.Head.Size)
+
+			config.Headers, reply, submissions = test.headers, pendingTree(honestCalendar), 0
+			if test.resubmit != 0 {
+				if err := AnchorOnce(t.Context(), s, config); !errors.Is(err, test.want) {
+					t.Fatalf("wrong outcome: %v", err)
+				}
+				if !bytes.Equal(proofAt(t, s, cp.Head.Size), stored) || submissions != 0 {
+					t.Fatalf("the check changed the stored proof, after %d submissions", submissions)
+				}
+			}
+			if test.resubmit >= 0 {
+				now = now.Add(test.resubmit)
+				if err := AnchorOnce(t.Context(), s, config); !errors.Is(err, ErrTimestampPending) || submissions != 1 {
+					t.Fatalf("the earlier path passed for a new confirmation, after %d submissions: %v", submissions, err)
+				}
+				if len(reports) != 1 || errors.Is(reports[0], ErrTimestampPending) || errors.Is(test.want, ErrHeaderSource) && !errors.Is(reports[0], ErrHeaderSource) {
+					t.Fatalf("the failed check was not reported: %v", reports)
+				}
+			}
+			if _, err := VerifyTimestamp(t.Context(), proofAt(t, s, cp.Head.Size), digest, good); err != nil {
+				t.Fatalf("the verified path is lost: %v", err)
+			}
+			config.Headers = good
+			if err := AnchorOnce(t.Context(), s, config); err != nil {
+				t.Fatalf("the path is not confirmed again: %v", err)
+			}
+		})
+	}
+}
+
+type headerFunc func(uint32) (BitcoinHeader, error)
+
+func (f headerFunc) Header(_ context.Context, height uint32) (BitcoinHeader, error) { return f(height) }
+
+func TestUpgradeKeepsEarlierBitcoinPathBesideNewOne(t *testing.T) {
+	digest := sha256.Sum256([]byte("checkpoint"))
+	calendars := twoCalendars{digest: digest}
+	client, err := NewTimestampClient([]string{honestCalendar}, nil, calendars)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const earlier = honestHeight - 1
+	pending, _ := calendars.Submit(t.Context(), honestCalendar, digest)
+	old := slices.Concat([]byte(detachedHeader), digest[:], []byte{otsFork}, bitcoinAt(earlier), pending)
+	// The header of the earlier block is not to be had, that of the new one is.
+	newHeaders := testHeaders{honestHeight: commitmentHeader(calendars.commitment())}
+	proof, attestation, err := client.Upgrade(t.Context(), old, digest, newHeaders)
+	if err != nil || attestation.Height != honestHeight {
+		t.Fatalf("wrong confirmation: %+v %v", attestation, err)
+	}
+	for _, headers := range []testHeaders{newHeaders, {earlier: commitmentHeader(digest)}} {
+		if _, err := VerifyTimestamp(t.Context(), proof, digest, headers); err != nil {
+			t.Errorf("a path is lost: %v", err)
+		}
+	}
+
+	// With more earlier blocks than a reader looks up, the new one still has to be found.
+	old = slices.Concat([]byte(detachedHeader), digest[:])
+	for i := range uint32(maxHeaderLookups) {
+		old = slices.Concat(old, []byte{otsFork}, bitcoinAt(earlier-i))
+	}
+	proof, _, err = client.Upgrade(t.Context(), append(old, pending...), digest, headerFunc(func(height uint32) (BitcoinHeader, error) {
+		return newHeaders.Header(t.Context(), height)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyTimestamp(t.Context(), proof, digest, newHeaders); err != nil {
+		t.Errorf("a reader does not get to the confirmed block: %v", err)
+	}
+}
+
+type calendarFunc func(base string) ([]byte, error)
+
+func (f calendarFunc) Submit(_ context.Context, base string, _ [32]byte) ([]byte, error) {
+	return f(base)
+}
+
+func (f calendarFunc) Lookup(context.Context, string, []byte) ([]byte, error) {
+	return nil, ErrTimestampPending
+}
+
+func TestSubmissionReportsFailedCalendars(t *testing.T) {
+	const height = 123
+	other := func(raw []byte, err error) func() ([]byte, error) {
+		return func() ([]byte, error) { return raw, err }
+	}
+	for _, test := range []struct {
+		name  string
+		other func() ([]byte, error)
+		class error // Of the failure. Nil: none.
+		text  string
+	}{
+		{"no failure", other(pendingTree(hostileCalendar), nil), nil, ""},
+		{"refused", other(nil, errors.New("calendar returned HTTP 503")), ErrCalendar, "HTTP 503"},
+		{"too slow", func() ([]byte, error) { time.Sleep(2 * requestTimeout); return pendingTree(hostileCalendar), nil }, ErrCalendar, "no answer in time"},
+		{"unreadable", other([]byte("<html>"), nil), ErrCalendar, "unsupported OpenTimestamps"},
+		{"too large", other(make([]byte, maxCalendarReply+1), nil), ErrCalendar, "size limit"},
+		{"explorer cannot check its block", other(bitcoinAt(height+1), nil), ErrHeaderSource, "header lookup failed"},
+	} {
+		for _, confirmed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, confirmed %v", test.name, confirmed), func(t *testing.T) {
+				s := testStore(t)
+				private, _ := testLogKeys(t, logOrigin)
+				digest := canon.Sum(addTestOrg(t, s, private, logOrigin, "alpha").Signed)
+				client, err := NewTimestampClient([]string{honestCalendar, hostileCalendar}, nil, calendarFunc(func(base string) ([]byte, error) {
+					switch {
+					case base == hostileCalendar:
+						return test.other()
+					case confirmed:
+						return bitcoinAt(height), nil
+					}
+					return pendingTree(honestCalendar), nil
+				}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var reports []error
+				config := AnchorConfig{Timestamps: client, Headers: testHeaders{height: commitmentHeader(digest)},
+					ProgressPath: filepath.Join(t.TempDir(), "progress.json"), Report: func(err error) { reports = append(reports, err) }}
+				var submission Submission
+				synctest.Test(t, func(t *testing.T) {
+					submission, err = client.Submit(t.Context(), digest, config.Headers)
+					time.Sleep(2 * requestTimeout) // Until the slow calendar has ended too.
+				})
+				if err != nil || submission.Confirmed != confirmed {
+					t.Fatalf("wrong result: %+v %v", submission, err)
+				}
+				if test.class == nil {
+					if len(submission.Failures) != 0 {
+						t.Fatalf("invented failures: %v", submission.Failures)
+					}
+					return
+				}
+				if len(submission.Failures) != 1 || !errors.Is(submission.Failures[0], test.class) ||
+					!strings.Contains(submission.Failures[0].Error(), "calendar 2: ") || !strings.Contains(submission.Failures[0].Error(), test.text) {
+					t.Fatalf("wrong failures: %v", submission.Failures)
+				}
+				if test.name == "too slow" {
+					return // The store does not work with the test's clock.
+				}
+				if err := AnchorOnce(t.Context(), s, config); confirmed && err != nil || !confirmed && !errors.Is(err, ErrTimestampPending) {
+					t.Fatalf("wrong outcome: %v", err)
+				}
+				if len(reports) != 1 || reports[0].Error() != submission.Failures[0].Error() {
+					t.Fatalf("the anchorer did not report the failure once: %v", reports)
+				}
+			})
+		}
+	}
+
+	client, err := NewTimestampClient([]string{honestCalendar, hostileCalendar}, nil, calendarFunc(func(string) ([]byte, error) {
+		return nil, errors.New("calendar returned HTTP 503")
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Submit(t.Context(), sha256.Sum256(nil), testHeaders{}); !errors.Is(err, ErrCalendar) || errors.Is(err, ErrTimestampPending) ||
+		!strings.Contains(err.Error(), "calendar 1: ") || !strings.Contains(err.Error(), "calendar 2: ") {
+		t.Fatalf("a submission that failed everywhere does not say so: %v", err)
+	}
+}
+
+// If the record of a completed checkpoint cannot be cleared, the anchorer says so
+// and tries again, also while there is no newer checkpoint.
+func TestAnchorerRetriesClearingProgress(t *testing.T) {
+	s := testStore(t)
+	private, _ := testLogKeys(t, logOrigin)
+	cp := addTestOrg(t, s, private, logOrigin, "alpha")
+	const height = 123
+	folder := filepath.Join(t.TempDir(), "state")
+	away := folder + ".away"
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	good := testHeaders{height: commitmentHeader(canon.Sum(cp.Signed))}
+	lookups, moved := 0, false
+	client, err := NewTimestampClient([]string{honestCalendar}, nil, testCalendar{
+		submit: func([32]byte) ([]byte, error) { return pendingTree(honestCalendar), nil },
+		lookup: func([]byte) ([]byte, error) { lookups++; return bitcoinAt(height), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reports []error
+	config := AnchorConfig{Timestamps: client, ProgressPath: filepath.Join(folder, "progress.json"),
+		// The header lookup is the last step before the record is cleared.
+		Headers: headerFunc(func(at uint32) (BitcoinHeader, error) {
+			if !moved {
+				moved = true
+				if err := os.Rename(folder, away); err != nil {
+					t.Error(err)
+				}
+			}
+			return good.Header(t.Context(), at)
+		}),
+		Interval: time.Minute, RetryMin: time.Second, RetryMax: time.Second, Report: func(err error) { reports = append(reports, err) }}
+	var delays []time.Duration
+	err = RunAnchorer(t.Context(), s, testClock(func(_ context.Context, delay time.Duration) error {
+		delays = append(delays, delay)
+		switch len(delays) {
+		case 3:
+			if err := os.Rename(away, folder); err != nil {
+				t.Error(err)
+			}
+		case 5:
+			return context.Canceled
+		}
+		return nil
+	}), config)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	// Pending, stored but not cleared, still not cleared, cleared, idle.
+	if want := []time.Duration{time.Second, time.Second, time.Second, time.Minute, time.Minute}; !slices.Equal(delays, want) {
+		t.Fatalf("wrong delays: %v", delays)
+	}
+	if len(reports) != 3 || !errors.Is(reports[0], ErrTimestampPending) {
+		t.Fatalf("wrong reports: %v", reports)
+	}
+	for _, err := range reports[1:] {
+		if !strings.Contains(err.Error(), "verified and stored") || !strings.Contains(err.Error(), config.ProgressPath) {
+			t.Fatalf("the report does not say what is left to do: %v", err)
+		}
+	}
+	if raw, err := os.ReadFile(config.ProgressPath); err != nil || string(raw) != "null\n" || lookups != 1 {
+		t.Fatalf("the record was not cleared, or the work was repeated %d times: %q %v", lookups, raw, err)
+	}
+	if _, err := VerifyTimestamp(t.Context(), proofAt(t, s, cp.Head.Size), canon.Sum(cp.Signed), good); err != nil {
+		t.Fatal(err)
+	}
 }

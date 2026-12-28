@@ -31,8 +31,10 @@ const (
 	maxReplyBytes   = MaxTimestampProof / (2 * maxCalendars)
 )
 
-// ErrCalendar means that a calendar lookup failed or gave an unusable answer.
-var ErrCalendar = errors.New("calendar lookup failed")
+// ErrCalendar means that a calendar request failed or gave an unusable answer.
+var ErrCalendar = errors.New("calendar request failed")
+
+var errOversizedReply = errors.New("calendar reply exceeds its size limit")
 
 // errNoCalendar means that no configured calendar can complete a stored proof.
 var errNoCalendar = errors.New("no permitted pending calendar could upgrade the proof")
@@ -117,33 +119,51 @@ func NewTimestampClient(calendars, aliases []string, transport CalendarTransport
 	return c, nil
 }
 
+// Submission is what one round of asking the calendars for a new proof gave. It
+// can hold both a usable proof and failures.
+type Submission struct {
+	Proof []byte // Detached.
+	// Confirmed means that a Bitcoin attestation was verified in this round. An
+	// attestation that Resubmit only took over from the old proof does not count.
+	Confirmed bool
+	// Failures says what went wrong with a calendar, named by its position in the
+	// configuration, from 1. Each is ErrCalendar, or ErrHeaderSource if its
+	// Bitcoin attestation could not be checked.
+	Failures []error
+}
+
 // Submit sends exactly the checkpoint digest to configured calendars and
 // returns a detached proof. Pending attestations carry no trusted timestamp. A
-// Bitcoin attestation is kept only if it verifies now.
-func (c *TimestampClient) Submit(ctx context.Context, digest [32]byte, headers HeaderSource) ([]byte, error) {
+// Bitcoin attestation is kept only if it verifies now. If no calendar gave
+// anything usable, the error joins the failures.
+func (c *TimestampClient) Submit(ctx context.Context, digest [32]byte, headers HeaderSource) (Submission, error) {
 	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	type response struct {
 		index int
 		proof []byte
+		err   error
 	}
 	responses := make(chan response, len(c.calendars))
 	for i, base := range c.calendars {
 		go func() {
 			raw, err := c.transport.Submit(ctx, base, digest)
-			if err != nil || len(raw) > maxCalendarReply {
-				raw = nil
+			if err == nil && len(raw) > maxCalendarReply {
+				err = errOversizedReply
 			}
-			responses <- response{i, raw}
+			responses <- response{i, raw, err}
 		}()
 	}
-	replies := make([][]byte, len(c.calendars))
+	replies := make([]response, len(c.calendars))
+	for i := range replies {
+		replies[i].err = errors.New("no answer in time")
+	}
 receive:
 	for range c.calendars {
 		select {
 		case reply := <-responses:
-			replies[reply.index] = reply.proof
+			replies[reply.index] = reply
 		case <-ctx.Done():
 			// Use any valid responses that arrived before the budget expired.
 			break receive
@@ -151,21 +171,29 @@ receive:
 	}
 	for len(responses) > 0 {
 		reply := <-responses
-		replies[reply.index] = reply.proof
+		replies[reply.index] = reply
 	}
 	var root *otsNode
-	var failures []error
-	for _, raw := range replies {
-		part, err := parseTimestamp(raw, digest[:])
-		if err != nil {
-			continue
+	var result Submission
+	for i, reply := range replies {
+		var part *otsNode
+		err := reply.err
+		if err == nil {
+			part, err = parseTimestamp(reply.proof, digest[:])
 		}
-		part, err = c.usable(caller, part, headers)
+		if err == nil {
+			part, err = c.usable(caller, part, headers)
+			result.Confirmed = result.Confirmed || part != nil && err == nil
+		}
+		switch {
+		case err == nil, errors.Is(err, ErrTimestampPending):
+		case errors.Is(err, ErrHeaderSource):
+			result.Failures = append(result.Failures, fmt.Errorf("calendar %d: %w", i+1, err))
+		default:
+			result.Failures = append(result.Failures, fmt.Errorf("%w: calendar %d: %w", ErrCalendar, i+1, err))
+		}
 		switch {
 		case part == nil:
-			if err != nil {
-				failures = append(failures, err)
-			}
 		case root == nil:
 			root = part
 		default:
@@ -173,16 +201,21 @@ receive:
 		}
 	}
 	if err := caller.Err(); err != nil {
-		return nil, err
+		return Submission{}, err
 	}
 	if root == nil {
-		return nil, errors.Join(append([]error{errors.New("no calendar returned a usable OpenTimestamps proof")}, failures...)...)
+		return Submission{}, errors.Join(append([]error{errors.New("no calendar returned a usable OpenTimestamps proof")}, result.Failures...)...)
 	}
-	return encodeDetached(root, digest)
+	var err error
+	if result.Proof, err = encodeDetached(root, digest); err != nil {
+		return Submission{}, err
+	}
+	return result, nil
 }
 
 // usable reduces one calendar's reply to what it may add to a proof, within its
-// share. The error says why a Bitcoin attestation in it was not kept.
+// share. The error is nil if that includes a confirmed Bitcoin attestation, and
+// otherwise says why it does not.
 func (c *TimestampClient) usable(ctx context.Context, reply *otsNode, headers HeaderSource) (*otsNode, error) {
 	match, err := findBitcoin(ctx, reply, headers)
 	reply = reply.only(c.pending(maxReplyPending, match))
@@ -195,6 +228,19 @@ func (c *TimestampClient) usable(ctx context.Context, reply *otsNode, headers He
 	}
 	return reply, err
 }
+
+// stored selects what a proof that was stored earlier may pass on: every Bitcoin
+// attestation, and up to limit pending ones of configured calendars. A Bitcoin
+// attestation was verified before it was stored. A header lookup that fails later,
+// or gives another answer, must not cost that evidence. Readers check it anew.
+func (c *TimestampClient) stored(limit int) func(*otsNode, otsItem) bool {
+	pending := c.pending(limit, bitcoinMatch{})
+	return func(node *otsNode, item otsItem) bool {
+		return onlyBitcoin(node, item) || pending(node, item)
+	}
+}
+
+func onlyBitcoin(_ *otsNode, item otsItem) bool { return item.tag == bitcoinTag }
 
 // pending selects the confirmed attestation, if any, and up to limit pending
 // attestations of configured calendars.
@@ -212,19 +258,20 @@ func (c *TimestampClient) pending(limit int, match bitcoinMatch) func(*otsNode, 
 }
 
 // Resubmit asks the configured calendars for a new proof and adds the pending
-// commitments of the old one to it, as many as Upgrade looks up in one run.
-func (c *TimestampClient) Resubmit(ctx context.Context, old []byte, digest [32]byte, headers HeaderSource) ([]byte, error) {
-	proof, err := c.Submit(ctx, digest, headers)
+// commitments of the old one to it, as many as Upgrade looks up in one run. The
+// Bitcoin attestations of the old one always stay.
+func (c *TimestampClient) Resubmit(ctx context.Context, old []byte, digest [32]byte, headers HeaderSource) (Submission, error) {
+	result, err := c.Submit(ctx, digest, headers)
 	if err != nil {
-		return nil, err
+		return Submission{}, err
 	}
-	root, err := parseDetached(proof, digest)
+	root, err := parseDetached(result.Proof, digest)
 	if err != nil {
-		return nil, err
+		return Submission{}, err
 	}
 	previous, err := parseDetached(old, digest)
 	if err != nil {
-		return proof, nil // An unreadable proof is replaced.
+		return result, nil // An unreadable proof is replaced.
 	}
 	room := maxCalendarLookups
 	root.walk(func(_ *otsNode, item otsItem) bool {
@@ -233,22 +280,37 @@ func (c *TimestampClient) Resubmit(ctx context.Context, old []byte, digest [32]b
 		}
 		return false
 	})
-	if previous = previous.only(c.pending(room, bitcoinMatch{})); previous != nil {
-		root.merge(previous)
+	if previous = previous.only(c.stored(room)); previous == nil {
+		return result, nil
 	}
-	merged, err := encodeDetached(root, digest)
-	if err != nil {
-		return proof, nil // Too large together. The new commitments are complete without the old ones.
+	root.merge(previous)
+	if merged, err := encodeDetached(root, digest); err == nil {
+		result.Proof = merged
+		return result, nil
 	}
-	return merged, nil
+	// Too large together. The new commitments are complete without the old ones.
+	if previous = previous.only(onlyBitcoin); previous == nil {
+		return result, nil
+	}
+	if root, err = parseDetached(result.Proof, digest); err != nil {
+		return Submission{}, err
+	}
+	root.merge(previous)
+	if result.Proof, err = encodeDetached(root, digest); err != nil {
+		return Submission{}, fmt.Errorf("the new commitments do not fit beside the stored Bitcoin attestation: %w", err)
+	}
+	return result, nil
 }
 
 // Upgrade obtains candidate extensions from configured URLs only. An extension
 // is accepted only after it proves a path to a trusted Bitcoin header. The new
-// proof keeps that path and the pending commitments, and nothing else. It returns
-// ErrTimestampPending only if a calendar still has the commitment waiting and no
-// header lookup failed, joined with ErrCalendar for each other calendar that
-// failed. Otherwise the error joins what went wrong.
+// proof keeps that path, the Bitcoin attestations stored before and the pending
+// commitments, and nothing else. It returns ErrTimestampPending only if no header
+// lookup failed and a calendar still has the commitment waiting or a block has too
+// few confirmations, joined with ErrCalendar for each other calendar that failed.
+// Otherwise the error joins what went wrong. After any error the caller keeps the
+// proof it has: a Bitcoin attestation in it was not confirmed this time, which does
+// not make it wrong.
 func (c *TimestampClient) Upgrade(ctx context.Context, proof []byte, digest [32]byte, headers HeaderSource) ([]byte, TimestampAttestation, error) {
 	if headers == nil {
 		return nil, TimestampAttestation{}, errors.New("Bitcoin header source is required")
@@ -258,12 +320,13 @@ func (c *TimestampClient) Upgrade(ctx context.Context, proof []byte, digest [32]
 		return nil, TimestampAttestation{}, err
 	}
 	match, err := findBitcoin(ctx, root, headers)
-	root = root.only(c.pending(maxCalendarLookups, match))
+	root = root.only(c.stored(maxCalendarLookups))
 	if err == nil {
 		return confirmedProof(ctx, root, digest, match)
 	}
 	var failures []error
-	var waiting bool
+	// A stored block that has too few confirmations needs time, not a calendar.
+	waiting := errors.Is(err, ErrTimestampPending) && root != nil && root.walk(onlyBitcoin)
 	headerFailed := errors.Is(err, ErrHeaderSource)
 	if headerFailed {
 		failures = append(failures, err)
@@ -277,6 +340,9 @@ func (c *TimestampClient) Upgrade(ctx context.Context, proof []byte, digest [32]
 	if root != nil {
 		root.walk(func(node *otsNode, item otsItem) bool {
 			base := c.calendarFor(item)
+			if base == "" {
+				return false
+			}
 			key := base + "\x00" + string(node.message)
 			if !seen[key] {
 				seen[key] = true
@@ -299,7 +365,7 @@ func (c *TimestampClient) Upgrade(ctx context.Context, proof []byte, digest [32]
 			continue
 		}
 		if err == nil && len(raw) > maxCalendarReply {
-			err = errors.New("calendar reply exceeds its size limit")
+			err = errOversizedReply
 		}
 		var part *otsNode
 		if err == nil {
@@ -346,22 +412,30 @@ func (c *TimestampClient) Upgrade(ctx context.Context, proof []byte, digest [32]
 	return nil, TimestampAttestation{}, errors.Join(failures...)
 }
 
-// confirmedProof encodes a tree whose only Bitcoin attestation is the confirmed
-// one, and checks the exact bytes that will be stored.
+// confirmedProof encodes a tree that holds the confirmed attestation, and checks
+// the exact bytes that will be stored. If the tree is too large, or names so many
+// blocks that a reader would not get to the confirmed one, it leaves out the
+// pending attestations and then the earlier Bitcoin ones. The confirmed path is
+// complete without them.
 func confirmedProof(ctx context.Context, root *otsNode, digest [32]byte, match bitcoinMatch) ([]byte, TimestampAttestation, error) {
-	proof, err := encodeDetached(root, digest)
-	if err != nil {
-		// Too large together. The confirmed path is complete without the pending ones.
-		root = root.only(func(_ *otsNode, item otsItem) bool { return item.tag == bitcoinTag })
-		if proof, err = encodeDetached(root, digest); err != nil {
-			return nil, TimestampAttestation{}, err
+	var failure error
+	for _, keep := range []func(*otsNode, otsItem) bool{
+		func(*otsNode, otsItem) bool { return true },
+		onlyBitcoin,
+		func(node *otsNode, item otsItem) bool {
+			return onlyBitcoin(node, item) && item.height == match.height && bytes.Equal(node.message, match.node.message)
+		},
+	} {
+		proof, err := encodeDetached(root.only(keep), digest)
+		if err == nil {
+			var attestation TimestampAttestation
+			if attestation, err = VerifyTimestamp(ctx, proof, digest, match); err == nil {
+				return proof, attestation, nil
+			}
 		}
+		failure = err
 	}
-	attestation, err := VerifyTimestamp(ctx, proof, digest, match)
-	if err != nil {
-		return nil, TimestampAttestation{}, err
-	}
-	return proof, attestation, nil
+	return nil, TimestampAttestation{}, failure
 }
 
 // Resolve pending URIs to the configured copy of an endpoint, never to a

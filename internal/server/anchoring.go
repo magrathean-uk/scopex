@@ -234,15 +234,22 @@ func (s *Server) cosignRound(ctx context.Context, log store.Store, round *cosign
 	if ctx.Err() != nil {
 		return nil
 	}
+	quorumMet := !errors.Is(err, anchor.ErrWitnessQuorum)
+	var unsaved *anchor.SaveError
+	if errors.As(err, &unsaved) {
+		s.logger.Warn("witness cosignatures not saved", "size", cp.Head.Size, "quorum_met", quorumMet, "error", unsaved.Err.Error())
+	}
 	if err != nil && len(result.Failures) == 0 {
-		s.logger.Warn("witness cosigning incomplete", "size", cp.Head.Size, "error", err.Error())
+		if unsaved == nil {
+			s.logger.Warn("witness cosigning incomplete", "size", cp.Head.Size, "error", err.Error())
+		}
 		return nil
 	}
 	failed := make(map[int]bool)
 	for _, failure := range result.Failures {
 		failed[failure.Witness] = true
 		s.logger.Warn("witness did not cosign", "witness", failure.Witness, "size", cp.Head.Size,
-			"quorum_met", err == nil, "error", failure.Err.Error())
+			"quorum_met", quorumMet, "error", failure.Err.Error())
 	}
 	if err := s.compareWithWitnesses(ctx, log, round, result.Failures); err != nil {
 		return err

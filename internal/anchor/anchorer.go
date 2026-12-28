@@ -90,6 +90,14 @@ func (c AnchorConfig) save(progress anchorProgress) error {
 	return statefile.Replace(c.ProgressPath, data)
 }
 
+// clear marks the checkpoint in progress as completed. The next one starts afresh.
+func (c AnchorConfig) clear() error {
+	if err := statefile.Replace(c.ProgressPath, []byte("null\n")); err != nil {
+		return fmt.Errorf("the Bitcoin timestamp is verified and stored, but its progress record is not cleared yet: %w", err)
+	}
+	return nil
+}
+
 func (c AnchorConfig) validate() error {
 	if c.Timestamps == nil || c.Headers == nil || c.ProgressPath == "" {
 		return errors.New("anchor requires calendars, a Bitcoin header source and a progress path")
@@ -107,7 +115,7 @@ func RunAnchorer(ctx context.Context, s store.Store, clock Clock, config AnchorC
 		return errors.New("invalid anchor store, clock or retry intervals")
 	}
 	backoff := config.RetryMin
-	var done canon.Digest
+	var done completion
 	for ctx.Err() == nil {
 		delay := config.Interval
 		var err error
@@ -130,27 +138,43 @@ func RunAnchorer(ctx context.Context, s store.Store, clock Clock, config AnchorC
 
 // AnchorOnce submits the current checkpoint or upgrades one previously
 // submitted. A pending proof is committed before ErrTimestampPending is returned.
+// Nil means that a Bitcoin attestation was verified in this run. What failed beside
+// that or beside a pending proof goes to config.Report.
 func AnchorOnce(ctx context.Context, s store.Store, config AnchorConfig) error {
-	_, err := anchorOnce(ctx, s, config, canon.Digest{})
+	_, err := anchorOnce(ctx, s, config, completion{})
 	return err
 }
 
-// anchorOnce returns the digest of the checkpoint it completed. It does nothing
-// while the latest checkpoint is still done, the one completed before.
-func anchorOnce(ctx context.Context, s store.Store, config AnchorConfig, done canon.Digest) (canon.Digest, error) {
-	none := canon.Digest{}
+// completion is the checkpoint that the anchorer completed last, if any.
+type completion struct {
+	digest canon.Digest
+	// uncleared means that the progress file still names the checkpoint.
+	uncleared bool
+}
+
+// anchorOnce returns the checkpoint it completed. It does nothing while the latest
+// checkpoint is still done, the one completed before, except to clear its progress
+// record if that failed.
+func anchorOnce(ctx context.Context, s store.Store, config AnchorConfig, done completion) (completion, error) {
+	none := completion{}
 	if err := config.validate(); err != nil {
 		return none, err
 	}
 	if s == nil {
 		return none, errors.New("anchor requires a log store")
 	}
+	if done.uncleared {
+		if err := config.clear(); err != nil {
+			return done, err
+		}
+		done.uncleared = false
+	}
 	if done != none {
 		latest, err := latestCheckpoint(ctx, s)
 		if err != nil {
 			return done, err
 		}
-		if canon.Sum(latest.Signed) == done {
+		if canon.Sum(latest.Signed) == done.digest {
 			return done, nil
 		}
 	}
@@ -159,14 +183,15 @@ func anchorOnce(ctx context.Context, s store.Store, config AnchorConfig, done ca
 		return none, err
 	}
 	old := cp.Extras.TimestampProof
-	var proof []byte
 	if len(old) == 0 {
-		proof, err = config.Timestamps.Submit(ctx, progress.Digest, config.Headers)
+		var submission Submission
+		submission, err = config.Timestamps.Submit(ctx, progress.Digest, config.Headers)
 		if err != nil {
 			return none, err
 		}
-		err = submitted(ctx, s, config, progress, cp, proof)
+		err = submitted(ctx, s, config, progress, cp, submission)
 	} else {
+		var proof []byte
 		proof, _, err = config.Timestamps.Upgrade(ctx, old, progress.Digest, config.Headers)
 		switch {
 		case err == nil:
@@ -177,34 +202,42 @@ func anchorOnce(ctx context.Context, s store.Store, config AnchorConfig, done ca
 		case errors.Is(err, errNoCalendar) && !errors.Is(err, ErrHeaderSource),
 			config.now().Sub(progress.Submitted) >= resubmitAfter:
 			stuck := err
-			proof, err = config.Timestamps.Resubmit(ctx, old, progress.Digest, config.Headers)
+			var submission Submission
+			submission, err = config.Timestamps.Resubmit(ctx, old, progress.Digest, config.Headers)
 			if err != nil {
 				return none, errors.Join(stuck, fmt.Errorf("%w: could not submit again: %w", ErrCalendar, err))
 			}
-			err = submitted(ctx, s, config, progress, cp, proof)
+			if !errors.Is(stuck, ErrTimestampPending) || errors.Is(stuck, ErrCalendar) {
+				config.report(stuck) // The new submission does not make up for this failure.
+			}
+			err = submitted(ctx, s, config, progress, cp, submission)
 		}
 	}
 	if err != nil {
 		return none, err
 	}
-	return progress.Digest, statefile.Replace(config.ProgressPath, []byte("null\n"))
+	err = config.clear()
+	return completion{progress.Digest, err != nil}, err
 }
 
-// submitted saves the answer to a submission. It returns ErrTimestampPending
-// unless a calendar already had a Bitcoin proof, which the client has verified.
-func submitted(ctx context.Context, s store.Store, config AnchorConfig, progress anchorProgress, cp store.Checkpoint, proof []byte) error {
-	if err := saveTimestamp(ctx, s, cp, proof); err != nil {
+// submitted reports the calendars that failed and saves what the others gave. It
+// returns ErrTimestampPending unless a calendar already had a Bitcoin proof, which
+// the client has verified.
+func submitted(ctx context.Context, s store.Store, config AnchorConfig, progress anchorProgress, cp store.Checkpoint, submission Submission) error {
+	for _, failure := range submission.Failures {
+		config.report(failure)
+	}
+	if err := saveTimestamp(ctx, s, cp, submission.Proof); err != nil {
 		return err
 	}
 	progress.Submitted = config.now()
 	if err := config.save(progress); err != nil {
 		return err
 	}
-	heights, err := AttestedHeights(proof, progress.Digest)
-	if err == nil && len(heights) == 0 {
+	if !submission.Confirmed {
 		return ErrTimestampPending
 	}
-	return err
+	return nil
 }
 
 func latestCheckpoint(ctx context.Context, s store.Store) (cp store.Checkpoint, err error) {
@@ -277,7 +310,7 @@ func selectCheckpoint(ctx context.Context, s store.Store, config AnchorConfig) (
 		return *state, cp, nil
 	}
 	if abandoned && next.Digest != state.Digest {
-		config.report(fmt.Errorf("no Bitcoin timestamp for the checkpoint of size %d after %d days; continuing with the latest checkpoint, size %d",
+		config.report(fmt.Errorf("timestamping the checkpoint of size %d did not finish within %d days; the log keeps any proof stored for it; continuing with the latest checkpoint, size %d",
 			state.Size, int(abandonAfter/(24*time.Hour)), next.Size))
 	}
 	if missing {
@@ -302,17 +335,29 @@ func saveTimestamp(ctx context.Context, s store.Store, previous store.Checkpoint
 
 // AttachCosignatures collects witness evidence for an existing checkpoint and
 // updates its extras without overwriting timestamps written concurrently. It asks
-// every witness again, also those that have cosigned the checkpoint before.
+// every witness again, also those that have cosigned the checkpoint before. The
+// error is ErrWitnessQuorum if too few cosigned, and holds a SaveError if what they
+// gave is not stored. Both can be true, and the result is the same in all cases.
 func AttachCosignatures(ctx context.Context, s store.Store, cp store.Checkpoint, witnesses *WitnessClient) (Cosigning, error) {
 	return attach(ctx, s, cp, witnesses, nil)
 }
 
 // AttachMissingCosignatures is AttachCosignatures for the witnesses that are not
 // yet among the checkpoint's cosignatures. Those count towards the quorum. Call it
-// again for the same checkpoint, read anew, while the result has failures.
+// again for the same checkpoint, read anew, while the result has failures or a
+// SaveError.
 func AttachMissingCosignatures(ctx context.Context, s store.Store, cp store.Checkpoint, witnesses *WitnessClient) (Cosigning, error) {
 	return attach(ctx, s, cp, witnesses, cp.Extras.Cosignatures)
 }
+
+// SaveError means that the witnesses answered, but that the log store did not take
+// their cosignatures.
+type SaveError struct{ Err error }
+
+func (e *SaveError) Error() string {
+	return "could not save the witness cosignatures: " + e.Err.Error()
+}
+func (e *SaveError) Unwrap() error { return e.Err }
 
 func attach(ctx context.Context, s store.Store, cp store.Checkpoint, witnesses *WitnessClient, held [][]byte) (Cosigning, error) {
 	if s == nil || witnesses == nil {
@@ -337,6 +382,9 @@ func attach(ctx context.Context, s store.Store, cp store.Checkpoint, witnesses *
 		current.Extras.Cosignatures = mergeWitnessLines(collected.Cosignatures, current.Extras.Cosignatures)
 		return w.SaveCheckpoint(current.Signed, current.Extras)
 	})
+	if err != nil {
+		err = &SaveError{err}
+	}
 	return collected, errors.Join(quorumErr, err)
 }
 
