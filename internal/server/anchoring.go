@@ -120,12 +120,7 @@ func (a *anchoring) wake() {
 // writes do not wake the cosigner, which would then never rest.
 func (s *Server) startAnchoring(ctx context.Context, log store.Store) {
 	a := s.anchoring
-	log = watchedStore{log, func(err error) {
-		s.storage.note(err)
-		if err == nil {
-			a.stamped.forget()
-		}
-	}}
+	log = watchedStore{log, s.storage.note}
 	if a.witnesses != nil {
 		if limit := witnessWait; limit > 0 {
 			s.witnessesPending.Store(true)
@@ -142,8 +137,15 @@ func (s *Server) startAnchoring(ctx context.Context, log store.Store) {
 				s.logger.Warn("checkpoint anchoring failed", "class", anchoringFailure(err), "error", err.Error())
 			}
 		}
+		// Only the anchorer changes timestamp proofs. A cosignature leaves them as they
+		// are, so it does not make the next request look for the newest one again.
+		stamping := watchedStore{log, func(err error) {
+			if err == nil {
+				a.stamped.forget()
+			}
+		}}
 		s.background.Go(func() {
-			if err := anchor.RunAnchorer(ctx, log, anchor.WallClock{}, config); err != nil && !errors.Is(err, context.Canceled) {
+			if err := anchor.RunAnchorer(ctx, stamping, anchor.WallClock{}, config); err != nil && !errors.Is(err, context.Canceled) {
 				s.logger.Error("anchorer stopped", "error", err.Error())
 			}
 		})
