@@ -157,8 +157,9 @@ func TestDraftBreadthAndAssertedTargets(t *testing.T) {
 	if g.Targets[1].Basis != grant.Asserted || g.Targets[0].Basis != grant.OrgDomain {
 		t.Fatalf("basis not recorded: %+v", g.Targets)
 	}
+	shared := string(expect(t, f.call(http.MethodGet, "/shared.js", nil, nil, nil), http.StatusOK))
 	page := string(expect(t, f.call(http.MethodGet, "/ceremony.js", nil, nil, nil), http.StatusOK))
-	if !strings.Contains(page, `/(?! )[\p{Cf}\p{Z}\p{Cc}\p{Default_Ignorable_Code_Point}]/gu`) {
+	if !strings.Contains(shared, `/(?! )[\p{Cf}\p{Z}\p{Cc}\p{Default_Ignorable_Code_Point}]/gu`) {
 		t.Fatal("review page leaves invisible characters in a grant's text invisible")
 	}
 	html := string(expect(t, f.call(http.MethodGet, "/passkeys", nil, nil, nil), http.StatusOK))

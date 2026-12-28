@@ -342,6 +342,50 @@ func (f *httpFixture) seedKeys(org, principal string, n int, added time.Time, re
 	}
 }
 
+// Without the index on the principal, a member's list reads the keys of the
+// whole organisation.
+func TestOwnKeysAreFoundByPrincipal(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	alice, member := f.signInAs("alice"), f.signInAs("member")
+	self, other := f.memberNamed(alice, "alice@one.example.test"), f.memberNamed(alice, "member@one.example.test")
+	now := time.Now().UTC().Truncate(time.Second)
+	f.seedKeys(alice.org, self.Principal, 3, now, false)
+	f.seedKeys(alice.org, other.Principal, 4, now, false)
+
+	for _, test := range []struct {
+		caller cookieHeader
+		params string
+		want   int
+	}{{alice, "", 3}, {member, "", 4}, {alice, "?all=true", 7}} {
+		keys := decodeValue[[]listedKey](t, expect(t, f.org(test.caller, http.MethodGet, "/v1/org/keys"+test.params, nil), http.StatusOK))
+		if len(keys) != test.want || !slices.IsSortedFunc(keys, func(a, b listedKey) int { return strings.Compare(a.KeyID, b.KeyID) }) {
+			t.Errorf("%q lists %d keys, want %d in the order of their IDs", test.params, len(keys), test.want)
+		}
+	}
+
+	statement, args := keysQuery(actor{org: alice.org, principal: self.Principal}, false)
+	rows, err := f.app.state.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+statement, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var step string
+		if err := rows.Scan(&id, &parent, &unused, &step); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, step)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(plan, "SEARCH k USING INDEX server_keys_by_principal (org=? AND principal=?)") {
+		t.Errorf("the keys are not found by their principal: %q", plan)
+	}
+}
+
 func TestKeyLimits(t *testing.T) {
 	f := newServer(t, nil, Options{})
 	alice, member := f.signInAs("alice"), f.signInAs("member")

@@ -1,6 +1,6 @@
 "use strict";
 
-// Uses the helpers of ceremony.js, which the page loads first.
+// Uses the helpers of shared.js, which the page loads first.
 Object.assign(advice, {
   registration_expired: "This registration has ended. Sign in again to start a new one.",
   registration_requires_admin: "A DNS record is missing or different. Publish every record below, wait until it is visible, then try again. An administrator of your organisation can register without it.",

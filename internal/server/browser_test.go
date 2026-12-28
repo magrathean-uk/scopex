@@ -90,7 +90,7 @@ func TestVerifyPageKnowsTheVerdict(t *testing.T) {
 			t.Errorf("the page has no words for status %s", status)
 		}
 	}
-	shared, err := web.Assets.ReadFile("ceremony.js")
+	shared, err := web.Assets.ReadFile("shared.js")
 	if err != nil {
 		t.Fatal(err)
 	}

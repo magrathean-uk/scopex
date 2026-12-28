@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const {spawnSync} = require("node:child_process");
 const {load} = require("./page.js");
 
 const verdict = {
@@ -32,6 +33,32 @@ test("the file goes to the server as it is", async () => {
   // Whoever makes a draft chooses its contact, and only the start of a file says what it is.
   page = await check('{"contact":"%PDF-1.7"}', [200, verdict]);
   assert.ok(page.calls[0].body.startsWith('{"bundle":'));
+});
+
+test("a letter of any length arrives with every byte", async () => {
+  for (const length of [5, 8191, 8192, 8193, 24577]) {
+    // 251 is no divisor of a block, so a lost or repeated block changes the text.
+    const pdf = Buffer.concat([Buffer.from("%PDF-"), Buffer.from(Array.from({length: length - 5}, (_, at) => 255 - at % 251))]);
+    const page = await check(pdf, [200, verdict]);
+    assert.equal(JSON.parse(page.calls[0].body).pdf, pdf.toString("base64"), String(length));
+  }
+});
+
+// 4 MiB is the largest letter that Scopex reads. An array with one string for
+// each byte does not fit into this heap.
+test("the largest letter needs little memory", () => {
+  const run = spawnSync(process.execPath, ["--max-old-space-size=40", "-e", `
+    const {load} = require("./page.js");
+    (async () => {
+      const pdf = Buffer.alloc(4 << 20, "%PDF-1.7\\n");
+      const page = await load("verify.html", {"POST /v1/verify": [503, {error: "busy"}]});
+      page.element("file").files = [{name: "letter", arrayBuffer: async () => Uint8Array.from(pdf).buffer}];
+      await page.enter("target", "www.example.test");
+      await page.click("check");
+      console.log(page.calls[0].body.length);
+    })();`], {cwd: __dirname, encoding: "utf8"});
+  assert.equal(run.status, 0, run.stderr.slice(0, 500));
+  assert.ok(Number(run.stdout) > (4 << 20) * 4 / 3);
 });
 
 test("a file of another kind is not sent", async () => {
