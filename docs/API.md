@@ -54,7 +54,7 @@ Four settings bound what the database can grow to:
 - `audit_retention_days` deletes older rows of `server_audit` about once an hour. 0 keeps them for ever. Export them first, for example every day with the command below.
 - `min_free_bytes` is the free space on the database's disk below which scopexd logs a warning and `/readyz` adds `low_disk_space`. 0 switches it off. On a full disk nobody can revoke a grant, so act on that warning.
 
-This command exports the audit records of the previous UTC day, so run it once on each UTC day and set `audit_retention_days` to 0, or to 2 or more. The times in `at` have between zero and nine decimals and do not sort by time as text. For other limits leave out the final `Z`, as in `at < '2026-05-04T12:00:00'`: that is exact for whole seconds.
+This command exports the audit records of the previous UTC day, so run it once on each UTC day and set `audit_retention_days` to 0, or to 2 or more. The times in `at` have between zero and nine decimals and do not sort by time as text. For other limits use `>=` for the start and `<` for the end, never `>` or `<=`, and give whole seconds without the final `Z`, as in `at >= '2026-05-04T12:00:00'`. Such limits are exact.
 
 ```sh
 sqlite3 -readonly -csv scopexd.sqlite "SELECT seq,at,request_id,org,actor,action,resource FROM server_audit
