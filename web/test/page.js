@@ -84,8 +84,9 @@ const idle = async () => { for (let turn = 0; turn < 50; turn++) await new Promi
 
 // routes maps "METHOD /path" to [status, body], to an Error for a lost
 // connection, or to a function of the request body that returns one of them.
-// credential is what every passkey prompt returns.
-async function load(name, routes, credential) {
+// credential is what every passkey prompt returns. browser replaces parts of the
+// browser, such as window.
+async function load(name, routes, credential, browser = {}) {
   const root = parse(read(name));
   const page = {routes, calls: [], prompts: [], now: Date.parse("2026-12-06T12:00:00Z"), timers: new Map()};
   const elements = new Map([...root.all()].filter((element) => element.id).map((element) => [element.id, element]));
@@ -115,7 +116,8 @@ async function load(name, routes, credential) {
       const [status, content] = answer;
       const text = typeof content === "string" ? content : JSON.stringify(content);
       return {ok: status < 300, status, text: async () => text, json: async () => JSON.parse(text)};
-    }
+    },
+    ...browser
   });
 
   page.element = (id) => {

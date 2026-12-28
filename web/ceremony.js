@@ -205,6 +205,13 @@ async function passkeys() {
   // Bumped whenever the review area is reset. An action whose generation no
   // longer matches finished after the user moved on.
   let generation = 0;
+  // Counts the loads of each list. An answer that arrives after a newer load
+  // began, or after the sign-out, is dropped: it would bring back an old state.
+  const loads = {keys: 0, drafts: 0, policy: 0};
+  const startLoad = (list) => {
+    const load = ++loads[list];
+    return () => load !== loads[list];
+  };
 
   // RFC 3339 times in UTC, with a fraction of any length, in a form that
   // compares as text. Date would drop everything below a millisecond.
@@ -363,6 +370,7 @@ async function passkeys() {
   }
 
   async function refreshKeys() {
+    const overtaken = startLoad("keys");
     const select = byID("key");
     const previous = select.value;
     select.disabled = true;
@@ -372,10 +380,12 @@ async function passkeys() {
     try {
       listed = await (await request("/v1/org/keys")).json();
     } catch (error) {
+      if (overtaken()) return;
       select.replaceChildren(placeholder("Passkeys unavailable"));
       controls();
       throw error;
     }
+    if (overtaken()) return;
     select.replaceChildren();
     keys = new Map();
     for (const key of listed) {
@@ -441,6 +451,7 @@ async function passkeys() {
       // A session that has already ended is signed out too.
       if (error.code !== "session_required") throw error;
     }
+    for (const list of Object.keys(loads)) startLoad(list);
     resetReview("");
     byID("grant-id").value = "";
     for (const id of ["key", "drafts", "policy"]) byID(id).replaceChildren();
@@ -452,15 +463,20 @@ async function passkeys() {
   // Every member sees the rule and who changed it. Only an administrator gets
   // the buttons.
   async function refreshPolicy() {
+    const overtaken = startLoad("policy");
     policy = undefined;
     byID("policy").replaceChildren();
+    let loaded;
     try {
-      policy = await (await request("/v1/org/policy")).json();
+      loaded = await (await request("/v1/org/policy")).json();
     } catch (error) {
+      if (overtaken()) return;
       say("policy-status", "Could not load the signer policy. " + explain(error, ""));
       controls();
       return;
     }
+    if (overtaken()) return;
+    policy = loaded;
     const signers = (count) => count === 1 ? "one signer" : "two signers";
     const lines = ["Each grant needs " + signers(policy.minimum_signers) + "."];
     if (policy.pending) {
@@ -476,6 +492,16 @@ async function passkeys() {
     controls();
   }
 
+  // A higher number of signers also applies to the pending drafts, so the list
+  // and the grant under review are asked for again with the policy.
+  async function refreshSigners() {
+    await Promise.all([
+      refreshPolicy(),
+      supported && refreshDrafts(),
+      reviewed && refreshState({id: reviewed.id})
+    ]);
+  }
+
   async function setPolicy(signers, context) {
     context.nothing = "The policy was not changed.";
     say("policy-status", "Saving the signer policy...");
@@ -483,10 +509,10 @@ async function passkeys() {
     try {
       response = await submit("/v1/org/policy", csrf, {minimum_signers: signers}, "Reload the page to see the policy as the server has it.", "PUT");
     } catch (error) {
-      if (error instanceof UnknownResult) await refreshPolicy();
+      if (error instanceof UnknownResult) await refreshSigners();
       throw error;
     }
-    await refreshPolicy();
+    await refreshSigners();
     say("policy-status", (response.status === 202
       ? "Requested. Nothing changes until a second administrator confirms it on this page."
       : "Saved.") + (policy ? "" : " The policy could not be loaded again. Reload the page to see it."));
@@ -526,6 +552,7 @@ async function passkeys() {
   }
 
   async function refreshDrafts() {
+    const overtaken = startLoad("drafts");
     say("drafts-status", "Loading pending drafts...");
     const drafts = [];
     try {
@@ -540,10 +567,12 @@ async function passkeys() {
         more = listed.has_more;
       }
     } catch (error) {
+      if (overtaken()) return;
       byID("drafts").replaceChildren();
       say("drafts-status", "Could not load the pending drafts. " + explain(error, ""));
       return;
     }
+    if (overtaken()) return;
     byID("drafts").replaceChildren();
     for (const draft of drafts) {
       const item = document.createElement("li");
