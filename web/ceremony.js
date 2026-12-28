@@ -100,10 +100,12 @@ function addLines(id, lines) {
 }
 
 // A null body sends a request without content. A text is sent as it is.
+// Without "no-store" a browser may hold a repeated GET back until the first one
+// is answered, and a new load would wait for the late answer it replaces.
 async function request(path, csrf, body, method = "POST") {
   let response;
   try {
-    response = await fetch(path, body === undefined ? {} : {
+    response = await fetch(path, body === undefined ? {cache: "no-store"} : {
       method,
       headers: {"Content-Type": "application/json", ...(csrf ? {"X-CSRF-Token": csrf} : {})},
       body: body === null ? undefined : typeof body === "string" ? body : JSON.stringify(body)
@@ -846,8 +848,8 @@ async function passkeys() {
 
   await Promise.all([
     refreshKeys().catch(() => {
-      say("register-status", "");
-      say("review-status", "Could not load your passkeys. Reload the page to try again.");
+      // A review that began in the meantime keeps its own message.
+      say(generation === 0 ? "review-status" : "sign-status", "Could not load your passkeys. Reload the page to try again.");
     }),
     refreshDrafts(),
     refreshPolicy()

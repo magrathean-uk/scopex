@@ -351,6 +351,8 @@ test("raising the policy renews the signer counts, and a late first answer does 
       const page = await review({...server, "GET /v1/org/drafts": drafts.route});
       await page.click("policy-two");
       showsTwo(page);
+      // A real browser may hold the second list back until the first is answered.
+      assert.deepEqual(page.calls.filter((call) => call.path.startsWith("/v1/org/drafts")).map((call) => call.cache), ["no-store", "no-store"]);
       await drafts.release(late);
       showsTwo(page);
     });
@@ -390,6 +392,20 @@ test("a late first list of passkeys does not hide a new passkey", async (t) => {
       assert.equal(page.text("review-status"), "");
     });
   }
+});
+
+test("a late failure to load the passkeys leaves newer messages in place", async () => {
+  const keys = delayFirst(() => [200, [passkey]]);
+  const page = await review({
+    "GET /v1/org/keys": keys.route,
+    "POST /v1/org/keys/webauthn/options": [403, {error: "recent_sign_in_required"}]
+  });
+  await page.click("register");
+  await keys.release(new Error("offline"));
+  assert.match(page.text("register-status"), /sign-in is too old/);
+  assert.equal(page.text("review-status"), "Review the exact grant below before signing.");
+  assert.match(page.text("sign-status"), /^Could not load your passkeys/);
+  assert.ok(page.element("sign").disabled);
 });
 
 test("an answer that arrives after the sign-out shows nothing", async () => {

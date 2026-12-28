@@ -108,8 +108,8 @@ async function load(name, routes, credential, browser = {}) {
     navigator: {credentials: {create: prompt("create"), get: prompt("get")}},
     setTimeout: (action, delay) => { page.timers.set(++timerID, {at: page.now + delay, action}); return timerID; },
     clearTimeout: (id) => { page.timers.delete(id); },
-    fetch: async (address, {method = "GET", headers = {}, body} = {}) => {
-      page.calls.push({method, path: address, headers, body});
+    fetch: async (address, {method = "GET", headers = {}, body, cache} = {}) => {
+      page.calls.push({method, path: address, headers, body, cache});
       let answer = page.routes[method + " " + address.split("?")[0]] ?? [404, {error: "not_found"}];
       if (typeof answer === "function") answer = await answer(body);
       if (answer instanceof Error) throw answer;
