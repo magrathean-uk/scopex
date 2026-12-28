@@ -139,12 +139,9 @@ func (s *Server) lookupStatus(ctx context.Context, q verify.RevocationQuery) (ve
 		if err := s.highWater.Check(view, s.signer.Origin()); err != nil {
 			return logFault{err}
 		}
-		if _, _, err := view.GrantStatus(q.OrgID, q.GrantDigest); err != nil {
-			return err
-		}
 		var err error
 		status, err = evidence.Status(view, q, s.signer, s.now())
-		if errors.Is(err, store.ErrNotFound) {
+		if errors.Is(err, store.ErrNotFound) && !errors.Is(err, evidence.ErrUnknownGrant) {
 			return fmt.Errorf("%w: the log holds the grant but not all that belongs to it", store.ErrInconsistent)
 		}
 		return err

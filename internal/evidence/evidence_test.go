@@ -1,13 +1,16 @@
 package evidence_test
 
 import (
+	"context"
 	"errors"
+	"maps"
 	"slices"
 	"testing"
 	"time"
 
 	"golang.org/x/mod/sumdb/note"
 
+	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/evidence"
 	"github.com/magrathean-uk/scopex/internal/logsign"
 	"github.com/magrathean-uk/scopex/internal/logsign/logtest"
@@ -105,8 +108,80 @@ func TestStatusQueryMustMatchTheGrant(t *testing.T) {
 		}
 	}
 	q.GrantDigest[0] ^= 1
-	if _, err := status(t, l, q, l.Signer); !errors.Is(err, store.ErrNotFound) {
+	if _, err := status(t, l, q, l.Signer); !errors.Is(err, store.ErrNotFound) || !errors.Is(err, evidence.ErrUnknownGrant) {
 		t.Errorf("unknown grant: %v", err)
+	}
+	q.GrantDigest[0] ^= 1
+	l.Exec(t, "DELETE FROM signer_keys WHERE key_id = 'a'")
+	if _, err := status(t, l, q, l.Signer); !errors.Is(err, store.ErrNotFound) || errors.Is(err, evidence.ErrUnknownGrant) {
+		t.Errorf("a missing signer key is not a missing grant: %v", err)
+	}
+}
+
+// countedStore counts how often each grant and key is read.
+type countedStore struct {
+	store.Store
+	reads map[string]int
+}
+
+type countedReader struct {
+	store.Reader
+	reads map[string]int
+}
+
+func (s countedStore) View(ctx context.Context, fn func(store.Reader) error) error {
+	return s.Store.View(ctx, func(r store.Reader) error { return fn(countedReader{r, s.reads}) })
+}
+
+func (r countedReader) GrantStatus(orgID string, digest canon.Digest) (store.Record, *store.Record, error) {
+	r.reads["grant"]++
+	return r.Reader.GrantStatus(orgID, digest)
+}
+
+func (r countedReader) Key(orgID, keyID string) (store.Key, error) {
+	r.reads["key "+keyID]++
+	return r.Reader.Key(orgID, keyID)
+}
+
+func TestStatusReadsEachRecordOnce(t *testing.T) {
+	for _, tc := range []struct {
+		revokedBy string // Empty for a grant in force.
+		want      map[string]int
+	}{
+		{"", map[string]int{"grant": 1, "key a": 1}},
+		{"a", map[string]int{"grant": 1, "key a": 1}},
+		{"b", map[string]int{"grant": 1, "key a": 1, "key b": 1}},
+	} {
+		t.Run("revoked by "+tc.revokedBy, func(t *testing.T) {
+			l := logtest.New(t)
+			l.Append(t, logtest.Time, logtest.Register(logtest.OrgID, "example.test"), l.AddKey(t, "a"), l.AddKey(t, "b"))
+			g, issue := l.Issue(t, "a")
+			from := l.Append(t, logtest.Time, issue).Head.Size
+			revocations := 0
+			if tc.revokedBy != "" {
+				// The signer's key is revoked too: its record serves both proofs.
+				l.Append(t, logtest.Time, l.RevokeGrant(t, g, tc.revokedBy, logtest.Time), l.RevokeKey("a", logtest.Time.Add(time.Second)))
+				revocations = 2
+			}
+			counted := countedStore{l.Store, make(map[string]int)}
+			lookup := evidence.Revocations{Store: counted, Signer: l.Signer, Now: func() time.Time { return logtest.Time }}
+			q := verify.RevocationQuery{V: verify.RevocationStatusVersion, OrgID: logtest.OrgID, GrantDigest: logtest.Digest(t, g),
+				SignerKeyIDs: []string{"a"}, From: from}
+			// The second request must read again: the log can have changed.
+			for range 2 {
+				clear(counted.reads)
+				s, err := lookup.LookupRevocations(t.Context(), q)
+				if err != nil || len(s.Revocations) != revocations || (s.NotRevoked == "") != (revocations == 2) {
+					t.Fatalf("got %+v (%v)", s, err)
+				}
+				if s.RevokingKey != nil && s.RevokingKey.Entry.KeyID != tc.revokedBy {
+					t.Errorf("revoking key %q", s.RevokingKey.Entry.KeyID)
+				}
+				if !maps.Equal(counted.reads, tc.want) {
+					t.Errorf("reads %v, want %v", counted.reads, tc.want)
+				}
+			}
+		})
 	}
 }
 

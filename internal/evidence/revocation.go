@@ -3,6 +3,7 @@ package evidence
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -18,6 +19,10 @@ import (
 // ErrRevocationQuery reports a query that does not describe a grant in this
 // log. Any other error is a failure of the store or of signing.
 var ErrRevocationQuery = errors.New("revocation query does not match the log")
+
+// ErrUnknownGrant reports a grant that the log does not hold. It comes with
+// store.ErrNotFound, which alone can also mean that another record is missing.
+var ErrUnknownGrant = errors.New("the log does not hold the grant")
 
 // Revocations serves status from a single, consistent log snapshot. Without a
 // signer it can serve positive proofs under the latest saved checkpoint.
@@ -55,6 +60,9 @@ func Status(r store.Reader, q verify.RevocationQuery, signer *logsign.Signer, no
 		return verify.RevocationStatus{}, ErrRevocationQuery
 	}
 	issue, revocation, err := r.GrantStatus(q.OrgID, q.GrantDigest)
+	if errors.Is(err, store.ErrNotFound) {
+		return verify.RevocationStatus{}, fmt.Errorf("%w: %w", ErrUnknownGrant, err)
+	}
 	if err != nil {
 		return verify.RevocationStatus{}, err
 	}
@@ -80,6 +88,7 @@ func Status(r store.Reader, q verify.RevocationQuery, signer *logsign.Signer, no
 	status := verify.RevocationStatus{V: verify.RevocationStatusVersion, Checkpoint: string(cp.Signed),
 		Consistency: proof, Revocations: make([]bundle.EntryProof, 0, 1+len(q.SignerKeyIDs))}
 	missingGrant := !covers(cp, revocation)
+	var revokingKey store.Key
 	if !missingGrant {
 		proved, err := prove(r, cp.Head.Size, *revocation)
 		if err != nil {
@@ -88,11 +97,11 @@ func Status(r store.Reader, q verify.RevocationQuery, signer *logsign.Signer, no
 		status.Revocations = append(status.Revocations, proved)
 		// Any key of the organisation may revoke, so the verifier's bundle need
 		// not hold the one that did.
-		key, err := r.Key(q.OrgID, revocation.Entry.RevocationSignature.KeyID)
+		revokingKey, err = r.Key(q.OrgID, revocation.Entry.RevocationSignature.KeyID)
 		if err != nil {
 			return verify.RevocationStatus{}, err
 		}
-		enrolment, err := prove(r, cp.Head.Size, key.Record)
+		enrolment, err := prove(r, cp.Head.Size, revokingKey.Record)
 		if err != nil {
 			return verify.RevocationStatus{}, err
 		}
@@ -100,9 +109,11 @@ func Status(r store.Reader, q verify.RevocationQuery, signer *logsign.Signer, no
 	}
 	var missingKeys []string
 	for _, id := range q.SignerKeyIDs {
-		key, err := r.Key(q.OrgID, id)
-		if err != nil {
-			return verify.RevocationStatus{}, err
+		key := revokingKey
+		if key.Entry.KeyID != id {
+			if key, err = r.Key(q.OrgID, id); err != nil {
+				return verify.RevocationStatus{}, err
+			}
 		}
 		if !covers(cp, key.Revocation) {
 			missingKeys = append(missingKeys, id)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/jsontext"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -109,6 +110,58 @@ func TestStatusDuringAWrite(t *testing.T) {
 	expect(t, f.call(http.MethodPost, "/v1/revocation-status", q, nil, nil), http.StatusOK)
 	if f.head().Size != before+1 {
 		t.Fatal("nothing was written meanwhile")
+	}
+}
+
+// countedGrants counts the views and the reads of a grant's status in them.
+type countedGrants struct {
+	store.Store
+	views, reads *int
+}
+
+type countedGrantReader struct {
+	store.Reader
+	reads *int
+}
+
+func (s countedGrants) View(ctx context.Context, fn func(store.Reader) error) error {
+	*s.views++
+	return s.Store.View(ctx, func(r store.Reader) error { return fn(countedGrantReader{r, s.reads}) })
+}
+
+func (r countedGrantReader) GrantStatus(orgID string, digest canon.Digest) (store.Record, *store.Record, error) {
+	*r.reads++
+	return r.Reader.GrantStatus(orgID, digest)
+}
+
+// Each snapshot reads the grant once, and each request takes its own snapshots.
+func TestStatusReadsTheGrantOncePerSnapshot(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	x := issueOne(t, f)
+	var views, reads int
+	f.app.log = countedGrants{f.app.log, &views, &reads}
+	from := x.bundle.Issue.Proof.Index + 1
+	q := verify.RevocationQuery{V: verify.RevocationStatusVersion, OrgID: x.org.org, GrantDigest: x.bundle.Issue.Entry.GrantDigest,
+		SignerKeyIDs: []string{x.key.KeyID}, From: from}
+	unknown := q
+	unknown.GrantDigest[0] ^= 1
+	path := fmt.Sprintf("/v1/log/orgs/%s/grants/%s/revocation?from=%d", x.org.org, encodeURL(q.GrantDigest[:]), from)
+	for _, tc := range []struct {
+		name, method, path string
+		body               any
+		status, snapshots  int
+	}{
+		{"query", http.MethodPost, "/v1/revocation-status", q, http.StatusOK, 1},
+		{"same query again", http.MethodPost, "/v1/revocation-status", q, http.StatusOK, 1},
+		{"unknown grant", http.MethodPost, "/v1/revocation-status", unknown, http.StatusNotFound, 1},
+		// The first snapshot finds the signers, the second one answers.
+		{"path", http.MethodGet, path, nil, http.StatusOK, 2},
+	} {
+		views, reads = 0, 0
+		expect(t, f.call(tc.method, tc.path, tc.body, nil, nil), tc.status)
+		if views != tc.snapshots || reads != tc.snapshots {
+			t.Errorf("%s: %d snapshots and %d reads of the grant, want %d of each", tc.name, views, reads, tc.snapshots)
+		}
 	}
 }
 
