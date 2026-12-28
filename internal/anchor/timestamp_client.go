@@ -259,7 +259,8 @@ func (c *TimestampClient) pending(limit int, match bitcoinMatch) func(*otsNode, 
 
 // Resubmit asks the configured calendars for a new proof and adds the pending
 // commitments of the old one to it, as many as Upgrade looks up in one run. The
-// Bitcoin attestations of the old one always stay.
+// Bitcoin attestations of the old one stay, unless they do not fit beside one that
+// was confirmed now. If they do not fit beside pending commitments, it fails.
 func (c *TimestampClient) Resubmit(ctx context.Context, old []byte, digest [32]byte, headers HeaderSource) (Submission, error) {
 	result, err := c.Submit(ctx, digest, headers)
 	if err != nil {
@@ -296,7 +297,12 @@ func (c *TimestampClient) Resubmit(ctx context.Context, old []byte, digest [32]b
 		return Submission{}, err
 	}
 	root.merge(previous)
-	if result.Proof, err = encodeDetached(root, digest); err != nil {
+	merged, err := encodeDetached(root, digest)
+	switch {
+	case err == nil:
+		result.Proof = merged
+	case !result.Confirmed:
+		// Commitments that only wait must not replace a verified path.
 		return Submission{}, fmt.Errorf("the new commitments do not fit beside the stored Bitcoin attestation: %w", err)
 	}
 	return result, nil

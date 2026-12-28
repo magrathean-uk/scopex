@@ -1123,3 +1123,68 @@ func TestAnchorerRetriesClearingProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// If the old and the new proof are too large together, pending commitments give way
+// before a verified path does, and only a new confirmation may replace that.
+func TestResubmissionBesideLargeStoredProof(t *testing.T) {
+	const earlier, height = honestHeight - 1, honestHeight
+	digest := sha256.Sum256([]byte("checkpoint"))
+	// long is a path of n steps with about 4 KiB each, and the digest it leads to.
+	long := func(n int, fill byte) (path []byte, end [32]byte) {
+		end = digest
+		data := bytes.Repeat([]byte{fill}, 4000)
+		for range n {
+			path = append(appendVarBytes(append(path, otsAppend), data), otsSHA256)
+			end = sha256.Sum256(append(bytes.Clone(end[:]), data...))
+		}
+		return path, end
+	}
+	large, largeEnd := long(64, 'a') // Nearly a whole proof.
+	reply, replyEnd := long(3, 'b')  // Nearly the share of one calendar.
+	pending, confirmed := pendingTree(honestCalendar), bitcoinAt(height)
+	headers := testHeaders{height: commitmentHeader(replyEnd)}
+	for _, test := range []struct {
+		name       string
+		old, reply []byte
+		earlier    [32]byte // What the earlier block commits to.
+		kept       bool     // The earlier path is in the result.
+		fails      bool
+	}{
+		{"large pending commitments give way", slices.Concat([]byte{otsFork}, bitcoinAt(earlier), large, pending), pending, digest, true, false},
+		{"a large path stays instead of pending commitments", slices.Concat(large, bitcoinAt(earlier)), pending, largeEnd, false, true},
+		{"a new confirmation replaces a large path", slices.Concat(large, bitcoinAt(earlier)), confirmed, largeEnd, false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			old := slices.Concat([]byte(detachedHeader), digest[:], test.old)
+			earlierHeader := testHeaders{earlier: commitmentHeader(test.earlier)}
+			if _, err := VerifyTimestamp(t.Context(), old, digest, earlierHeader); err != nil {
+				t.Fatalf("the stored proof must be valid: %v", err)
+			}
+			client, err := NewTimestampClient([]string{honestCalendar}, nil, calendarFunc(func(string) ([]byte, error) {
+				return slices.Concat(reply, test.reply), nil
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := client.Resubmit(t.Context(), old, digest, headers)
+			if test.fails {
+				if err == nil || errors.Is(err, ErrTimestampPending) || len(result.Proof) != 0 {
+					t.Fatalf("the verified path would be replaced: %v", err)
+				}
+				return
+			}
+			if err != nil || result.Confirmed != bytes.Equal(test.reply, confirmed) {
+				t.Fatalf("wrong result: confirmed %v, %v", result.Confirmed, err)
+			}
+			if _, err := VerifyTimestamp(t.Context(), result.Proof, digest, earlierHeader); (err == nil) != test.kept {
+				t.Errorf("the earlier path: %v", err)
+			}
+			if _, err := VerifyTimestamp(t.Context(), result.Proof, digest, headers); (err == nil) != result.Confirmed {
+				t.Errorf("the new path: %v", err)
+			}
+			if !bytes.Contains(result.Proof, reply) {
+				t.Error("the new commitments are missing")
+			}
+		})
+	}
+}
