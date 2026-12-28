@@ -1,6 +1,6 @@
 "use strict";
 
-// Helpers of the pages. Each page loads this file first and its own script next.
+// Helpers of the pages. A page that uses them loads this file before its own script.
 
 const byID = (id) => document.getElementById(id);
 const say = (id, message) => { byID(id).textContent = message; };

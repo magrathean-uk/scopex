@@ -1,25 +1,28 @@
 "use strict";
 
-// Uses the helpers of shared.js, which the page loads first.
+// The only script of the sign-in page. It does without shared.js, so that the
+// page needs one script to work while the server is busy.
 async function showProviders() {
-  say("status", "Loading sign-in options...");
+  const status = document.getElementById("status");
+  const list = document.getElementById("providers");
   let providers;
   try {
-    providers = await (await request("/v1/providers")).json();
+    const response = await fetch("/v1/providers");
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    providers = await response.json();
   } catch (error) {
-    say("status", "Could not load sign-in options. Reload to try again.");
+    status.textContent = "Could not load sign-in options. Reload to try again.";
     return;
   }
-  byID("providers").replaceChildren();
   for (const name of providers) {
     const row = document.createElement("li");
     const link = document.createElement("a");
     link.href = "/v1/login/" + encodeURIComponent(name);
     link.textContent = name;
     row.append(link);
-    byID("providers").append(row);
+    list.append(row);
   }
-  say("status", providers.length === 0 ? "No sign-in option is configured." : "");
+  status.textContent = providers.length === 0 ? "No sign-in option is configured." : "";
 }
 
 showProviders();

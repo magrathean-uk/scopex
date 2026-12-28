@@ -8,7 +8,7 @@ const {load} = require("./page.js");
 
 const web = path.join(__dirname, "..");
 
-test("each page loads the shared helpers and its own script only", () => {
+test("each page loads only the scripts it uses", () => {
   const scripts = {};
   for (const name of fs.readdirSync(web).filter((file) => file.endsWith(".html"))) {
     const html = fs.readFileSync(path.join(web, name), "utf8");
@@ -16,7 +16,7 @@ test("each page loads the shared helpers and its own script only", () => {
   }
   assert.deepEqual(scripts, {
     "complete.html": [],
-    "login.html": ["/shared.js", "/login.js"],
+    "login.html": ["/login.js"],
     "passkeys.html": ["/shared.js", "/ceremony.js"],
     "register.html": ["/shared.js", "/register.js"],
     "verify.html": ["/shared.js", "/verify.js"]
@@ -32,8 +32,10 @@ test("the sign-in page links every provider", async () => {
 
   page = await load("login.html", {"GET /v1/providers": [200, []]});
   assert.equal(page.text("status"), "No sign-in option is configured.");
-  page = await load("login.html", {"GET /v1/providers": [503, {error: "busy"}]});
-  assert.match(page.text("status"), /^Could not load sign-in options/);
+  for (const failure of [[503, {error: "busy"}], new Error("no connection"), [200, "<html>"]]) {
+    page = await load("login.html", {"GET /v1/providers": failure});
+    assert.match(page.text("status"), /^Could not load sign-in options/);
+  }
 });
 
 test("the registration page shows what is registered and sends it", async () => {
