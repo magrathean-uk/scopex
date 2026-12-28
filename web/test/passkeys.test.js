@@ -364,6 +364,23 @@ test("raising the policy renews the signer counts, and a late first answer does 
     showsTwo(page);
     assert.match(page.text("policy-status"), /^The result is unknown/);
   });
+  await t.test("an issued grant keeps its state and its bundle link", async () => {
+    required = 1;
+    const page = await review({...server, ["GET " + grantPath + "/state"]: [200, {status: "issued"}]});
+    page.routes["GET " + grantPath + "/state"] = new Error("offline");
+    await page.click("policy-two");
+    assert.match(page.text("grant-state"), /^State: issued/);
+    assert.equal(page.element("bundle-box").hidden, false);
+    assert.ok(page.element("sign").disabled);
+  });
+  await t.test("an overtaken list asks for no further page", async () => {
+    required = 1;
+    const drafts = delayFirst(() => listed(required));
+    const page = await open({...server, "GET /v1/org/drafts": drafts.route});
+    await page.click("policy-two");
+    await drafts.release([200, {drafts: [], next_cursor: 1, has_more: true}]);
+    assert.equal(page.calls.filter((call) => call.path.startsWith("/v1/org/drafts")).length, 2);
+  });
   await t.test("a browser without passkeys does not ask for drafts", async () => {
     required = 1;
     const page = await open(server, {window: {crypto: globalThis.crypto}});

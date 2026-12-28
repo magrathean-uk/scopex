@@ -495,12 +495,15 @@ async function passkeys() {
   }
 
   // A higher number of signers also applies to the pending drafts, so the list
-  // and the grant under review are asked for again with the policy.
+  // and the grant under review are asked for again with the policy. A grant that
+  // is issued, revoked or expired stays as shown, because a lost answer would
+  // replace its known state and hide its bundle.
   async function refreshSigners() {
+    const affected = reviewed && (!reviewed.state || reviewed.state.status === "pending");
     await Promise.all([
       refreshPolicy(),
       supported && refreshDrafts(),
-      reviewed && refreshState({id: reviewed.id})
+      affected && refreshState({id: reviewed.id})
     ]);
   }
 
@@ -562,7 +565,7 @@ async function passkeys() {
       let more = true;
       // The server limits how many drafts an organisation holds. The bound only
       // stops a listing that never ends.
-      for (let page = 0; more && page < 20; page++) {
+      for (let page = 0; more && page < 20 && !overtaken(); page++) {
         const listed = await (await request("/v1/org/drafts?cursor=" + Number(cursor) + "&limit=100")).json();
         drafts.push(...listed.drafts);
         cursor = listed.next_cursor;
