@@ -370,12 +370,18 @@ func (w *Witness) load(ctx context.Context, db witnessReader, origin string) (st
 	return storedCheckpoint{cp, lines[0], at}, nil
 }
 
+// repeats reports whether a submission can be a repeated one: the submitter says that
+// the witness already holds a tree of this size. Any other needs a new cosignature.
+func repeats(cp cosign.Checkpoint, proof tlog.ConsistencyProof) bool {
+	return proof.From == cp.Size && len(proof.Hashes) == 0
+}
+
 // reusable reports whether the stored cosignature answers a submission: it is
 // recent, and it covers the submitted checkpoint too. ML-DSA covers the size and
 // root only, Ed25519 the whole body.
 func (w *Witness) reusable(old storedCheckpoint, cp cosign.Checkpoint, proof tlog.ConsistencyProof) bool {
 	age := w.clock().Sub(old.cosigned)
-	if proof.From != old.Size || cp.Size != old.Size || len(proof.Hashes) != 0 || age < 0 || age >= cosignatureReuse {
+	if !repeats(cp, proof) || cp.Size != old.Size || age < 0 || age >= cosignatureReuse {
 		return false
 	}
 	_, ok := w.signer.Verify(cp, old.line)
@@ -388,8 +394,10 @@ func (w *Witness) advance(ctx context.Context, cp cosign.Checkpoint, proof tlog.
 	const fail = http.StatusInternalServerError
 	// Answer a repeated submission without the write lock, so that a flood of
 	// them does not keep the log's own submissions waiting.
-	if old, err := w.load(ctx, w.db, cp.Origin); err == nil && w.reusable(old, cp, proof) {
-		return old.Size, old.line.Wire, http.StatusOK, nil
+	if repeats(cp, proof) {
+		if old, err := w.load(ctx, w.db, cp.Origin); err == nil && w.reusable(old, cp, proof) {
+			return old.Size, old.line.Wire, http.StatusOK, nil
+		}
 	}
 	// BEGIN IMMEDIATE serialises this read/verify/write across processes sharing
 	// the SQLite file. No signature is returned before the commit succeeds.
