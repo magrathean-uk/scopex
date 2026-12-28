@@ -371,7 +371,7 @@ func (w *Witness) load(ctx context.Context, db witnessReader, origin string) (st
 }
 
 // repeats reports whether a submission can be a repeated one: the submitter says that
-// the witness already holds a tree of this size. Any other needs a new cosignature.
+// the witness already holds a tree of this size. The stored cosignature answers no other.
 func repeats(cp cosign.Checkpoint, proof tlog.ConsistencyProof) bool {
 	return proof.From == cp.Size && len(proof.Hashes) == 0
 }
