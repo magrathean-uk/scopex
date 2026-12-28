@@ -153,6 +153,9 @@ func (d DNSIdentity) VerifyKeys(ctx context.Context, org tlog.Entry, fingerprint
 	for range min(count, maxDNSLookups) {
 		go func() {
 			for q := range questions {
+				if ctx.Err() != nil {
+					return // The loop below counts what was not asked as failed.
+				}
 				records, err := d.Resolver.LookupTXT(ctx, "_scopex."+strings.TrimSuffix(q.domain, ".")+".")
 				answers <- answer{q, records, err}
 			}
