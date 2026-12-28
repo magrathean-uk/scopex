@@ -340,7 +340,7 @@ func (s *Server) sweep(ctx context.Context) error {
 	if s.cfg.AuditRetentionDays == 0 {
 		return nil
 	}
-	cutoff := s.now().AddDate(0, 0, -s.cfg.AuditRetentionDays).Format(time.RFC3339)
+	cutoff := s.now().AddDate(0, 0, -s.cfg.AuditRetentionDays)
 	for {
 		more, err := s.sweepAudit(ctx, cutoff)
 		if err != nil || !more {
@@ -365,11 +365,13 @@ func (s *Server) sweepAccounts(ctx context.Context) error {
 
 // sweepAudit deletes one batch from the old end of the audit trail, so that a
 // revocation never waits for all of them, and reports whether there may be more.
-func (s *Server) sweepAudit(ctx context.Context, cutoff string) (bool, error) {
+// Stored times have zero to nine decimals. Without the final Z they sort by time as
+// text; with it they do not, because a point and a digit both sort before a Z.
+func (s *Server) sweepAudit(ctx context.Context, cutoff time.Time) (bool, error) {
 	s.writes.Lock()
 	defer s.writes.Unlock()
-	result, err := s.state.ExecContext(ctx, `DELETE FROM server_audit WHERE at<? AND seq IN
-		(SELECT seq FROM server_audit ORDER BY seq LIMIT ?)`, cutoff, auditBatch)
+	result, err := s.state.ExecContext(ctx, `DELETE FROM server_audit WHERE rtrim(at,'Z')<? AND seq IN
+		(SELECT seq FROM server_audit ORDER BY seq LIMIT ?)`, strings.TrimSuffix(cutoff.Format(time.RFC3339Nano), "Z"), auditBatch)
 	if err != nil {
 		return false, err
 	}

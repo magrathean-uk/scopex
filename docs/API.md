@@ -56,8 +56,10 @@ Four settings bound what the database can grow to:
 
 ```sh
 sqlite3 -readonly -csv scopexd.sqlite "SELECT seq,at,request_id,org,actor,action,resource FROM server_audit
-  WHERE at >= strftime('%Y-%m-%dT00:00:00Z','now','-1 day') AND at < strftime('%Y-%m-%dT00:00:00Z','now') ORDER BY seq"
+  WHERE at >= date('now','-1 day') AND at < date('now') ORDER BY seq"
 ```
+
+This exports the previous UTC day, so run it once on each UTC day and set `audit_retention_days` to 0, or to 2 or more. The times in `at` have between zero and nine decimals and do not sort by time as text. For other limits leave out the final `Z`, as in `at < '2026-05-04T12:00:00'`: that is exact for whole seconds.
 
 Once an hour scopexd logs `storage` with `database_bytes` and `free_bytes`. Deleting rows does not make the file smaller, but SQLite uses the space again. A tester account without a draft, an issued grant, an allow-list entry or a live token is deleted after 90 days in that condition. Its holder can sign up again with the same key and gets a new `tester_id`.
 
