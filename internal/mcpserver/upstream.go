@@ -30,6 +30,11 @@ const (
 	// verifier accepts the same difference between two clocks.
 	nonceLifetime = 5 * time.Minute
 	clockSkew     = 5 * time.Minute
+
+	// maxVerdictBytes bounds the verdict that the server returns for a proof. A
+	// verdict can list all 500 exclusions of a grant (grant.MaxTargets), each with
+	// a path of 2048 bytes that JSON escapes can double: about 2.2 MiB in total.
+	maxVerdictBytes = 3 << 20
 )
 
 // upstream makes the calls to the configured server and logs those that fail.
@@ -137,7 +142,7 @@ func (u *upstream) prove(ctx context.Context, wire []byte, g grant.Grant, target
 	body = append(body, wire...)
 	body = append(body, ',')
 	body = append(body, args[1:]...)
-	data, err = u.request(ctx, verifyRoute, remote.Request{Method: http.MethodPost, Path: verifyRoute, Body: body, Limit: 256 << 10})
+	data, err = u.request(ctx, verifyRoute, remote.Request{Method: http.MethodPost, Path: verifyRoute, Body: body, Limit: maxVerdictBytes})
 	if err != nil {
 		return nil, proofCause(err)
 	}
