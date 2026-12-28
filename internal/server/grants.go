@@ -189,6 +189,9 @@ func (s *Server) saveDraft(r *http.Request, a actor, input draftRequest) (body [
 			g.NotAfter.Format(timeFormat), s.now().Unix(), requestKey, requestDigest); err != nil {
 			return err
 		}
+		if err := endIdleTime(ctx, tx, `SELECT ?`, testerID); err != nil {
+			return err
+		}
 		return s.audit(ctx, tx, a, "grant.draft.create", g.GrantID)
 	})
 	return body, err == nil, err

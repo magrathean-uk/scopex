@@ -441,6 +441,9 @@ func (s *Server) insertTesterToken(ctx context.Context, tx *sql.Tx, a actor) (is
 	if count, err := res.RowsAffected(); err != nil || count != 1 {
 		return issuedToken{}, store.ErrConflict
 	}
+	if err := endIdleTime(ctx, tx, `SELECT ?`, a.tester); err != nil {
+		return issuedToken{}, err
+	}
 	return token, s.audit(ctx, tx, a, "tester.token.add", token.ID)
 }
 
