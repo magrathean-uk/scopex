@@ -6,21 +6,34 @@ set -euo pipefail
 
 cd -- "$(dirname -- "$0")/.."
 fail() { printf '%s\n' "$1" >&2; exit 1; }
-for path in /etc/scopexd /usr/local/bin/scopexd /etc/systemd/system/scopexd.service /var/lib/private/scopexd; do
-    if sudo test -e "$path"; then
-        fail "$path exists. This check runs only on a host without scopexd."
-    fi
-done
+# Everything that the check installs or the unit writes. Cleanup removes these
+# paths, so none may exist before. DynamicUser links /var/lib/scopexd to private.
+state=(/etc/scopexd /usr/local/bin/scopexd /etc/systemd/system/scopexd.service /var/lib/private/scopexd /var/lib/scopexd)
+require_clean_host() {
+    local path
+    for path in "${state[@]}"; do
+        if sudo test -e "$path" || sudo test -L "$path"; then
+            fail "$path exists. This check runs only on a host without scopexd."
+        fi
+    done
+}
+# A sudo that fails would make every path look absent.
+sudo true || fail 'sudo does not work.'
+require_clean_host
 work="$(mktemp -d "${TMPDIR:-/tmp}/scopexd-unit.XXXXXXXX")"
+installing=
 cleanup() {
     local status=$?
-    if [[ "$status" != 0 ]]; then
-        sudo journalctl -u scopexd --no-pager -n 50 >&2 || true
+    # Before the first installation, nothing on the host belongs to this run.
+    if [[ -n "$installing" ]]; then
+        if [[ "$status" != 0 ]]; then
+            sudo journalctl -u scopexd --no-pager -n 50 >&2 || true
+        fi
+        sudo systemctl stop scopexd || true
+        sudo systemctl unset-environment SCOPEXD_FIRST_START || true
+        sudo rm -rf -- "${state[@]}"
+        sudo systemctl daemon-reload || true
     fi
-    sudo systemctl stop scopexd || true
-    sudo systemctl unset-environment SCOPEXD_FIRST_START || true
-    sudo rm -rf -- /etc/scopexd /usr/local/bin/scopexd /etc/systemd/system/scopexd.service /var/lib/private/scopexd /var/lib/scopexd
-    sudo systemctl daemon-reload || true
     rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -28,6 +41,8 @@ trap cleanup EXIT
 CGO_ENABLED=0 go build -o "$work/" ./cmd/scopex ./cmd/scopexd
 "$work/scopex" keygen log --origin scopex.example.test --private "$work/log.key" --public "$work/log.pub" >/dev/null
 printf '%s\n' SCOPEXD_GOOGLE_CLIENT_SECRET=synthetic SCOPEXD_ENTRA_CLIENT_SECRET=synthetic >"$work/scopexd.env"
+require_clean_host # The build takes a while.
+installing=1
 sudo install -m 0755 "$work/scopexd" /usr/local/bin/scopexd
 sudo install -d -m 0755 /etc/scopexd
 sudo install -m 0644 deploy/config.example.json /etc/scopexd/config.json
