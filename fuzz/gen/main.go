@@ -18,8 +18,10 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/mod/sumdb/note"
@@ -345,7 +347,9 @@ func main() {
 	}
 
 	// Everything is built and checked by now, so a generator that fails has not touched the previous set.
-	must(replaceFolders(filepath.Join(root, "fuzz"), map[string]map[string][]byte{
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	must(replaceFolders(ctx, filepath.Join(root, "fuzz"), map[string]map[string][]byte{
 		"oracle/universe": universe,
 		// These are no seeds. The log key really signed them, so one that a fuzzer makes valid again, by leaving
 		// out a revocation for example, is not the forgery that the oracle would report.

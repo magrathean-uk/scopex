@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -11,9 +12,9 @@ import (
 )
 
 // replaceFolders gives each named folder below root exactly these files. It writes all of them to a staging folder
-// first and only then swaps the folders by renaming, so that a run that fails or is stopped while it writes leaves
-// the previous set as it was. If a swap fails, the swaps before it are undone.
-func replaceFolders(root string, folders map[string]map[string][]byte) error {
+// first and only then swaps the folders by renaming. A failed swap or cancellation before the final swap
+// completes restores the previous files.
+func replaceFolders(ctx context.Context, root string, folders map[string]map[string][]byte) error {
 	stage, err := os.MkdirTemp(root, ".gen-")
 	if err != nil {
 		return err
@@ -25,18 +26,30 @@ func replaceFolders(root string, folders map[string]map[string][]byte) error {
 		}
 	}
 	for i, name := range names {
-		err := swap(root, stage, name)
-		if err == nil {
-			continue
+		if err := ctx.Err(); err != nil {
+			return undoSwaps(root, stage, names[:i], err)
 		}
-		for _, name := range names[:i+1] {
-			if undo := putBack(root, stage, name); undo != nil {
-				return fmt.Errorf("%w; some previous files are still in %s: %w", err, stage, undo)
-			}
+		if err := swap(root, stage, name); err != nil {
+			return undoSwaps(root, stage, names[:i+1], err)
 		}
-		return errors.Join(err, os.RemoveAll(stage))
+	}
+	if err := ctx.Err(); err != nil {
+		return undoSwaps(root, stage, names, err)
 	}
 	return os.RemoveAll(stage)
+}
+
+func undoSwaps(root, stage string, names []string, cause error) error {
+	var failures []error
+	for _, name := range slices.Backward(names) {
+		if err := putBack(root, stage, name); err != nil {
+			failures = append(failures, fmt.Errorf("restore %s: %w", name, err))
+		}
+	}
+	if err := errors.Join(failures...); err != nil {
+		return fmt.Errorf("%w; some previous files are still in %s: %w", cause, stage, err)
+	}
+	return errors.Join(cause, os.RemoveAll(stage))
 }
 
 func writeFolder(dir string, files map[string][]byte) error {
@@ -66,9 +79,12 @@ func swap(root, stage, name string) error {
 // putBack undoes a swap, also one that stopped half way. A folder that did not exist before is removed again.
 func putBack(root, stage, name string) error {
 	live, old := filepath.Join(root, name), filepath.Join(stage, "old", name)
-	if _, err := os.Lstat(old); errors.Is(err, fs.ErrNotExist) {
-		if _, err := os.Lstat(filepath.Join(stage, "new", name)); err == nil {
-			return nil // the swap moved nothing, so what is there now is not ours
+	if _, err := os.Lstat(old); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if _, err := os.Lstat(filepath.Join(stage, "new", name)); !errors.Is(err, fs.ErrNotExist) {
+			return err // the new folder was never installed, or its state is unknown
 		}
 		return os.RemoveAll(live)
 	}

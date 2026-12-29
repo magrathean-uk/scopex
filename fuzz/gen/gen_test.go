@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"maps"
 	"os"
 	"os/exec"
@@ -98,13 +100,41 @@ func TestReplaceFolders(t *testing.T) {
 			write(t, filepath.Join(root, "b", "previous"), []byte("previous"))
 			write(t, filepath.Join(root, "file"), nil)
 			before := tree(t, root)
-			if err := replaceFolders(root, tc.folders); err == nil {
+			if err := replaceFolders(t.Context(), root, tc.folders); err == nil {
 				t.Fatal("no error")
 			}
 			if after := tree(t, root); !maps.Equal(before, after) {
 				t.Errorf("the previous set changed: %v", after)
 			}
 		})
+	}
+}
+
+// Cancel as soon as the first folder has been installed.
+type cancelAfterInstall struct {
+	context.Context
+	installed string
+}
+
+func (c cancelAfterInstall) Err() error {
+	if _, err := os.Stat(c.installed); err == nil {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+func TestReplaceFoldersRestoresAfterInterruption(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "a", "previous"), []byte("previous A"))
+	write(t, filepath.Join(root, "b", "previous"), []byte("previous B"))
+	before := tree(t, root)
+	ctx := cancelAfterInstall{Context: t.Context(), installed: filepath.Join(root, "a", "new")}
+	folders := map[string]map[string][]byte{"a": {"new": []byte("new A")}, "b": {"new": []byte("new B")}}
+	if err := replaceFolders(ctx, root, folders); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation during installation, got %v", err)
+	}
+	if after := tree(t, root); !maps.Equal(before, after) {
+		t.Errorf("the previous set changed: %v", after)
 	}
 }
 

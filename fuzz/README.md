@@ -52,8 +52,8 @@ and exclusions, so the interesting verifier branches (selector matching, revocat
   each time (`carrier.go` takes the PDF library's random object order and file identifier out). It checks that its golden
   bundle equals `testdata/golden/bundle.json`, that every universe bundle authenticates and that the genuine carriers give
   their bundle back. Only then does it replace the folders, by renaming finished ones, so a run that fails leaves the previous
-  set as it was. A run that is stopped can leave a folder `fuzz/.gen-*` behind: when it was stopped between two renames, the
-  previous files are in its `old/`, or run `gen` again. A new bundle, bundle seed or scope seed needs an expected answer in `oracle/oracle.go` or
+  set as it was. Ctrl-C and SIGTERM restore any folders already swapped. If the process is forcibly killed between
+  renames, it can leave a folder `fuzz/.gen-*` with the previous files in its `old/`. A new bundle, bundle seed or scope seed needs an expected answer in `oracle/oracle.go` or
   `harness/harness_test.go`. Regenerate whenever a wire format or the golden file changes;
   the oracle panics at start-up when a universe bundle no longer authenticates.
 - `seeds/<target>/`: bundles (universe, near-valid single-field tampering, signatures that the genuine key made for something
