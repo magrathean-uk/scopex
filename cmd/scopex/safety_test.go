@@ -184,13 +184,18 @@ func TestKeygenLeavesNoUnpairedPrivateKey(t *testing.T) {
 }
 
 func TestKeygenWarnsOnWindows(t *testing.T) {
-	w := workspace{t: t, dir: t.TempDir()}
 	for name, want := range map[string]bool{"linux": false, "windows": true} {
-		replace(t, &goos, name)
-		_, errOut := w.run(0, "keygen", "log", "-private", w.path(name+".key"), "-public", w.path(name+".pub"))
-		if strings.Contains(errOut, "no owner-only protection") != want {
-			t.Errorf("%s: stderr %q", name, errOut)
-		}
+		t.Run(name, func(t *testing.T) {
+			if name == "linux" && goos == "windows" {
+				t.Skip("Windows does not provide the Unix file permissions this case requires")
+			}
+			replace(t, &goos, name)
+			w := workspace{t: t, dir: t.TempDir()}
+			_, errOut := w.run(0, "keygen", "log", "-private", w.path("log.key"), "-public", w.path("log.pub"))
+			if strings.Contains(errOut, "no owner-only protection") != want {
+				t.Errorf("stderr %q", errOut)
+			}
+		})
 	}
 }
 
