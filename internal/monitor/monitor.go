@@ -613,8 +613,9 @@ func (m *Monitor) Poll(ctx context.Context) error {
 		m.restore()
 		return err
 	}
-	if m.Found() {
-		// No earlier leaf will be read again, so only the newest head is needed.
+	if len(m.config.Domains) != 0 || m.Found() {
+		// Earlier leaves are read again only when the registration of the configured
+		// ID reveals the domains to watch. Otherwise only the newest head is needed.
 		m.seen = m.seen[len(m.seen)-1:]
 	}
 	if !m.passed {
