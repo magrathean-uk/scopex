@@ -56,31 +56,50 @@ func main() {
 	os.Exit(c.run(ctx, os.Args[1:]))
 }
 
-type handler func(context.Context, []string) (int, error)
+type handler func(*command, context.Context, []string) (int, error)
 
-// extraCommands lets other files in this package add subcommands from an init
-// function without editing the table in commands. A name is "noun verb" or a
-// single word.
-var extraCommands = map[string]func(*command) handler{}
+var commands map[string]handler
 
-func (c *command) commands() map[string]handler {
-	table := map[string]handler{
-		"keygen signer": c.keygen("signer"), "keygen tester": c.keygen("tester"),
-		"keygen log": c.keygen("log"), "org add": c.orgAdd,
-		"key add": c.keyAdd, "key revoke": c.keyRevoke,
-		"key fingerprint": c.keyFingerprint, "key prove": c.keyProve,
-		"grant new": c.grantNew, "grant show": c.grantShow, "grant sign": c.grantSign,
-		"grant issue": c.grantIssue, "grant revoke": c.grantRevoke,
-		"grant sign-revocation": c.grantSignRevocation,
-		"tester signup-request": c.testerSignUp, "tester prove": c.testerProve,
-		"bundle verify": c.bundleVerify, "log checkpoint": c.logCheckpoint,
-		"log prove": c.logProve, "log verify-consistency": c.logVerifyConsistency,
-		"log verify-inclusion": c.logVerifyInclusion, "log audit": c.logAudit,
+// The demo runs other commands, so assigning the table in its declaration
+// would create an initialisation cycle.
+func init() {
+	commands = map[string]handler{
+		"anchor timestamp":       (*command).anchorTimestamp,
+		"anchor verify":          (*command).anchorVerify,
+		"anchor witness":         (*command).anchorWitness,
+		"bundle verify":          (*command).bundleVerify,
+		"demo":                   (*command).demo,
+		"grant issue":            (*command).grantIssue,
+		"grant new":              (*command).grantNew,
+		"grant revoke":           (*command).grantRevoke,
+		"grant show":             (*command).grantShow,
+		"grant sign":             (*command).grantSign,
+		"grant sign-revocation":  (*command).grantSignRevocation,
+		"key add":                (*command).keyAdd,
+		"key fingerprint":        (*command).keyFingerprint,
+		"key prove":              (*command).keyProve,
+		"key revoke":             (*command).keyRevoke,
+		"keygen log":             keygen("log"),
+		"keygen signer":          keygen("signer"),
+		"keygen tester":          keygen("tester"),
+		"log audit":              (*command).logAudit,
+		"log checkpoint":         (*command).logCheckpoint,
+		"log prove":              (*command).logProve,
+		"log verify-consistency": (*command).logVerifyConsistency,
+		"log verify-inclusion":   (*command).logVerifyInclusion,
+		"monitor follow":         (*command).monitorFollow,
+		"org add":                (*command).orgAdd,
+		"pdf build":              (*command).pdfBuild,
+		"pdf extract":            (*command).pdfExtract,
+		"pdf verify":             (*command).pdfVerify,
+		"tester draft":           (*command).testerDraft,
+		"tester join":            (*command).testerJoin,
+		"tester letter":          (*command).testerLetter,
+		"tester prove":           (*command).testerProve,
+		"tester signup":          (*command).testerSignupOnline,
+		"tester signup-request":  (*command).testerSignUp,
+		"tester status":          (*command).testerStatus,
 	}
-	for name, build := range extraCommands {
-		table[name] = build(c)
-	}
-	return table
 }
 
 func (c *command) run(ctx context.Context, args []string) int {
@@ -92,10 +111,9 @@ func (c *command) run(ctx context.Context, args []string) int {
 			parsed = append(parsed, arg)
 		}
 	}
-	commands := c.commands()
 	for words := min(len(parsed), 2); words > 0; words-- {
 		if run := commands[strings.Join(parsed[:words], " ")]; run != nil {
-			code, err := run(ctx, parsed[words:])
+			code, err := run(c, ctx, parsed[words:])
 			if errors.Is(err, flag.ErrHelp) {
 				return 0
 			}

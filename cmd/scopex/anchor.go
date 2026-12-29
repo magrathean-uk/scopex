@@ -18,12 +18,6 @@ import (
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
 
-func init() {
-	extraCommands["anchor witness"] = func(c *command) handler { return c.anchorWitness }
-	extraCommands["anchor timestamp"] = func(c *command) handler { return c.anchorTimestamp }
-	extraCommands["anchor verify"] = func(c *command) handler { return c.anchorVerify }
-}
-
 func (c *command) anchorWitness(ctx context.Context, args []string) (int, error) {
 	f := flags("anchor witness")
 	db := f.String("db", localDatabase, descDBExisting)

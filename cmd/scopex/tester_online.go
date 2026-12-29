@@ -34,14 +34,6 @@ import (
 // printed that does not have the expected form, and a letter is only built from
 // a bundle that the pinned log key proves.
 
-func init() {
-	extraCommands["tester signup"] = func(c *command) handler { return c.testerSignupOnline }
-	extraCommands["tester join"] = func(c *command) handler { return c.testerJoin }
-	extraCommands["tester draft"] = func(c *command) handler { return c.testerDraft }
-	extraCommands["tester status"] = func(c *command) handler { return c.testerStatus }
-	extraCommands["tester letter"] = func(c *command) handler { return c.testerLetter }
-}
-
 const (
 	descOnlineServer = "Public origin `URL` of the scopexd server, such as https://scopex.example.test. Type it yourself, as its operator gave it to you. Required."
 	descTokenFile    = "Private `file` with the token from 'scopex tester signup'. Required."

@@ -19,10 +19,6 @@ import (
 // legacyMonitorState was the default state file of every run, whatever it watched.
 const legacyMonitorState = "scopex-monitor.json"
 
-func init() {
-	extraCommands["monitor follow"] = func(c *command) handler { return c.monitorFollow }
-}
-
 // webhookURL reads a URL that can hold a secret, so the file must be private.
 func webhookURL(path string) (string, error) {
 	info, err := os.Lstat(path)
