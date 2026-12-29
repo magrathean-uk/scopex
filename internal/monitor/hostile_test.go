@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -169,6 +170,80 @@ func TestMonitorReadsLeafRanges(t *testing.T) {
 				t.Fatalf("%d events for %d leaves", len(got), size)
 			}
 		})
+	}
+}
+
+// Cancelling between two leaves of one range ends the check there. The next one
+// goes on behind the last delivered leaf and ends like one that never stopped.
+func TestMonitorStopsWithinLeafRange(t *testing.T) {
+	const size, stop = 20, 10
+	private, public := logKeys(t)
+	log := &memLog{}
+	publish(t, log, private, baseTime, registerMany("org", size))
+	for _, limit := range []int{7, 256} { // Stops in the second of three ranges, or in the only one.
+		for _, reopen := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d, reopen %t", limit, reopen), func(t *testing.T) {
+				requests := 0
+				ranges := leafRanges(log, limit, nil)
+				server := serve(t, log, public, func(w http.ResponseWriter, r *http.Request) bool {
+					requests++
+					return ranges(w, r)
+				})
+				config := func() Config {
+					return Config{LogPublicKey: public, Domains: []string{"example.test"}, Server: server,
+						StatePath: filepath.Join(t.TempDir(), "state.json")}
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var got []int64
+				asked := 0
+				emit := func(_ context.Context, event Event) error {
+					got = append(got, event.Index)
+					if len(got) == stop {
+						asked = requests
+						cancel()
+					}
+					return nil
+				}
+				cfg := config()
+				m := openMonitor(t, cfg, emit)
+				if err := m.Poll(ctx); !errors.Is(err, context.Canceled) {
+					t.Fatalf("got %v", err)
+				}
+				if len(got) != stop || requests != asked {
+					t.Fatalf("delivered %d leaves, want %d; %d requests after the cancellation", len(got), stop, requests-asked)
+				}
+				if m.state.Cursor != stop || m.persisted.Cursor != stop || m.lastPass != nil {
+					t.Fatalf("cursor %d, saved %d, last pass %v", m.state.Cursor, m.persisted.Cursor, m.lastPass)
+				}
+				if reopen {
+					closeMonitor(t, m)
+					m = openMonitor(t, cfg, emit)
+				}
+				if err := m.Poll(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+
+				var want []int64
+				whole := config()
+				if err := openMonitor(t, whole, func(_ context.Context, event Event) error {
+					want = append(want, event.Index)
+					return nil
+				}).Poll(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if len(want) != size || !slices.Equal(got, want) {
+					t.Fatalf("delivered %v, without a stop %v", got, want)
+				}
+				resumed, err := os.ReadFile(cfg.StatePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if uninterrupted, err := os.ReadFile(whole.StatePath); err != nil || !bytes.Equal(resumed, uninterrupted) {
+					t.Fatalf("state %s, without a stop %s, %v", resumed, uninterrupted, err)
+				}
+			})
+		}
 	}
 }
 

@@ -230,6 +230,9 @@ func (m *Monitor) readLeaves(ctx context.Context) error {
 			return err
 		}
 		for i, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err // The cursor stays behind the last leaf handled.
+			}
 			index := start + int64(i)
 			if err := m.process(ctx, index, entry); err != nil {
 				return err

@@ -3,11 +3,13 @@ package verify
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"net"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
@@ -337,6 +339,70 @@ func TestSlowDomainDoesNotHideTheOthers(t *testing.T) {
 		tlog.Entry{Domains: []string{"slow.test", "example.test"}}, []canon.Digest{fingerprint, missing})
 	if !got.Accepted[fingerprint] || got.Accepted[missing] || !got.Published || !got.Failed {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+// heldTXT ignores the context and answers only once it is released.
+type heldTXT struct {
+	fakeTXT
+	release chan struct{}
+}
+
+func (r *heldTXT) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	records, err := r.fakeTXT.LookupTXT(ctx, name)
+	<-r.release
+	return records, err
+}
+
+// Once the check is cancelled or out of time, the lookups under way must not be
+// followed by new ones, and what was not asked counts as failed.
+func TestDNSIdentityStopsAskingWhenItEnds(t *testing.T) {
+	const domains = maxDNSLookups + 8
+	key := canon.Sum([]byte("key"))
+	org, records := tlog.Entry{}, make(map[string][]string)
+	for i := range domains {
+		domain := fmt.Sprintf("org%d.test", i)
+		org.Domains = append(org.Domains, domain)
+		records["_scopex."+domain+"."] = []string{dnsRecord(key)}
+	}
+	for _, tc := range []struct {
+		name  string
+		end   func(cancel func()) // Ends the check while its first lookups wait.
+		asked int
+	}{
+		{"cancelled", func(cancel func()) { cancel() }, maxDNSLookups},
+		{"out of time", func(func()) { time.Sleep(DefaultDNSTimeout) }, maxDNSLookups},
+		{"uninterrupted", nil, domains},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				resolver := &heldTXT{fakeTXT{records: records}, make(chan struct{})}
+				done := make(chan KeyIdentityResult, 1)
+				go func() { done <- DNSIdentity{Resolver: resolver}.VerifyKeys(ctx, org, []canon.Digest{key}) }()
+				synctest.Wait()
+				if len(resolver.names) != maxDNSLookups || len(done) != 0 {
+					t.Fatalf("%d lookups under way, %d results", len(resolver.names), len(done))
+				}
+				if tc.end != nil {
+					tc.end(cancel)
+					synctest.Wait()
+					if len(done) != 1 {
+						t.Error("the check waits for a resolver that ignores its end")
+					}
+				}
+				close(resolver.release)
+				got, whole := <-done, tc.end == nil
+				synctest.Wait()
+				if len(resolver.names) != tc.asked {
+					t.Errorf("%d lookups, want %d", len(resolver.names), tc.asked)
+				}
+				if got.Failed == whole || got.Published != whole || got.Accepted[key] != whole {
+					t.Errorf("got %+v", got)
+				}
+			})
+		})
 	}
 }
 
