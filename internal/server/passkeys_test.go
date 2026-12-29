@@ -208,7 +208,7 @@ func TestOldSignInIsRefusedBeforeThePasskeyIsMade(t *testing.T) {
 	for _, kind := range []string{"webauthn", "ed25519"} {
 		expectCode(t, f.org(alice, http.MethodPost, "/v1/org/keys/"+kind+"/options", nil), http.StatusForbidden, "recent_sign_in_required")
 	}
-	page := string(expect(t, f.call(http.MethodGet, "/ceremony.js", nil, nil, nil), http.StatusOK))
+	page := string(expect(t, f.call(http.MethodGet, "/shared.js", nil, nil, nil), http.StatusOK))
 	for _, code := range []string{"recent_sign_in_required", "account_blocked"} {
 		if !strings.Contains(page, "\n  "+code+": ") {
 			t.Errorf("the page has no advice for %s", code)
