@@ -2,6 +2,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -265,6 +266,35 @@ func checkOutput(f *flag.FlagSet, name, path string, private bool) error {
 		}
 	}
 	return nil
+}
+
+// sameOutput says whether two unused paths that passed checkOutput name one
+// file. The folders can be links to each other, and only the file system knows
+// whether two spellings, such as Proof and proof, are one name. So it is asked
+// in an empty folder beside them. The paths are never cleaned, because that
+// drops a ".." together with the link before it and so names another folder.
+func sameOutput(a, b string) (bool, error) {
+	dirA, nameA := filepath.Split(a)
+	dirB, nameB := filepath.Split(b)
+	dirA, dirB = cmp.Or(dirA, "."), cmp.Or(dirB, ".")
+	folderA, errA := os.Stat(dirA)
+	folderB, errB := os.Stat(dirB)
+	if err := errors.Join(errA, errB); err != nil {
+		return false, errors.New("could not compare the output paths")
+	}
+	if !os.SameFile(folderA, folderB) {
+		return false, nil
+	}
+	probe, err := os.MkdirTemp(dirA, ".scopex-*")
+	if err != nil {
+		return false, fmt.Errorf("could not compare the output paths: %w", cause(err))
+	}
+	defer os.RemoveAll(probe)
+	probe += string(filepath.Separator)
+	if err := os.WriteFile(probe+nameA, nil, 0o600); err != nil {
+		return false, fmt.Errorf("could not compare the output paths: %w", cause(err))
+	}
+	return !available(probe + nameB), nil
 }
 
 // writeFile publishes a complete file atomically, preserving an existing file.
