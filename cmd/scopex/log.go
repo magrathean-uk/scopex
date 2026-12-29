@@ -177,7 +177,9 @@ func (c *command) logProve(ctx context.Context, args []string) (int, error) {
 			return 2, err
 		}
 	}
-	return 0, c.output(proof, string(data))
+	// The proof is printed as JSON with and without --json.
+	_, err = c.out.Write(append(data, '\n'))
+	return 0, err
 }
 
 func (c *command) logVerifyConsistency(_ context.Context, args []string) (int, error) {
