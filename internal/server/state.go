@@ -24,8 +24,8 @@ const (
 	sweepInterval       = time.Minute
 	maintenanceInterval = time.Hour
 	auditBatch          = 1000
-	// idleTesterLife is how long an account stays without a draft, an allow-list
-	// entry and a live token.
+	// idleTesterLife is how long an account stays that has no draft, no allow-list
+	// entry and no live token in all that time.
 	idleTesterLife      = 90 * 24 * time.Hour
 	tokenChangesPerDay  = 50
 	dailyWindow         = 24 * time.Hour
@@ -385,8 +385,17 @@ const idleTesters = `SELECT t.id FROM server_testers AS t
 	AND NOT EXISTS (SELECT 1 FROM server_tokens AS k WHERE k.tester=t.id AND k.expires>?)
 	AND (t.fingerprint IS NULL OR t.fingerprint NOT IN (SELECT fingerprint FROM server_tester_allows))`
 
-// sweepTesters deletes accounts that were idle for 90 days, with the names in
-// them. The holder of the key can sign up again and then gets a new account.
+// endIdleTime forgets since when the accounts that the query selects are idle.
+// Whatever gives an account a draft, an allow-list entry or a token calls it in
+// the same transaction, because that can be gone again before the next sweep
+// looks. The sweep that finds the account idle again starts a new period.
+func endIdleTime(ctx context.Context, tx *sql.Tx, ids string, args ...any) error {
+	_, err := tx.ExecContext(ctx, `DELETE FROM server_idle_testers WHERE tester IN (`+ids+`)`, args...)
+	return err
+}
+
+// sweepTesters deletes accounts that were idle for 90 days without a break, with
+// the names in them. The holder of the key can sign up again and then gets a new account.
 func (s *Server) sweepTesters(ctx context.Context, tx *sql.Tx) error {
 	now := s.now()
 	today := now.Unix() / int64(dailyWindow/time.Second)

@@ -59,7 +59,7 @@ sqlite3 -readonly -csv scopexd.sqlite "SELECT seq,at,request_id,org,actor,action
   WHERE at >= strftime('%Y-%m-%dT00:00:00Z','now','-1 day') AND at < strftime('%Y-%m-%dT00:00:00Z','now') ORDER BY seq"
 ```
 
-Once an hour scopexd logs `storage` with `database_bytes` and `free_bytes`. Deleting rows does not make the file smaller, but SQLite uses the space again. A tester account without a draft, an issued grant, an allow-list entry or a live token is deleted after 90 days in that condition. Its holder can sign up again with the same key and gets a new `tester_id`.
+Once an hour scopexd logs `storage` with `database_bytes` and `free_bytes`. Deleting rows does not make the file smaller, but SQLite uses the space again. A tester account without a draft, an issued grant, an allow-list entry or a live token is deleted after 90 days in that condition without a break: any of these starts the 90 days again, even if it is gone soon after. Its holder can sign up again with the same key and gets a new `tester_id`.
 
 ### Container and systemd
 

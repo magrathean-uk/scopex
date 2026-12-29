@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -145,6 +146,87 @@ func TestIdleTesterAccountsAreDeleted(t *testing.T) {
 	}
 	if f.count(`SELECT count(*) FROM server_audit WHERE action='tester.expire' AND resource=?`, idle.TesterID) != 1 {
 		t.Fatal("the deletion left no audit record")
+	}
+}
+
+// What an account gets and loses again between two sweeps still starts its 90
+// days anew, though no sweep ever sees it.
+func TestActivityBetweenSweepsRestartsTheIdlePeriod(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	// The identity provider keeps the real time, so the members act now and the
+	// accounts have been idle since a while ago.
+	now := time.Now().UTC()
+	start := now.Add(-60 * 24 * time.Hour)
+	endToken := func(tester testerHeader) {
+		t.Helper()
+		expect(t, f.tester(tester, http.MethodDelete, "/v1/tester/tokens/"+tester.ID, nil), http.StatusNoContent)
+	}
+	sweepAt := func(at time.Time) {
+		t.Helper()
+		f.setClock(at)
+		if err := f.app.sweep(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f.setClock(start)
+	untouched, _ := f.signup("untouched")
+	signedIn, signedInKey := f.signup("signs in")
+	drafted, _ := f.signup("gets a draft")
+	allowed, allowedKey := f.signup("is allowed")
+	active := []testerHeader{signedIn, drafted, allowed}
+	for _, tester := range append(active, untouched) {
+		endToken(tester)
+	}
+	sweepAt(start)
+	sweepAt(now.Add(-30 * time.Minute))
+	for _, tester := range append(active, untouched) {
+		if f.count(`SELECT count(*) FROM server_idle_testers WHERE tester=?`, tester.TesterID) != 1 {
+			t.Fatal("an account without a token is not idle")
+		}
+	}
+
+	f.setClock(now)
+	alice := f.login("alice")
+	f.addSigner(alice, generateSigner(t), "")
+	again := f.signUpWith("signs in", signedInKey)
+	if again.TesterID != signedIn.TesterID {
+		t.Fatal("the sign-in made another account")
+	}
+	endToken(again)
+	id, _ := f.orgDraft(alice, drafted)
+	expect(t, f.org(alice, http.MethodDelete, "/v1/org/drafts/"+id, nil), http.StatusNoContent)
+	fingerprint, err := testerFingerprint(allowedKey.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, f.org(alice, http.MethodPost, "/v1/org/testers", map[string][]byte{"fingerprint": fingerprint[:]}), http.StatusNoContent)
+	expect(t, f.org(alice, http.MethodDelete, "/v1/org/testers/"+encodeURL(fingerprint[:]), nil), http.StatusNoContent)
+
+	next := now.Add(30 * time.Minute)
+	for _, step := range []struct {
+		at                time.Time
+		untouched, active int
+	}{
+		{next, 1, 1},
+		{start.Add(idleTesterLife - time.Second), 1, 1},
+		{start.Add(idleTesterLife), 0, 1},
+		{now.Add(idleTesterLife), 0, 1},
+		{next.Add(idleTesterLife - time.Second), 0, 1},
+		{next.Add(idleTesterLife), 0, 0},
+	} {
+		sweepAt(step.at)
+		stored := func(tester testerHeader) int {
+			return f.count(`SELECT count(*) FROM server_testers WHERE id=?`, tester.TesterID)
+		}
+		if got := stored(untouched); got != step.untouched {
+			t.Errorf("%s after the start: %d untouched accounts, want %d", step.at.Sub(start), got, step.untouched)
+		}
+		for i, name := range []string{"token", "draft", "place on the allow-list"} {
+			if got := stored(active[i]); got != step.active {
+				t.Errorf("%s after the start: %d accounts that had a %s between sweeps, want %d", step.at.Sub(start), got, name, step.active)
+			}
+		}
 	}
 }
 
