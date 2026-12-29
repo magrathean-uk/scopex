@@ -460,13 +460,9 @@ func identityDomains(g grant.Grant, matched []int, logged []string) ([]string, b
 		// Several domains and no target to choose by: no single owner is proved.
 		return slices.Clone(logged), len(logged) == 1
 	}
-	var covering []string
-	for _, domain := range logged {
-		if !slices.ContainsFunc(selectors, func(s grant.Selector) bool {
-			return s.Basis([]string{domain}) != grant.OrgDomain
-		}) {
-			covering = append(covering, domain)
-		}
+	covering := selectors[0].ProvingDomains(logged)
+	for _, s := range selectors[1:] {
+		covering = s.ProvingDomains(covering)
 	}
 	return covering, len(covering) != 0
 }

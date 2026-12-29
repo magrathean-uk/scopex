@@ -319,9 +319,16 @@ func ParentDomains(domain string) []string {
 // liesUnder reports a selector whose host name is the domain or a name below it.
 func (s Selector) liesUnder(domain string) bool {
 	name, ok := s.dnsName()
-	if !ok {
-		return false
-	}
+	return ok && nameUnder(name, domain)
+}
+
+// liesUnderAny is liesUnder for a list. It reads the host name once.
+func (s Selector) liesUnderAny(domains []string) bool {
+	name, ok := s.dnsName()
+	return ok && slices.ContainsFunc(domains, func(domain string) bool { return nameUnder(name, domain) })
+}
+
+func nameUnder(name, domain string) bool {
 	rest, ok := strings.CutSuffix(name, domain)
 	return ok && (rest == "" || strings.HasSuffix(rest, "."))
 }
@@ -330,12 +337,31 @@ func (s Selector) liesUnder(domain string) bool {
 // suffix proves nothing about the names below it, so the answer depends on the
 // list in this build.
 func (s Selector) Basis(domains []string) Basis {
-	for _, domain := range domains {
-		if s.liesUnder(domain) && hasRegistrableDomain(domain) {
-			return OrgDomain
-		}
+	name, ok := s.dnsName()
+	if ok && slices.ContainsFunc(domains, func(domain string) bool { return proves(name, domain) }) {
+		return OrgDomain
 	}
 	return Asserted
+}
+
+// ProvingDomains returns those of the verified domains that each give the
+// selector the org-domain basis on their own.
+func (s Selector) ProvingDomains(domains []string) []string {
+	name, ok := s.dnsName()
+	if !ok {
+		return nil
+	}
+	var proving []string
+	for _, domain := range domains {
+		if proves(name, domain) {
+			proving = append(proving, domain)
+		}
+	}
+	return proving
+}
+
+func proves(name, domain string) bool {
+	return nameUnder(name, domain) && hasRegistrableDomain(domain)
 }
 
 // Query is a parsed concrete target. Construct it with ParseTarget.
@@ -512,16 +538,6 @@ func (r pathReadings) under(prefix pathReadings) bool {
 	return false
 }
 
-func (s Selector) excludes(q Query, path pathReadings) bool {
-	if s.Matches(q) {
-		return true
-	}
-	if s.Type != URL || !s.matchesURLOrigin(q) {
-		return false
-	}
-	return path.under(readPath(s.PathPrefix))
-}
-
 // Match is what a grant says about one query. PartialExclusions are URL
 // exclusions that cover part of a host query, or that exclude the queried path
 // of the same host under another scheme or port, where the same application
@@ -556,17 +572,25 @@ func (g Grant) Match(q Query) Match {
 	result := Match{MixedScript: q.MixedScript}
 	path := readPath(q.path)
 	for _, exclusion := range g.Exclusions {
-		if exclusion.excludes(q, path) {
+		denied := exclusion.Matches(q)
+		sameHost := exclusion.Type == URL && exclusion.Host == q.host
+		var prefix pathReadings
+		var covered bool
+		if !denied && sameHost {
+			prefix = readPath(exclusion.PathPrefix)
+			covered = path.under(prefix)
+			denied = covered && exclusion.matchesURLOrigin(q)
+		}
+		if denied {
 			result.Excluded = true
 			result.PartialExclusions, result.ExclusionsBelow = nil, nil
 			return result
 		}
-		if exclusion.Type != URL || exclusion.Host != q.host {
+		if !sameHost {
 			continue
 		}
-		prefix := readPath(exclusion.PathPrefix)
 		switch {
-		case q.kind == Domain || path.under(prefix):
+		case q.kind == Domain || covered:
 			result.PartialExclusions = append(result.PartialExclusions, exclusion)
 		case prefix.under(path):
 			result.ExclusionsBelow = append(result.ExclusionsBelow, exclusion)
