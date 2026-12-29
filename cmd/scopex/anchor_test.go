@@ -2,9 +2,12 @@ package main
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magrathean-uk/scopex/internal/anchor"
 	"github.com/magrathean-uk/scopex/internal/cosign"
 	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
@@ -137,4 +141,82 @@ func TestAnchorVerifyOutcomes(t *testing.T) {
 	if !strings.HasPrefix(stdout, "witness quorum verified\n") || !strings.Contains(stdout, "witness.example.test at "+witnessed.Format(time.RFC3339)) {
 		t.Fatalf("text result: %q", stdout)
 	}
+}
+
+// What failed is named, and only finished work is reported as done.
+func TestAnchorCommandsNamePartialFailures(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "log.sqlite")
+	private, public, err := tlog.GenerateKey("log.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.OpenSQLite(t.Context(), db, store.Create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.Update(t.Context(), func(w store.Writer) error {
+		_, signed, err := tlog.NewCheckpoint(w, "log.example.test", private, time.Now().UTC().Truncate(time.Second))
+		if err != nil {
+			return err
+		}
+		return w.SaveCheckpoint(signed, tlog.Extras{})
+	})
+	if err := errors.Join(err, s.Close()); err != nil {
+		t.Fatal(err)
+	}
+	seed := sha256.Sum256([]byte("witness"))
+	signer, err := cosign.NewSigner("witness.example.test", "ed25519", seed[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSeed := sha256.Sum256([]byte("absent"))
+	absent, err := cosign.NewSigner("absent.example.test", "ed25519", otherSeed[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := anchor.OpenWitness(t.Context(), filepath.Join(t.TempDir(), "witness.sqlite"), signer, []string{public}, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	witness := httptest.NewServer(w.Handler())
+	defer witness.Close()
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	defer down.Close()
+	// The calendar names itself in a pending attestation.
+	var calendar *httptest.Server
+	calendar = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		size := byte(len(calendar.URL))
+		w.Write(append([]byte("\x00\x83\xdf\xe3\x0d\x2e\xf9\x0c\x8e"), append([]byte{size + 1, size}, calendar.URL...)...))
+	}))
+	defer calendar.Close()
+
+	run := func(wantCode int, wantOut string, wantErr []string, args ...string) {
+		t.Helper()
+		code, stdout, stderr := runCLI(append(args, "--db", db)...)
+		if code != wantCode || strings.TrimSpace(stdout) != wantOut {
+			t.Errorf("status %d, output %q, errors %q", code, stdout, stderr)
+		}
+		for _, text := range wantErr {
+			if strings.Count(stderr, text) != 1 {
+				t.Errorf("%q is not named once: %q", text, stderr)
+			}
+		}
+	}
+	witnesses := []string{"anchor", "witness", "--witness", witness.URL + "=" + signer.VerifierKey(), "--witness", down.URL + "=" + absent.VerifierKey()}
+	const second = "witness 2: witness returned HTTP 503"
+	run(0, "1 witness cosignature(s) attached", []string{second}, witnesses...)
+	run(2, "", []string{"witness quorum not met", second}, append(witnesses, "--require", "2")...)
+	run(0, "timestamp proof pending", []string{"calendar 2: calendar returned HTTP 503"},
+		"anchor", "timestamp", "--explorer", down.URL, "--calendar", calendar.URL, "--calendar", down.URL)
+
+	raw, err := sql.Open("sqlite", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = raw.ExecContext(t.Context(), "CREATE TRIGGER refuse BEFORE UPDATE ON checkpoints BEGIN SELECT RAISE(ABORT, 'refused'); END")
+	if err := errors.Join(err, raw.Close()); err != nil {
+		t.Fatal(err)
+	}
+	run(2, "", []string{"could not save the witness cosignatures", second}, witnesses...)
 }

@@ -50,6 +50,9 @@ type Cosigning struct {
 	Failures     []WitnessFailure
 }
 
+// ErrWitnessQuorum means that fewer witnesses cosigned than the quorum asks for.
+var ErrWitnessQuorum = errors.New("witness quorum not met")
+
 // WitnessFailure says why one witness did not cosign.
 type WitnessFailure struct {
 	Witness int // Position in the configuration, from 1.
@@ -174,7 +177,7 @@ func (w *WitnessClient) collect(ctx context.Context, signed []byte, held [][]byt
 		}
 	}
 	if len(result.Cosignatures) < w.require {
-		failures := []error{errors.New("witness quorum not met")}
+		failures := []error{ErrWitnessQuorum}
 		for _, failure := range result.Failures {
 			failures = append(failures, failure)
 		}

@@ -50,11 +50,13 @@ func (c *command) anchorWitness(ctx context.Context, args []string) (int, error)
 		return 0, err
 	}
 	collected, err := anchor.AttachCosignatures(ctx, s, cp, client)
+	if !errors.Is(err, anchor.ErrWitnessQuorum) { // That error names the failures itself.
+		for _, failure := range collected.Failures {
+			fmt.Fprintln(c.err, failure)
+		}
+	}
 	if err != nil {
 		return 0, err
-	}
-	for _, failure := range collected.Failures {
-		fmt.Fprintln(c.err, failure)
 	}
 	count := len(collected.Cosignatures)
 	return 0, c.output(map[string]int{"cosignatures": count}, fmt.Sprintf("%d witness cosignature(s) attached", count))
