@@ -147,7 +147,10 @@ async function load(name, routes, credential, browser = {}) {
   };
 
   for (const element of root.all()) {
-    if (element.tag === "script") vm.runInContext(read(element.attributes.src.slice(1)), context, {filename: element.attributes.src});
+    if (element.tag !== "script") continue;
+    const file = element.attributes.src.slice(1);
+    const source = file === "ceremony.js" ? read("shared.js") + "\n" + read(file) : read(file);
+    vm.runInContext(source, context, {filename: element.attributes.src});
   }
   await idle();
   return page;

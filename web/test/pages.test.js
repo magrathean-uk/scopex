@@ -17,7 +17,7 @@ test("each page loads only the scripts it uses", () => {
   assert.deepEqual(scripts, {
     "complete.html": [],
     "login.html": ["/login.js"],
-    "passkeys.html": ["/shared.js", "/ceremony.js"],
+    "passkeys.html": ["/ceremony.js"],
     "register.html": ["/shared.js", "/register.js"],
     "verify.html": ["/shared.js", "/verify.js"]
   });

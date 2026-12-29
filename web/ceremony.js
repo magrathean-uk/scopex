@@ -1,6 +1,6 @@
 "use strict";
 
-// Uses the helpers of shared.js, which the page loads first.
+// The server sends this script after the helpers in shared.js.
 async function passkeys() {
   const unavailable = (message) => {
     say("register-status", message);

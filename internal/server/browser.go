@@ -15,8 +15,14 @@ func (s *Server) browserRoutes() {
 		"/login/register": "register.html", "/register.js": "register.js",
 		"/verify": "verify.html", "/verify.js": "verify.js",
 	} {
+		data, err := web.Assets.ReadFile(name)
+		if name == "ceremony.js" && err == nil {
+			// The passkeys page needs one script request even when the server is busy.
+			var helpers []byte
+			helpers, err = web.Assets.ReadFile("shared.js")
+			data = append(append(helpers, '\n'), data...)
+		}
 		s.mux.HandleFunc("GET "+route, func(w http.ResponseWriter, r *http.Request) {
-			data, err := web.Assets.ReadFile(name)
 			if err != nil {
 				failed(w, r, err)
 				return
