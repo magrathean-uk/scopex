@@ -152,6 +152,18 @@ func TestAnchorE2E(t *testing.T) {
 		t.Skip("run scripts/e2e-anchor.sh to exercise the CLI binaries")
 	}
 	scopex, witness := filepath.Join(bin, "scopex"), filepath.Join(bin, "scopex-witness")
+	// The witness checks checkpoints and never interprets a grant's business hours.
+	archive, err := os.ReadFile("../grant/zoneinfo.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.ReadFile(witness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(executable, archive) {
+		t.Error("scopex-witness embeds the grant time zone archive")
+	}
 	log, db := openTestLog(t)
 	private, public := logKeys(t)
 	key, signer := addInitialLog(t, log, private)
