@@ -62,7 +62,7 @@ func newFakeScopexd(t *testing.T) *fakeScopexd {
 		return true
 	}
 	mux := http.NewServeMux()
-	mux.Handle("POST /v1/revocation-status", statusServer(w).Config.Handler)
+	mux.Handle("POST /v1/revocation-status", statusHandler(w))
 	mux.HandleFunc("GET /v1/testers/nonce", func(rw http.ResponseWriter, _ *http.Request) {
 		answer(rw, 200, map[string]any{"nonce": nonce[:], "origin": s.origin, "expires_at": time.Now().UTC()})
 	})

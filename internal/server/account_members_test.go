@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"fmt"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -194,6 +196,20 @@ func TestPolicyRequestEndsWithTheRole(t *testing.T) {
 	}
 }
 
+// waitingChanges counts the goroutines inside lockChange. A route enters it
+// after it has authenticated the request, and stays there while a test holds
+// the lock.
+func waitingChanges() int {
+	stacks := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(stacks, true)
+		if n < len(stacks) {
+			return bytes.Count(stacks[:n], []byte("(*Server).lockChange("))
+		}
+		stacks = make([]byte, 2*len(stacks))
+	}
+}
+
 // A request is authenticated when its headers arrive. If the session or token
 // ends before the change is made, the change must not happen. The routes come
 // from the source, so that a new one cannot be left out.
@@ -271,7 +287,9 @@ func TestNoChangeAfterAccessEnded(t *testing.T) {
 			}
 		})
 	}
-	time.Sleep(300 * time.Millisecond) // until all of them wait for the lock
+	waitUntil(t, "every request to be authenticated and to wait for the lock", func() bool {
+		return waitingChanges() == len(requests)
+	})
 	f.exec(`DELETE FROM server_sessions`)
 	f.exec(`DELETE FROM server_tokens`)
 	f.app.writes.Unlock()

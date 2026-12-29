@@ -23,7 +23,7 @@ const (
 	testTarget   = "ok.example.test"
 )
 
-// workspace is a folder with keys, a log, one issued grant and its letter.
+// workspace is a folder with keys, a log and one issued grant.
 type workspace struct {
 	t   *testing.T
 	dir string
@@ -82,8 +82,15 @@ func newWorkspace(t *testing.T) workspace {
 	w.newGrant("grant.json", "-not-before", now.Format(time.RFC3339), "-not-after", now.Add(72*time.Hour).Format(time.RFC3339))
 	w.run(0, "grant", "sign", "-grant", w.path("grant.json"), "-key", w.path("signer.key"), "-key-id", "key-1", "-out", w.path("grant.sig"))
 	w.issue(0, "grant.json", "grant.sig", "bundle.json")
-	w.run(0, "pdf", "build", "-bundle", w.path("bundle.json"), "-out", w.path("letter.pdf"))
 	return w
+}
+
+// letter builds the letter of the issued grant, for the tests that read it.
+func (w workspace) letter() string {
+	w.t.Helper()
+	path := w.path("letter.pdf")
+	w.run(0, "pdf", "build", "-bundle", w.path("bundle.json"), "-out", path)
+	return path
 }
 
 type stubResolver []string
@@ -143,6 +150,7 @@ func TestVerifyUsageErrors(t *testing.T) {
 
 func TestVerifyBundleAndLetter(t *testing.T) {
 	w := newWorkspace(t)
+	letter := w.letter()
 	w.keygen("log", "same-name", "-origin", testOrigin)
 	damaged := w.write("damaged.pub", testOrigin+"+00000000+AAAA\n")
 	public, err := os.ReadFile(w.path("signer.pub"))
@@ -191,7 +199,7 @@ func TestVerifyBundleAndLetter(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dnsResolver = tc.dns
 			for _, input := range [][]string{
-				{"bundle", "verify", "-bundle", w.path("bundle.json")}, {"pdf", "verify", w.path("letter.pdf")},
+				{"bundle", "verify", "-bundle", w.path("bundle.json")}, {"pdf", "verify", letter},
 			} {
 				args := append(append(input, "-target", testTarget), tc.args...)
 				code, out, errOut := runCLI(args...)
