@@ -347,29 +347,32 @@ func (t *transaction) loadGrant(row *sql.Row) (IssuedGrant, error) {
 }
 
 func (t *transaction) LatestCheckpoint() (Checkpoint, error) {
-	return loadCheckpoint(t.row("SELECT size, signed, extras FROM checkpoints ORDER BY size DESC, serial DESC LIMIT 1"))
+	return loadCheckpoint(t.row("SELECT size, signed, extras FROM checkpoints ORDER BY size DESC, serial DESC LIMIT 1"), nil)
 }
 
 func (t *transaction) Checkpoint(size int64) (Checkpoint, error) {
-	return loadCheckpoint(t.row("SELECT size, signed, extras FROM checkpoints WHERE size = ? ORDER BY serial DESC LIMIT 1", size))
+	return loadCheckpoint(t.row("SELECT size, signed, extras FROM checkpoints WHERE size = ? ORDER BY serial DESC LIMIT 1", size), nil)
 }
 
 func (t *transaction) NextCheckpoint(serial int64) (Checkpoint, int64, error) {
 	var next int64
-	if err := t.row("SELECT serial FROM checkpoints WHERE serial > ? ORDER BY serial LIMIT 1", serial).Scan(&next); err != nil {
-		return Checkpoint{}, 0, storageError(err)
-	}
-	cp, err := loadCheckpoint(t.row("SELECT size, signed, extras FROM checkpoints WHERE serial = ?", next))
+	cp, err := loadCheckpoint(t.row("SELECT serial, size, signed, extras FROM checkpoints WHERE serial > ? ORDER BY serial LIMIT 1", serial), &next)
 	return cp, next, err
 }
 
 // loadCheckpoint refuses a row that does not hold what was saved. The size column
 // decides which checkpoint is the newest, so it must be the signed size.
-func loadCheckpoint(row *sql.Row) (Checkpoint, error) {
+func loadCheckpoint(row *sql.Row, serial *int64) (Checkpoint, error) {
 	var cp Checkpoint
 	var size int64
 	var extras []byte
-	if err := row.Scan(&size, &cp.Signed, &extras); err != nil {
+	var err error
+	if serial == nil {
+		err = row.Scan(&size, &cp.Signed, &extras)
+	} else {
+		err = row.Scan(serial, &size, &cp.Signed, &extras)
+	}
+	if err != nil {
 		return Checkpoint{}, storageError(err)
 	}
 	head, err := tlog.ReadCheckpoint(cp.Signed)
