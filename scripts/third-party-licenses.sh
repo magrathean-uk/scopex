@@ -57,7 +57,7 @@ generate() {
         while :; do
             notices "$folder" | while IFS= read -r file; do
                 printf '%s\t%s\t%s\n' "$path $version" "${file#"$root/"}" "$file"
-            done
+            done || exit 1 # A later folder must not hide a failed scan.
             [[ "$folder" != "$root" ]] || break
             folder="$(dirname -- "$folder")"
         done
