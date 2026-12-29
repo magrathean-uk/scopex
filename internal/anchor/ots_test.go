@@ -1188,3 +1188,71 @@ func TestResubmissionBesideLargeStoredProof(t *testing.T) {
 		})
 	}
 }
+
+func TestResubmissionKeepsFreshConfirmationReachable(t *testing.T) {
+	digest, tree, height, header := realBlock(t)
+	// Both proofs share this branch. The fresh reply also has the published
+	// confirmed path after it; stored records merge into the shared branch.
+	arg := []byte("earlier commitments")
+	branch := appendVarBytes([]byte{otsAppend}, arg)
+	branch = append(branch, otsSHA256)
+	commitment := sha256.Sum256(append(bytes.Clone(digest[:]), arg...))
+	for _, test := range []struct {
+		name      string
+		count     int
+		confirmed bool
+		keepOld   bool
+	}{
+		{"fresh path within the budget", maxHeaderLookups - 1, true, true},
+		{"fresh path beyond the budget", maxHeaderLookups, true, false},
+		{"pending reply keeps earlier evidence", maxHeaderLookups, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var records []byte
+			for i := range test.count {
+				if i != test.count-1 {
+					records = append(records, otsFork)
+				}
+				records = append(records, bitcoinAt(uint32(1000+i))...)
+			}
+			old := slices.Concat([]byte(detachedHeader), digest[:], branch, records)
+			oldHeaders := testHeaders{1000: commitmentHeader(commitment)}
+			reply := slices.Concat(branch, pendingTree(honestCalendar))
+			if test.confirmed {
+				reply = slices.Concat([]byte{otsFork}, reply, tree)
+			} else {
+				// The earlier confirmation precedes the branch that the new
+				// pending reply shares with the old proof.
+				old = slices.Concat([]byte(detachedHeader), digest[:], []byte{otsFork}, tree, branch, records)
+				oldHeaders = testHeaders{height: header}
+			}
+			client, err := NewTimestampClient([]string{honestCalendar}, nil, calendarFunc(func(string) ([]byte, error) {
+				return reply, nil
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			headers := &countingHeaders{headers: testHeaders{height: header}}
+			result, err := client.Resubmit(t.Context(), old, digest, headers)
+			if err != nil || result.Confirmed != test.confirmed {
+				t.Fatalf("wrong result: confirmed %v, %v", result.Confirmed, err)
+			}
+			wantLookups := 0
+			if test.confirmed {
+				wantLookups = 1
+			}
+			if headers.lookups != wantLookups {
+				t.Errorf("unexpected header lookups: %d", headers.lookups)
+			}
+			_, oldErr := VerifyTimestamp(t.Context(), result.Proof, digest, oldHeaders)
+			if (oldErr == nil) != test.keepOld {
+				t.Errorf("earlier evidence: %v", oldErr)
+			}
+			if test.confirmed {
+				if _, err := VerifyTimestamp(t.Context(), result.Proof, digest, testHeaders{height: header}); err != nil {
+					t.Errorf("fresh confirmation is unreachable: %v", err)
+				}
+			}
+		})
+	}
+}

@@ -259,8 +259,9 @@ func (c *TimestampClient) pending(limit int, match bitcoinMatch) func(*otsNode, 
 
 // Resubmit asks the configured calendars for a new proof and adds the pending
 // commitments of the old one to it, as many as Upgrade looks up in one run. The
-// Bitcoin attestations of the old one stay, unless they do not fit beside one that
-// was confirmed now. If they do not fit beside pending commitments, it fails.
+// Bitcoin attestations of the old one stay if they fit beside the new proof and
+// a fresh confirmation remains reachable. Pending commitments keep the old
+// Bitcoin lookup order, and the submission fails if they do not fit beside it.
 func (c *TimestampClient) Resubmit(ctx context.Context, old []byte, digest [32]byte, headers HeaderSource) (Submission, error) {
 	result, err := c.Submit(ctx, digest, headers)
 	if err != nil {
@@ -284,8 +285,22 @@ func (c *TimestampClient) Resubmit(ctx context.Context, old []byte, digest [32]b
 	if previous = previous.only(c.stored(room)); previous == nil {
 		return result, nil
 	}
-	root.merge(previous)
+	// Remember the accepted fresh attestations before merge changes the tree.
+	fresh := root.only(onlyBitcoin)
+	combine := func(newProof, oldProof *otsNode) *otsNode {
+		if !result.Confirmed {
+			// Pending commitments must leave the old Bitcoin lookup order intact.
+			oldProof.merge(newProof)
+			return oldProof
+		}
+		newProof.merge(oldProof)
+		return newProof
+	}
+	root = combine(root, previous)
 	if merged, err := encodeDetached(root, digest); err == nil {
+		if result.Confirmed && !freshBitcoinReachable(root, fresh) {
+			return result, nil
+		}
 		result.Proof = merged
 		return result, nil
 	}
@@ -296,16 +311,46 @@ func (c *TimestampClient) Resubmit(ctx context.Context, old []byte, digest [32]b
 	if root, err = parseDetached(result.Proof, digest); err != nil {
 		return Submission{}, err
 	}
-	root.merge(previous)
+	root = combine(root, previous)
 	merged, err := encodeDetached(root, digest)
 	switch {
 	case err == nil:
-		result.Proof = merged
+		if !result.Confirmed || freshBitcoinReachable(root, fresh) {
+			result.Proof = merged
+		}
 	case !result.Confirmed:
 		// Commitments that only wait must not replace a verified path.
 		return Submission{}, fmt.Errorf("the new commitments do not fit beside the stored Bitcoin attestation: %w", err)
 	}
 	return result, nil
+}
+
+// freshBitcoinReachable follows the same distinct-height budget and traversal
+// order as findBitcoin, without repeating any header lookups.
+func freshBitcoinReachable(root, fresh *otsNode) bool {
+	type attestation struct {
+		height  uint32
+		message string
+	}
+	accepted := make(map[attestation]bool)
+	if fresh != nil {
+		fresh.walk(func(node *otsNode, item otsItem) bool {
+			if item.tag == bitcoinTag {
+				accepted[attestation{item.height, string(node.message)}] = true
+			}
+			return false
+		})
+	}
+	attempted := make(map[uint32]bool)
+	return root.walk(func(node *otsNode, item otsItem) bool {
+		if item.tag != bitcoinTag || len(node.message) != sha256.Size {
+			return false
+		}
+		if !attempted[item.height] && len(attempted) < maxHeaderLookups {
+			attempted[item.height] = true
+		}
+		return attempted[item.height] && accepted[attestation{item.height, string(node.message)}]
+	})
 }
 
 // Upgrade obtains candidate extensions from configured URLs only. An extension
