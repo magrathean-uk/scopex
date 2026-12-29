@@ -207,19 +207,55 @@ func checkAnswers[A any](t *testing.T, folder string, answers map[string]A, chec
 	}
 }
 
-// These two are written by hand in gen. If the extractor refused them, they would lead the fuzzer nowhere.
-func TestStructuralCarriersAreRead(t *testing.T) {
-	want, err := os.ReadFile(filepath.Join("..", "seeds", "bundle_decode_verify", "golden"))
-	if err != nil {
-		t.Fatal(err)
+// unreadablePDFs are the PDF seeds that the extractor has to refuse.
+var unreadablePDFs = []string{"edge-empty-xref", "edge-header-only", "edge-startxref-only",
+	"golden-junk-prefix", "golden-tail", "golden-truncated"}
+
+// The PDF targets take a refusal for an answer, so their replay alone would not show that the extractor no longer
+// reads a genuine carrier, and the fuzzer would then start from seeds that lead nowhere.
+func TestCarriersAreRead(t *testing.T) {
+	// The bundle that a carrier has to give back, by the name of its seed in bundle_decode_verify.
+	carried := map[string]string{
+		"golden-no-url": "golden", "edge-objstm-xrefstm": "golden", "edge-incremental-update": "golden",
 	}
-	for _, name := range []string{"edge-objstm-xrefstm", "edge-incremental-update"} {
-		pdf, err := os.ReadFile(filepath.Join("..", "seeds", "extract", name))
+	for _, name := range []string{"golden", "member-revoked-after", "two-signers", "domain-control", "urls-hours", "cloud-app", "passkey"} {
+		carried[name] = name
+	}
+	for _, target := range []string{"pdfcarrier_extract", "extract"} {
+		for pdf, name := range carried {
+			t.Run(target+"/"+pdf, func(t *testing.T) {
+				want, err := os.ReadFile(filepath.Join("..", "seeds", "bundle_decode_verify", name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(filepath.Join("..", "seeds", target, pdf))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, err := pdfcarrier.Extract(t.Context(), data); err != nil || !bytes.Equal(got, want) {
+					t.Errorf("the bundle does not come back: %v", err)
+				}
+			})
+		}
+		// Every other seed carries a tampered bundle, or is damaged on purpose.
+		files, err := os.ReadDir(filepath.Join("..", "seeds", target))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, err := pdfcarrier.Extract(t.Context(), pdf); err != nil || !bytes.Equal(got, want) {
-			t.Errorf("%s: the bundle does not come back: %v", name, err)
+		for _, file := range files {
+			if carried[file.Name()] != "" {
+				continue
+			}
+			t.Run(target+"/"+file.Name(), func(t *testing.T) {
+				data, err := os.ReadFile(filepath.Join("..", "seeds", target, file.Name()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = pdfcarrier.Extract(t.Context(), data)
+				if refused := err != nil; refused != slices.Contains(unreadablePDFs, file.Name()) {
+					t.Errorf("refused: %v (%v)", refused, err)
+				}
+			})
 		}
 	}
 }

@@ -4,7 +4,7 @@
 # cache (the Containerfile pre-fills it, so a build in that image needs none).
 #
 #   bash fuzz/hostman-build.sh                         # FZ=/work/fuzz-scopex by default
-#   FZ=/path bash fuzz/hostman-build.sh [target...]
+#   FZ=/path bash fuzz/hostman-build.sh [target...]    # exits with 2 if a named target does not exist
 #
 # Output: $FZ/bin/<target> (libFuzzer, Go coverage instrumentation, no sanitizer: the code is pure Go
 # and ASan adds cost without finding anything in it) and $FZ/bin/<target>.asan (the same with
@@ -28,6 +28,12 @@ targets=(
   "pdfcarrier_extract FuzzPDFCarrierExtract"
   "extract FuzzExtract"
 )
+# Refuse an unknown name before anything is written: skipping it would leave an old binary, or none.
+for wanted in "$@"; do
+  known=
+  for row in "${targets[@]}"; do [[ "${row%% *}" != "$wanted" ]] || known=1; done
+  [[ -n "$known" ]] || { echo "no target named '$wanted'; the targets are: ${targets[*]%% *}" >&2; exit 2; }
+done
 
 mkdir -p "$FZ/bin" "$FZ/build" "$FZ/tools"
 export GOCACHE="${GOCACHE:-$FZ/build/gocache}"
