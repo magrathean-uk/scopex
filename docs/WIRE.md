@@ -39,7 +39,7 @@ Constraint flags and activities are fixed lists. An action that falls under two 
 
 Constraint flags are `no-dos`, `no-data-exfil`, `business-hours-only`. The daily business-hours window applies every local calendar day. A caller checks the requested operation against the signed activities and non-time constraints. The verifier checks a requested activity against the signed list and `dos` against `no-dos`. It never checks `no-data-exfil`, which the caller must respect itself.
 
-Time zone names are those of the IANA database in their exact letter case. Every build carries its own copy of the rules, currently release 2026c, and never uses the files of the machine. A build that does not have the zone of a signed grant answers `unverifiable` with `timezone_unknown`.
+Time zone names are those of the IANA database in their exact letter case. The CLI, server and MCP binaries carry IANA release 2026c and never use the machine's time zone files. The checkpoint witness does not interpret grants. A build that does not have the zone of a signed grant answers `unverifiable` with `timezone_unknown`.
 
 A target contains a `type`, the fields from the table and a `basis` of `org-domain` or `asserted`. Exclusions use the same selector without a basis.
 
