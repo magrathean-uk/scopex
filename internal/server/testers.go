@@ -232,7 +232,8 @@ func (s *Server) allowTester(w http.ResponseWriter, r *http.Request, a actor) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// insertAllow records by, the member who let the tester in.
+// insertAllow records by, the member who let the tester in, and ends the idle
+// time of the accounts with that key.
 func (s *Server) insertAllow(ctx context.Context, tx *sql.Tx, a actor, org, by string, fingerprint []byte) error {
 	result, err := tx.ExecContext(ctx, `INSERT INTO server_tester_allows(org,fingerprint,created_at,created_by)
 		SELECT ?,?,?,? WHERE (SELECT count(*) FROM server_tester_allows WHERE org=?)<?
@@ -248,6 +249,9 @@ func (s *Server) insertAllow(ctx context.Context, tx *sql.Tx, a actor, org, by s
 		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM server_tester_allows WHERE org=? AND fingerprint=?`, org, fingerprint).Scan(&one); err != nil {
 			return errQuota
 		}
+	}
+	if err := endIdleTime(ctx, tx, `SELECT id FROM server_testers WHERE fingerprint=?`, fingerprint); err != nil {
+		return err
 	}
 	a.org = org
 	return s.audit(ctx, tx, a, "tester.allow", encodeURL(fingerprint))

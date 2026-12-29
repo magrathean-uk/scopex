@@ -62,9 +62,11 @@ type block []letterLine
 // rows. Raising a limit is safe while both sums stay within 50.
 const (
 	// personRows shows a name of 40 characters in full, even if each of them
-	// takes the six columns of U+XXXX.
+	// takes the six columns of U+XXXX. A field that would not fit with breaks
+	// at spaces is broken anywhere instead, so that spaces cost no room.
 	personRows       = 4
 	notesRows        = 10
+	domainRows       = 3
 	signersBudget    = 12
 	targetsBudget    = 14
 	exclusionsBudget = 12
@@ -75,16 +77,23 @@ const (
 func letter(b bundle.Bundle, serverURL, verifyURL string) [][]letterLine {
 	g := b.Grant
 	var blocks []block
-	field := func(label, text string, maxRows int) {
+	// show cuts a field to maxRows. With fill set, a field that is too long
+	// first gives up its breaks at spaces.
+	show := func(label, text string, maxRows int, fill bool) {
 		if strings.TrimSpace(text) == "" {
 			text = notRecorded
 		}
 		rows := wrapHang(label, text, fieldIndent)
+		if fill && len(rows) > maxRows {
+			rows = wrap(label, text, fieldIndent, false)
+		}
 		if len(rows) > maxRows {
 			rows = append(rows[:maxRows-1], strings.Repeat(" ", fieldIndent)+"Further detail in the attached bundle.")
 		}
 		blocks = append(blocks, textBlock(rows))
 	}
+	field := func(label, text string, maxRows int) { show(label, text, maxRows, false) }
+	person := func(label, text string) { show(label, text, personRows, true) }
 	// list shows entries within budget rows (omission notice included). Items
 	// are built and wrapped one at a time, so entries after the budget is
 	// exhausted are only counted.
@@ -137,11 +146,11 @@ func letter(b bundle.Bundle, serverURL, verifyURL string) [][]letterLine {
 	}
 	field("Grant ID      ", g.GrantID, 1)
 	field("Organisation  ", org, 2)
-	field("Domains       ", noneIfEmpty(g.OrgDomains), 3)
-	field("Tester        ", g.Tester.Name, personRows)
+	field("Domains       ", noneIfEmpty(leading(g.OrgDomains, domainRows*lineWidth)), domainRows)
+	person("Tester        ", g.Tester.Name)
 	testerKey := canon.Sum(g.Tester.PublicKey)
 	field("Tester key    ", "SHA-256 "+base64.StdEncoding.EncodeToString(testerKey[:]), 1)
-	field("Contact       ", g.Contact, personRows)
+	person("Contact       ", g.Contact)
 	field("From (UTC)    ", g.NotBefore.Format(time.RFC3339Nano)+" inclusive", 1)
 	field("Until (UTC)   ", g.NotAfter.Format(time.RFC3339Nano)+" exclusive", 1)
 	checkpointTime := ""
@@ -194,6 +203,20 @@ func letter(b bundle.Bundle, serverURL, verifyURL string) [][]letterLine {
 		section = append(section, textBlock(urlRows("Verify URL    ", verifyURL, 3))...)
 	}
 	return paginate(blocks, section)
+}
+
+// leading returns the first items, up to the one that takes their text past
+// limit characters. With the limit set to more than a field can show, the
+// field reads the same as with all items.
+func leading(items []string, limit int) []string {
+	size := 0
+	for i, item := range items {
+		size += utf8.RuneCountInString(item)
+		if size > limit {
+			return items[:i+1]
+		}
+	}
+	return items
 }
 
 func textBlock(rows []string) block {
@@ -349,6 +372,11 @@ func display(s string) []string {
 // Rows break at spaces where possible, else inside an unbroken string, never
 // inside a U+XXXX unit. Spaces are dropped only at a soft break.
 func wrapHang(prefix, text string, hang int) []string {
+	return wrap(prefix, text, hang, true)
+}
+
+// wrap is wrapHang. With atSpaces unset, each row is filled to its end.
+func wrap(prefix, text string, hang int, atSpaces bool) []string {
 	units := display(text)
 	var rows []string
 	lead := prefix
@@ -363,7 +391,7 @@ func wrapHang(prefix, text string, hang int) []string {
 			return append(rows, lead+strings.Join(units[start:end], ""))
 		}
 		next := end
-		if units[end] != " " {
+		if atSpaces && units[end] != " " {
 			for i := end - 1; i > start; i-- {
 				if units[i] == " " {
 					end, next = i, i

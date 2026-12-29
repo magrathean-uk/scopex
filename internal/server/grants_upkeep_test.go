@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -113,6 +115,107 @@ func TestSweepKeepsToTheRetention(t *testing.T) {
 	}
 }
 
+// auditAt writes audit records at these times and names each one after its time.
+func auditAt(t *testing.T, f *httpFixture, times ...time.Time) {
+	t.Helper()
+	for _, at := range times {
+		f.setClock(at)
+		if err := f.app.audit(t.Context(), f.app.state, actor{}, "test", at.Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// around returns times at, just before and just after a boundary, with none to
+// nine decimals.
+func around(boundary time.Time) []time.Time {
+	var times []time.Time
+	for _, d := range []time.Duration{-time.Second, -500 * time.Millisecond, -time.Microsecond, -1, 0,
+		1, time.Microsecond, 120 * time.Millisecond, 125 * time.Millisecond, 500 * time.Millisecond, time.Second} {
+		times = append(times, boundary.Add(d))
+	}
+	return times
+}
+
+func TestRetentionEndsAtTheExactTime(t *testing.T) {
+	midnight := time.Date(2026, 5, 4, 0, 0, 0, 0, time.UTC)
+	for _, fraction := range []time.Duration{0, 120 * time.Millisecond, 123456789} {
+		cutoff := midnight.Add(fraction)
+		t.Run(cutoff.Format(time.RFC3339Nano), func(t *testing.T) {
+			f := newServer(t, func(c *Config) { c.AuditRetentionDays = 30 }, Options{})
+			times := around(cutoff)
+			auditAt(t, f, times...)
+			f.setClock(cutoff.AddDate(0, 0, 30))
+			if err := f.app.sweep(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			for _, at := range times {
+				want := 1
+				if at.Before(cutoff) {
+					want = 0
+				}
+				name := at.Format(time.RFC3339Nano)
+				if got := f.count(`SELECT count(*) FROM server_audit WHERE resource=?`, name); got != want {
+					t.Errorf("%d records of %s are left, want %d", got, name, want)
+				}
+			}
+		})
+	}
+}
+
+// The export in docs/API.md, run once a day, has every record exactly once.
+func TestDocumentedExportCoversEachDayOnce(t *testing.T) {
+	document, err := os.ReadFile("../../docs/API.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, _ := strings.Cut(string(document), `sqlite3 -readonly -csv scopexd.sqlite "`)
+	query, _, found := strings.Cut(rest, `"`)
+	if !found || !strings.Contains(query, "'now'") {
+		t.Fatal("docs/API.md has no export of the audit trail")
+	}
+
+	f := newServer(t, nil, Options{})
+	first := time.Date(2026, 5, 4, 0, 0, 0, 0, time.UTC)
+	want := map[string]string{}
+	for day := range 3 {
+		times := around(first.AddDate(0, 0, day))
+		auditAt(t, f, times...)
+		for _, at := range times {
+			want[at.Format(time.RFC3339Nano)] = at.Format(time.DateOnly)
+		}
+	}
+	got := map[string]string{}
+	for day := range 4 { // The first day is the one before the first boundary.
+		exported := first.AddDate(0, 0, day-1).Format(time.DateOnly)
+		// Any time of the next day gives the same export.
+		now := first.AddDate(0, 0, day).Add(time.Duration(day) * 7 * time.Hour).Format(time.DateTime)
+		rows, err := f.app.state.QueryContext(t.Context(), `SELECT resource FROM (`+strings.ReplaceAll(query, "'now'", "'"+now+"'")+`)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				t.Fatal(err)
+			}
+			if other, twice := got[name]; twice {
+				t.Errorf("%s is in the exports of %s and %s", name, other, exported)
+			}
+			got[name] = exported
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, day := range want {
+		if got[name] != day {
+			t.Errorf("%s is in the export of %q, want %s", name, got[name], day)
+		}
+	}
+}
+
 func TestIdleTesterAccountsAreDeleted(t *testing.T) {
 	f := newServer(t, nil, Options{})
 	x := issueOne(t, f)
@@ -145,6 +248,87 @@ func TestIdleTesterAccountsAreDeleted(t *testing.T) {
 	}
 	if f.count(`SELECT count(*) FROM server_audit WHERE action='tester.expire' AND resource=?`, idle.TesterID) != 1 {
 		t.Fatal("the deletion left no audit record")
+	}
+}
+
+// What an account gets and loses again between two sweeps still starts its 90
+// days anew, though no sweep ever sees it.
+func TestActivityBetweenSweepsRestartsTheIdlePeriod(t *testing.T) {
+	f := newServer(t, nil, Options{})
+	// The identity provider keeps the real time, so the members act now and the
+	// accounts have been idle since a while ago.
+	now := time.Now().UTC()
+	start := now.Add(-60 * 24 * time.Hour)
+	endToken := func(tester testerHeader) {
+		t.Helper()
+		expect(t, f.tester(tester, http.MethodDelete, "/v1/tester/tokens/"+tester.ID, nil), http.StatusNoContent)
+	}
+	sweepAt := func(at time.Time) {
+		t.Helper()
+		f.setClock(at)
+		if err := f.app.sweep(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f.setClock(start)
+	untouched, _ := f.signup("untouched")
+	signedIn, signedInKey := f.signup("signs in")
+	drafted, _ := f.signup("gets a draft")
+	allowed, allowedKey := f.signup("is allowed")
+	active := []testerHeader{signedIn, drafted, allowed}
+	for _, tester := range append(active, untouched) {
+		endToken(tester)
+	}
+	sweepAt(start)
+	sweepAt(now.Add(-30 * time.Minute))
+	for _, tester := range append(active, untouched) {
+		if f.count(`SELECT count(*) FROM server_idle_testers WHERE tester=?`, tester.TesterID) != 1 {
+			t.Fatal("an account without a token is not idle")
+		}
+	}
+
+	f.setClock(now)
+	alice := f.login("alice")
+	f.addSigner(alice, generateSigner(t), "")
+	again := f.signUpWith("signs in", signedInKey)
+	if again.TesterID != signedIn.TesterID {
+		t.Fatal("the sign-in made another account")
+	}
+	endToken(again)
+	id, _ := f.orgDraft(alice, drafted)
+	expect(t, f.org(alice, http.MethodDelete, "/v1/org/drafts/"+id, nil), http.StatusNoContent)
+	fingerprint, err := testerFingerprint(allowedKey.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, f.org(alice, http.MethodPost, "/v1/org/testers", map[string][]byte{"fingerprint": fingerprint[:]}), http.StatusNoContent)
+	expect(t, f.org(alice, http.MethodDelete, "/v1/org/testers/"+encodeURL(fingerprint[:]), nil), http.StatusNoContent)
+
+	next := now.Add(30 * time.Minute)
+	for _, step := range []struct {
+		at                time.Time
+		untouched, active int
+	}{
+		{next, 1, 1},
+		{start.Add(idleTesterLife - time.Second), 1, 1},
+		{start.Add(idleTesterLife), 0, 1},
+		{now.Add(idleTesterLife), 0, 1},
+		{next.Add(idleTesterLife - time.Second), 0, 1},
+		{next.Add(idleTesterLife), 0, 0},
+	} {
+		sweepAt(step.at)
+		stored := func(tester testerHeader) int {
+			return f.count(`SELECT count(*) FROM server_testers WHERE id=?`, tester.TesterID)
+		}
+		if got := stored(untouched); got != step.untouched {
+			t.Errorf("%s after the start: %d untouched accounts, want %d", step.at.Sub(start), got, step.untouched)
+		}
+		for i, name := range []string{"token", "draft", "place on the allow-list"} {
+			if got := stored(active[i]); got != step.active {
+				t.Errorf("%s after the start: %d accounts that had a %s between sweeps, want %d", step.at.Sub(start), got, name, step.active)
+			}
+		}
 	}
 }
 

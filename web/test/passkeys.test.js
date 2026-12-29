@@ -45,7 +45,7 @@ const grantPath = "/v1/grants/" + id;
 const signPath = "/v1/org/drafts/" + id + "/sign";
 const revokePath = "/v1/org/grants/" + id + "/revoke";
 
-function open(change = {}) {
+function open(change = {}, browser) {
   return load("passkeys.html", {
     "GET /v1/session": [200, {org_id: "org", csrf_token: "csrf", idp_admin: true, minimum_signers: 2}],
     "GET /v1/org/keys": [200, [passkey]],
@@ -58,7 +58,7 @@ function open(change = {}) {
     ["POST " + revokePath + "/options"]: options({revoked_at: revokedAt, challenge: revocationChallenge(grantText())}),
     ["POST " + revokePath]: [200, {}],
     ...change
-  }, credential);
+  }, credential, browser);
 }
 
 async function review(change) {
@@ -306,4 +306,136 @@ test("signer policy", async (t) => {
     assert.ok(page.element("policy-actions").hidden);
     assert.deepEqual(page.lines("policy"), ["Each grant needs two signers."]);
   });
+});
+
+// Holds back the first answer of a route until release() is called.
+function delayFirst(answer) {
+  let release;
+  let calls = 0;
+  const first = new Promise((resolve) => { release = async (value) => {
+    resolve(value);
+    for (let turn = 0; turn < 20; turn++) await new Promise((next) => setImmediate(next));
+  }; });
+  return {route: () => calls++ === 0 ? first : answer(), release};
+}
+
+test("raising the policy renews the signer counts, and a late first answer does not undo it", async (t) => {
+  let required = 1;
+  const listed = (signers) => [200, {drafts: [{grant_id: id, not_after: "2026-12-12T12:00:00Z", minimum_signers: signers}], next_cursor: 1, has_more: false}];
+  const server = {
+    "GET /v1/org/drafts": () => listed(required),
+    "GET /v1/org/policy": () => [200, {minimum_signers: required, pending: null, last_change: null}],
+    ["GET " + grantPath + "/state"]: () => [200, {...pending, minimum_signers: required}],
+    "PUT /v1/org/policy": () => { required = 2; return [204, ""]; }
+  };
+  const showsTwo = (page) => {
+    assert.deepEqual(page.lines("policy"), ["Each grant needs two signers."]);
+    assert.equal(page.lines("drafts").length, 1);
+    assert.match(page.lines("drafts")[0], /needs 2 signatures$/);
+    assert.equal(page.text("drafts-status"), "");
+    assert.match(page.text("grant-state"), /0 of 2 received/);
+  };
+  await t.test("all answers in order", async () => {
+    required = 1;
+    const page = await review(server);
+    assert.match(page.lines("drafts")[0], /needs one signature$/);
+    assert.match(page.text("grant-state"), /0 of 1 received/);
+    await page.click("policy-two");
+    showsTwo(page);
+    assert.equal(page.text("policy-status"), "Saved.");
+  });
+  for (const [name, late] of [["an old list", listed(1)], ["a lost connection", new Error("offline")]]) {
+    await t.test("the first list is answered last, with " + name, async () => {
+      required = 1;
+      const drafts = delayFirst(() => listed(required));
+      const page = await review({...server, "GET /v1/org/drafts": drafts.route});
+      await page.click("policy-two");
+      showsTwo(page);
+      // A real browser may hold the second list back until the first is answered.
+      assert.deepEqual(page.calls.filter((call) => call.path.startsWith("/v1/org/drafts")).map((call) => call.cache), ["no-store", "no-store"]);
+      await drafts.release(late);
+      showsTwo(page);
+    });
+  }
+  await t.test("the answer to the change is lost", async () => {
+    required = 1;
+    const page = await review({...server, "PUT /v1/org/policy": () => { required = 2; return new Error("offline"); }});
+    await page.click("policy-two");
+    showsTwo(page);
+    assert.match(page.text("policy-status"), /^The result is unknown/);
+  });
+  await t.test("an issued grant keeps its state and its bundle link", async () => {
+    required = 1;
+    const page = await review({...server, ["GET " + grantPath + "/state"]: [200, {status: "issued"}]});
+    page.routes["GET " + grantPath + "/state"] = new Error("offline");
+    await page.click("policy-two");
+    assert.match(page.text("grant-state"), /^State: issued/);
+    assert.equal(page.element("bundle-box").hidden, false);
+    assert.ok(page.element("sign").disabled);
+  });
+  await t.test("an overtaken list asks for no further page", async () => {
+    required = 1;
+    const drafts = delayFirst(() => listed(required));
+    const page = await open({...server, "GET /v1/org/drafts": drafts.route});
+    await page.click("policy-two");
+    await drafts.release([200, {drafts: [], next_cursor: 1, has_more: true}]);
+    assert.equal(page.calls.filter((call) => call.path.startsWith("/v1/org/drafts")).length, 2);
+  });
+  await t.test("a browser without passkeys does not ask for drafts", async () => {
+    required = 1;
+    const page = await open(server, {window: {crypto: globalThis.crypto}});
+    await page.click("policy-two");
+    assert.deepEqual(page.lines("policy"), ["Each grant needs two signers."]);
+    assert.equal(page.calls.filter((call) => call.path.startsWith("/v1/org/drafts")).length, 0);
+  });
+});
+
+test("a late first list of passkeys does not hide a new passkey", async (t) => {
+  const added = {...passkey, key_id: "key-two"};
+  for (const [name, late] of [["an old list", [200, []]], ["a lost connection", new Error("offline")]]) {
+    await t.test(name, async () => {
+      const keys = delayFirst(() => [200, [added]]);
+      const page = await open({
+        "GET /v1/org/keys": keys.route,
+        "POST /v1/org/keys/webauthn/options": options({user_handle: base64("user"), user_name: "name"}),
+        "POST /v1/org/keys/webauthn": [201, added]
+      });
+      await page.click("register");
+      assert.equal(page.element("key").value, "key-two");
+      await keys.release(late);
+      assert.equal(page.element("key").value, "key-two");
+      assert.equal(page.element("key").disabled, false);
+      assert.match(page.text("register-status"), /^Passkey registered/);
+      assert.equal(page.text("review-status"), "");
+    });
+  }
+});
+
+test("a late failure to load the passkeys leaves newer messages in place", async () => {
+  const keys = delayFirst(() => [200, [passkey]]);
+  const page = await review({
+    "GET /v1/org/keys": keys.route,
+    "POST /v1/org/keys/webauthn/options": [403, {error: "recent_sign_in_required"}]
+  });
+  await page.click("register");
+  await keys.release(new Error("offline"));
+  assert.match(page.text("register-status"), /sign-in is too old/);
+  assert.equal(page.text("review-status"), "Review the exact grant below before signing.");
+  assert.match(page.text("sign-status"), /^Could not load your passkeys/);
+  assert.ok(page.element("sign").disabled);
+});
+
+test("an answer that arrives after the sign-out shows nothing", async () => {
+  const keys = delayFirst(() => [200, []]);
+  const drafts = delayFirst(() => [200, []]);
+  const policy = delayFirst(() => [200, {}]);
+  const page = await open({
+    "GET /v1/org/keys": keys.route, "GET /v1/org/drafts": drafts.route, "GET /v1/org/policy": policy.route,
+    "POST /v1/logout": [204, ""]
+  });
+  await page.click("sign-out");
+  await keys.release([200, [passkey]]);
+  await drafts.release([200, {drafts: [{grant_id: id, not_after: "2026-12-12T12:00:00Z", minimum_signers: 2}], next_cursor: 1, has_more: false}]);
+  await policy.release([200, {minimum_signers: 2, pending: null, last_change: null}]);
+  for (const list of ["key", "drafts", "policy"]) assert.deepEqual(page.lines(list), [], list);
 });

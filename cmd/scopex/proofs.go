@@ -216,7 +216,7 @@ func (c *command) testerProve(_ context.Context, args []string) (int, error) {
 	noncePath := f.String("nonce", "", "The verifier's nonce `file`, as scopexd serves it at /v1/verify/nonce. Required.")
 	audience := f.String("audience", "", "Public `origin` of the server that will check the proof, such as https://scopex.example.test. Type it yourself, never copy it from the server's answer. Required.")
 	grantPath := f.String("grant", "", descGrantFile)
-	target := f.String("target", "", "Concrete `target`, spelled exactly as in the verification request. Required.")
+	target := f.String("target", "", "Concrete `target`, spelled exactly as in the verification request. scopexd accepts at most 4,096 bytes. Required.")
 	out := f.String("out", "", newFile("tester proof")+" Required.")
 	if err := c.parse(f, args); err != nil {
 		return 2, err

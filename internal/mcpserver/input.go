@@ -132,6 +132,9 @@ func (s *Service) source(ctx context.Context, in input) ([]byte, verify.Reason) 
 		ctx, cancel := context.WithTimeout(ctx, remote.RequestTimeout)
 		defer cancel()
 		attachment, err := pdfcarrier.Extract(ctx, wire)
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return nil, sourceUnavailable // This says nothing about the file.
+		}
 		if err != nil {
 			return nil, carrierInvalid
 		}

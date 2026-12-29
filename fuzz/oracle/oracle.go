@@ -161,7 +161,10 @@ func Check(wire []byte) error {
 		return err
 	}
 	for i, target := range Targets {
-		got := verify.Verify(ctx, b, target, FixtureTime, policy, nil).Status
+		got := v.Status // v is the verdict for the first target
+		if i > 0 {
+			got = verify.Verify(ctx, b, target, FixtureTime, policy, nil).Status
+		}
 		if got == k.statuses[i] {
 			continue
 		}

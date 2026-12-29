@@ -1,6 +1,6 @@
 "use strict";
 
-// Uses the helpers of ceremony.js, which the page loads first.
+// Uses the helpers of shared.js, which the page loads first.
 Object.assign(advice, {
   invalid_request: "The server could not read the file or the target. Check that the file is an unchanged Scopex letter or bundle and that the target is one host name, IP address or URL.",
   invalid_json: "The server could not read this bundle file. Ask for it again.",

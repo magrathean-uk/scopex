@@ -195,6 +195,20 @@ func passkeyStorage(backupEligible sql.NullBool) string {
 	return "device-bound"
 }
 
+// keysQuery selects the caller's own keys or all keys of the organisation. For
+// the caller's own it names the index, because SQLite otherwise prefers the
+// primary key, which saves a sort but reads every key of the organisation.
+func keysQuery(a actor, all bool) (string, []any) {
+	index, owner, args := "", "", []any{a.org}
+	if !all {
+		index, owner, args = "INDEXED BY server_keys_by_principal", "AND k.principal=?", append(args, a.principal)
+	}
+	return `SELECT k.id,k.principal,k.credential,f.backup_eligible,COALESCE(m.label,'')
+		FROM server_keys AS k ` + index + ` LEFT JOIN server_passkey_flags AS f ON f.org=k.org AND f.id=k.id
+		LEFT JOIN server_members AS m ON m.org=k.org AND m.principal=k.principal
+		WHERE k.org=? ` + owner + ` ORDER BY k.id`, args
+}
+
 // listKeys lists the caller's own keys, or for an administrator who asks for it
 // all keys of the organisation with the account that holds each. The credential
 // ID of a passkey stays with its owner.
@@ -210,10 +224,8 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request, a actor) {
 		return
 	}
 	ctx := r.Context()
-	rows, err := s.state.QueryContext(ctx, `SELECT k.id,k.principal,k.credential,f.backup_eligible,COALESCE(m.label,'')
-		FROM server_keys AS k LEFT JOIN server_passkey_flags AS f ON f.org=k.org AND f.id=k.id
-		LEFT JOIN server_members AS m ON m.org=k.org AND m.principal=k.principal
-		WHERE k.org=? AND (? OR k.principal=?) ORDER BY k.id`, a.org, all, a.principal)
+	statement, args := keysQuery(a, all)
+	rows, err := s.state.QueryContext(ctx, statement, args...)
 	if err != nil {
 		failed(w, r, err)
 		return

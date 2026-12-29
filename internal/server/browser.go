@@ -8,21 +8,28 @@ import (
 
 func (s *Server) browserRoutes() {
 	for route, name := range map[string]string{
-		"/login": "login.html", "/login/complete": "complete.html",
+		"/shared.js": "shared.js",
+		"/login":     "login.html", "/login.js": "login.js", "/login/complete": "complete.html",
 		"/passkeys": "passkeys.html", "/passkeys.css": "passkeys.css",
 		"/ceremony.js":    "ceremony.js",
 		"/login/register": "register.html", "/register.js": "register.js",
 		"/verify": "verify.html", "/verify.js": "verify.js",
 	} {
+		data, err := web.Assets.ReadFile(name)
+		if name == "ceremony.js" && err == nil {
+			// The passkeys page needs one script request even when the server is busy.
+			var helpers []byte
+			helpers, err = web.Assets.ReadFile("shared.js")
+			data = append(append(helpers, '\n'), data...)
+		}
 		s.mux.HandleFunc("GET "+route, func(w http.ResponseWriter, r *http.Request) {
-			data, err := web.Assets.ReadFile(name)
 			if err != nil {
 				failed(w, r, err)
 				return
 			}
 			contentType := "text/html; charset=utf-8"
 			switch name {
-			case "ceremony.js", "register.js", "verify.js":
+			case "shared.js", "login.js", "ceremony.js", "register.js", "verify.js":
 				contentType = "text/javascript; charset=utf-8"
 			case "passkeys.css":
 				contentType = "text/css; charset=utf-8"

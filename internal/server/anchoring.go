@@ -120,12 +120,7 @@ func (a *anchoring) wake() {
 // writes do not wake the cosigner, which would then never rest.
 func (s *Server) startAnchoring(ctx context.Context, log store.Store) {
 	a := s.anchoring
-	log = watchedStore{log, func(err error) {
-		s.storage.note(err)
-		if err == nil {
-			a.stamped.forget()
-		}
-	}}
+	log = watchedStore{log, s.storage.note}
 	if a.witnesses != nil {
 		if limit := witnessWait; limit > 0 {
 			s.witnessesPending.Store(true)
@@ -142,8 +137,15 @@ func (s *Server) startAnchoring(ctx context.Context, log store.Store) {
 				s.logger.Warn("checkpoint anchoring failed", "class", anchoringFailure(err), "error", err.Error())
 			}
 		}
+		// Only the anchorer changes timestamp proofs. A cosignature leaves them as they
+		// are, so it does not make the next request look for the newest one again.
+		stamping := watchedStore{log, func(err error) {
+			if err == nil {
+				a.stamped.forget()
+			}
+		}}
 		s.background.Go(func() {
-			if err := anchor.RunAnchorer(ctx, log, anchor.WallClock{}, config); err != nil && !errors.Is(err, context.Canceled) {
+			if err := anchor.RunAnchorer(ctx, stamping, anchor.WallClock{}, config); err != nil && !errors.Is(err, context.Canceled) {
 				s.logger.Error("anchorer stopped", "error", err.Error())
 			}
 		})
@@ -234,15 +236,22 @@ func (s *Server) cosignRound(ctx context.Context, log store.Store, round *cosign
 	if ctx.Err() != nil {
 		return nil
 	}
+	quorumMet := !errors.Is(err, anchor.ErrWitnessQuorum)
+	var unsaved *anchor.SaveError
+	if errors.As(err, &unsaved) {
+		s.logger.Warn("witness cosignatures not saved", "size", cp.Head.Size, "quorum_met", quorumMet, "error", unsaved.Err.Error())
+	}
 	if err != nil && len(result.Failures) == 0 {
-		s.logger.Warn("witness cosigning incomplete", "size", cp.Head.Size, "error", err.Error())
+		if unsaved == nil {
+			s.logger.Warn("witness cosigning incomplete", "size", cp.Head.Size, "error", err.Error())
+		}
 		return nil
 	}
 	failed := make(map[int]bool)
 	for _, failure := range result.Failures {
 		failed[failure.Witness] = true
 		s.logger.Warn("witness did not cosign", "witness", failure.Witness, "size", cp.Head.Size,
-			"quorum_met", err == nil, "error", failure.Err.Error())
+			"quorum_met", quorumMet, "error", failure.Err.Error())
 	}
 	if err := s.compareWithWitnesses(ctx, log, round, result.Failures); err != nil {
 		return err

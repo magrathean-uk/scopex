@@ -54,6 +54,21 @@ func TestBrowserPagesMatchSecurityPolicy(t *testing.T) {
 	if !strings.Contains(string(expect(t, page, http.StatusOK)), `href="/passkeys.css"`) {
 		t.Error("/passkeys does not link its style sheet")
 	}
+	if scripts := scriptTag.FindAllStringSubmatch(page.Body.String(), -1); len(scripts) != 1 || !strings.Contains(scripts[0][1], `src="/ceremony.js"`) {
+		t.Fatalf("/passkeys must load its application in one script: %v", scripts)
+	}
+	readAsset := func(name string) string {
+		t.Helper()
+		data, err := web.Assets.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	app := expect(t, f.call(http.MethodGet, "/ceremony.js", nil, nil, nil), http.StatusOK)
+	if string(app) != readAsset("shared.js")+"\n"+readAsset("ceremony.js") {
+		t.Error("passkeys script must include the shared helpers before the application")
+	}
 	policy := strings.Split(page.Header().Get("Content-Security-Policy"), "; ")
 	for _, directive := range []string{"default-src 'none'", "script-src 'self'", "style-src 'self'"} {
 		if !slices.Contains(policy, directive) {
@@ -90,7 +105,7 @@ func TestVerifyPageKnowsTheVerdict(t *testing.T) {
 			t.Errorf("the page has no words for status %s", status)
 		}
 	}
-	shared, err := web.Assets.ReadFile("ceremony.js")
+	shared, err := web.Assets.ReadFile("shared.js")
 	if err != nil {
 		t.Fatal(err)
 	}

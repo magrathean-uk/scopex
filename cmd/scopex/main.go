@@ -2,6 +2,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -56,31 +57,50 @@ func main() {
 	os.Exit(c.run(ctx, os.Args[1:]))
 }
 
-type handler func(context.Context, []string) (int, error)
+type handler func(*command, context.Context, []string) (int, error)
 
-// extraCommands lets other files in this package add subcommands from an init
-// function without editing the table in commands. A name is "noun verb" or a
-// single word.
-var extraCommands = map[string]func(*command) handler{}
+var commands map[string]handler
 
-func (c *command) commands() map[string]handler {
-	table := map[string]handler{
-		"keygen signer": c.keygen("signer"), "keygen tester": c.keygen("tester"),
-		"keygen log": c.keygen("log"), "org add": c.orgAdd,
-		"key add": c.keyAdd, "key revoke": c.keyRevoke,
-		"key fingerprint": c.keyFingerprint, "key prove": c.keyProve,
-		"grant new": c.grantNew, "grant show": c.grantShow, "grant sign": c.grantSign,
-		"grant issue": c.grantIssue, "grant revoke": c.grantRevoke,
-		"grant sign-revocation": c.grantSignRevocation,
-		"tester signup-request": c.testerSignUp, "tester prove": c.testerProve,
-		"bundle verify": c.bundleVerify, "log checkpoint": c.logCheckpoint,
-		"log prove": c.logProve, "log verify-consistency": c.logVerifyConsistency,
-		"log verify-inclusion": c.logVerifyInclusion, "log audit": c.logAudit,
+// The demo runs other commands, so assigning the table in its declaration
+// would create an initialisation cycle.
+func init() {
+	commands = map[string]handler{
+		"anchor timestamp":       (*command).anchorTimestamp,
+		"anchor verify":          (*command).anchorVerify,
+		"anchor witness":         (*command).anchorWitness,
+		"bundle verify":          (*command).bundleVerify,
+		"demo":                   (*command).demo,
+		"grant issue":            (*command).grantIssue,
+		"grant new":              (*command).grantNew,
+		"grant revoke":           (*command).grantRevoke,
+		"grant show":             (*command).grantShow,
+		"grant sign":             (*command).grantSign,
+		"grant sign-revocation":  (*command).grantSignRevocation,
+		"key add":                (*command).keyAdd,
+		"key fingerprint":        (*command).keyFingerprint,
+		"key prove":              (*command).keyProve,
+		"key revoke":             (*command).keyRevoke,
+		"keygen log":             keygen("log"),
+		"keygen signer":          keygen("signer"),
+		"keygen tester":          keygen("tester"),
+		"log audit":              (*command).logAudit,
+		"log checkpoint":         (*command).logCheckpoint,
+		"log prove":              (*command).logProve,
+		"log verify-consistency": (*command).logVerifyConsistency,
+		"log verify-inclusion":   (*command).logVerifyInclusion,
+		"monitor follow":         (*command).monitorFollow,
+		"org add":                (*command).orgAdd,
+		"pdf build":              (*command).pdfBuild,
+		"pdf extract":            (*command).pdfExtract,
+		"pdf verify":             (*command).pdfVerify,
+		"tester draft":           (*command).testerDraft,
+		"tester join":            (*command).testerJoin,
+		"tester letter":          (*command).testerLetter,
+		"tester prove":           (*command).testerProve,
+		"tester signup":          (*command).testerSignupOnline,
+		"tester signup-request":  (*command).testerSignUp,
+		"tester status":          (*command).testerStatus,
 	}
-	for name, build := range extraCommands {
-		table[name] = build(c)
-	}
-	return table
 }
 
 func (c *command) run(ctx context.Context, args []string) int {
@@ -92,10 +112,9 @@ func (c *command) run(ctx context.Context, args []string) int {
 			parsed = append(parsed, arg)
 		}
 	}
-	commands := c.commands()
 	for words := min(len(parsed), 2); words > 0; words-- {
 		if run := commands[strings.Join(parsed[:words], " ")]; run != nil {
-			code, err := run(ctx, parsed[words:])
+			code, err := run(c, ctx, parsed[words:])
 			if errors.Is(err, flag.ErrHelp) {
 				return 0
 			}
@@ -247,6 +266,35 @@ func checkOutput(f *flag.FlagSet, name, path string, private bool) error {
 		}
 	}
 	return nil
+}
+
+// sameOutput says whether two unused paths that passed checkOutput name one
+// file. The folders can be links to each other, and only the file system knows
+// whether two spellings, such as Proof and proof, are one name. So it is asked
+// in an empty folder beside them. The paths are never cleaned, because that
+// drops a ".." together with the link before it and so names another folder.
+func sameOutput(a, b string) (bool, error) {
+	dirA, nameA := filepath.Split(a)
+	dirB, nameB := filepath.Split(b)
+	dirA, dirB = cmp.Or(dirA, "."), cmp.Or(dirB, ".")
+	folderA, errA := os.Stat(dirA)
+	folderB, errB := os.Stat(dirB)
+	if err := errors.Join(errA, errB); err != nil {
+		return false, errors.New("could not compare the output paths")
+	}
+	if !os.SameFile(folderA, folderB) {
+		return false, nil
+	}
+	probe, err := os.MkdirTemp(dirA, ".scopex-*")
+	if err != nil {
+		return false, fmt.Errorf("could not compare the output paths: %w", cause(err))
+	}
+	defer os.RemoveAll(probe)
+	probe += string(filepath.Separator)
+	if err := os.WriteFile(probe+nameA, nil, 0o600); err != nil {
+		return false, fmt.Errorf("could not compare the output paths: %w", cause(err))
+	}
+	return !available(probe + nameB), nil
 }
 
 // writeFile publishes a complete file atomically, preserving an existing file.

@@ -19,9 +19,9 @@ import (
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
-// statusServer answers revocation queries from the log of the workspace, as
+// statusHandler answers revocation queries from the log of the workspace, as
 // scopexd does.
-func statusServer(w workspace) *httptest.Server {
+func statusHandler(w workspace) http.Handler {
 	w.t.Helper()
 	key, err := os.ReadFile(w.path("log.key"))
 	if err != nil {
@@ -62,19 +62,19 @@ func statusServer(w workspace) *httptest.Server {
 		rw.Header().Set("Content-Type", "application/json")
 		rw.Write(body)
 	})
-	server := httptest.NewServer(mux)
-	w.t.Cleanup(server.Close)
-	return server
+	return mux
 }
 
 func TestVerifyAsksTheServer(t *testing.T) {
 	w := newWorkspace(t)
-	server := statusServer(w)
+	letter := w.letter()
+	server := httptest.NewServer(statusHandler(w))
+	defer server.Close()
 	check := func(want int, result string, extra ...string) string {
 		t.Helper()
 		var stderr string
 		for _, input := range [][]string{
-			{"bundle", "verify", "-bundle", w.path("bundle.json")}, {"pdf", "verify", w.path("letter.pdf")},
+			{"bundle", "verify", "-bundle", w.path("bundle.json")}, {"pdf", "verify", letter},
 		} {
 			args := append(input, "-target", testTarget, "-log-public-key", w.path("log.pub"))
 			out, errOut := w.run(want, append(args, extra...)...)
@@ -120,12 +120,13 @@ func TestVerifyAsksTheServer(t *testing.T) {
 // older than the record beside it, because a revocation may be missing there.
 func TestVerifyRefusesAnOlderDatabase(t *testing.T) {
 	w := newWorkspace(t)
+	letter := w.letter()
 	db := w.path("log.sqlite")
 	old := w.read("log.sqlite")
 	check := func(want int, result string) (stderr string) {
 		t.Helper()
 		for _, input := range [][]string{
-			{"bundle", "verify", "-bundle", w.path("bundle.json")}, {"pdf", "verify", w.path("letter.pdf")},
+			{"bundle", "verify", "-bundle", w.path("bundle.json")}, {"pdf", "verify", letter},
 		} {
 			out, errOut := w.run(want, append(input, "-target", testTarget, "-log-public-key", w.path("log.pub"),
 				"-db", db, "-log-key", w.path("log.key"))...)

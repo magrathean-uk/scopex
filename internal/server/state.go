@@ -24,8 +24,8 @@ const (
 	sweepInterval       = time.Minute
 	maintenanceInterval = time.Hour
 	auditBatch          = 1000
-	// idleTesterLife is how long an account stays without a draft, an allow-list
-	// entry and a live token.
+	// idleTesterLife is how long an account stays that has no draft, no allow-list
+	// entry and no live token in all that time.
 	idleTesterLife      = 90 * 24 * time.Hour
 	tokenChangesPerDay  = 50
 	dailyWindow         = 24 * time.Hour
@@ -340,7 +340,7 @@ func (s *Server) sweep(ctx context.Context) error {
 	if s.cfg.AuditRetentionDays == 0 {
 		return nil
 	}
-	cutoff := s.now().AddDate(0, 0, -s.cfg.AuditRetentionDays).Format(time.RFC3339)
+	cutoff := s.now().AddDate(0, 0, -s.cfg.AuditRetentionDays)
 	for {
 		more, err := s.sweepAudit(ctx, cutoff)
 		if err != nil || !more {
@@ -365,11 +365,13 @@ func (s *Server) sweepAccounts(ctx context.Context) error {
 
 // sweepAudit deletes one batch from the old end of the audit trail, so that a
 // revocation never waits for all of them, and reports whether there may be more.
-func (s *Server) sweepAudit(ctx context.Context, cutoff string) (bool, error) {
+// Stored times have zero to nine decimals. Without the final Z they sort by time as
+// text; with it they do not, because a point and a digit both sort before a Z.
+func (s *Server) sweepAudit(ctx context.Context, cutoff time.Time) (bool, error) {
 	s.writes.Lock()
 	defer s.writes.Unlock()
-	result, err := s.state.ExecContext(ctx, `DELETE FROM server_audit WHERE at<? AND seq IN
-		(SELECT seq FROM server_audit ORDER BY seq LIMIT ?)`, cutoff, auditBatch)
+	result, err := s.state.ExecContext(ctx, `DELETE FROM server_audit WHERE rtrim(at,'Z')<? AND seq IN
+		(SELECT seq FROM server_audit ORDER BY seq LIMIT ?)`, strings.TrimSuffix(cutoff.Format(time.RFC3339Nano), "Z"), auditBatch)
 	if err != nil {
 		return false, err
 	}
@@ -385,8 +387,17 @@ const idleTesters = `SELECT t.id FROM server_testers AS t
 	AND NOT EXISTS (SELECT 1 FROM server_tokens AS k WHERE k.tester=t.id AND k.expires>?)
 	AND (t.fingerprint IS NULL OR t.fingerprint NOT IN (SELECT fingerprint FROM server_tester_allows))`
 
-// sweepTesters deletes accounts that were idle for 90 days, with the names in
-// them. The holder of the key can sign up again and then gets a new account.
+// endIdleTime forgets since when the accounts that the query selects are idle.
+// Whatever gives an account a draft, an allow-list entry or a token calls it in
+// the same transaction, because that can be gone again before the next sweep
+// looks. The sweep that finds the account idle again starts a new period.
+func endIdleTime(ctx context.Context, tx *sql.Tx, ids string, args ...any) error {
+	_, err := tx.ExecContext(ctx, `DELETE FROM server_idle_testers WHERE tester IN (`+ids+`)`, args...)
+	return err
+}
+
+// sweepTesters deletes accounts that were idle for 90 days without a break, with
+// the names in them. The holder of the key can sign up again and then gets a new account.
 func (s *Server) sweepTesters(ctx context.Context, tx *sql.Tx) error {
 	now := s.now()
 	today := now.Unix() / int64(dailyWindow/time.Second)

@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -169,6 +170,80 @@ func TestMonitorReadsLeafRanges(t *testing.T) {
 				t.Fatalf("%d events for %d leaves", len(got), size)
 			}
 		})
+	}
+}
+
+// Cancelling between two leaves of one range ends the check there. The next one
+// goes on behind the last delivered leaf and ends like one that never stopped.
+func TestMonitorStopsWithinLeafRange(t *testing.T) {
+	const size, stop = 20, 10
+	private, public := logKeys(t)
+	log := &memLog{}
+	publish(t, log, private, baseTime, registerMany("org", size))
+	for _, limit := range []int{7, 256} { // Stops in the second of three ranges, or in the only one.
+		for _, reopen := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d, reopen %t", limit, reopen), func(t *testing.T) {
+				requests := 0
+				ranges := leafRanges(log, limit, nil)
+				server := serve(t, log, public, func(w http.ResponseWriter, r *http.Request) bool {
+					requests++
+					return ranges(w, r)
+				})
+				config := func() Config {
+					return Config{LogPublicKey: public, Domains: []string{"example.test"}, Server: server,
+						StatePath: filepath.Join(t.TempDir(), "state.json")}
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var got []int64
+				asked := 0
+				emit := func(_ context.Context, event Event) error {
+					got = append(got, event.Index)
+					if len(got) == stop {
+						asked = requests
+						cancel()
+					}
+					return nil
+				}
+				cfg := config()
+				m := openMonitor(t, cfg, emit)
+				if err := m.Poll(ctx); !errors.Is(err, context.Canceled) {
+					t.Fatalf("got %v", err)
+				}
+				if len(got) != stop || requests != asked {
+					t.Fatalf("delivered %d leaves, want %d; %d requests after the cancellation", len(got), stop, requests-asked)
+				}
+				if m.state.Cursor != stop || m.persisted.Cursor != stop || m.lastPass != nil {
+					t.Fatalf("cursor %d, saved %d, last pass %v", m.state.Cursor, m.persisted.Cursor, m.lastPass)
+				}
+				if reopen {
+					closeMonitor(t, m)
+					m = openMonitor(t, cfg, emit)
+				}
+				if err := m.Poll(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+
+				var want []int64
+				whole := config()
+				if err := openMonitor(t, whole, func(_ context.Context, event Event) error {
+					want = append(want, event.Index)
+					return nil
+				}).Poll(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if len(want) != size || !slices.Equal(got, want) {
+					t.Fatalf("delivered %v, without a stop %v", got, want)
+				}
+				resumed, err := os.ReadFile(cfg.StatePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if uninterrupted, err := os.ReadFile(whole.StatePath); err != nil || !bytes.Equal(resumed, uninterrupted) {
+					t.Fatalf("state %s, without a stop %s, %v", resumed, uninterrupted, err)
+				}
+			})
+		}
 	}
 }
 
@@ -725,6 +800,68 @@ func TestMonitorNamesFirstCoveringCheckpoint(t *testing.T) {
 	}
 	if got.Index != 1 || !got.Entry.AddedAt.Equal(baseTime) || got.CoveredBy.Size != 2 || !got.CoveredBy.Time.Equal(at) {
 		t.Fatalf("wrong times: %+v", got)
+	}
+}
+
+// A selector without a registration keeps earlier heads only if a later leaf can
+// make the monitor read the earlier leaves again.
+func TestMonitorKeepsOnlyHeadsItCanNeed(t *testing.T) {
+	const checks = 40
+	for _, tc := range []struct {
+		name    string
+		orgID   string
+		domains []string
+		kept    int
+		covered []int64 // The covering size of each delivered event.
+	}{
+		{"domain", "", []string{"alpha.test"}, 1, []int64{checks + 1}},
+		{"organisation and domain", "alpha", []string{"alpha.test"}, 1, nil},
+		{"organisation", "alpha", nil, checks, []int64{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			private, public := logKeys(t)
+			log := &memLog{}
+			var events []Event
+			m := openMonitor(t, Config{LogPublicKey: public, OrgID: tc.orgID, Domains: tc.domains, Server: serve(t, log, public, nil),
+				StatePath: filepath.Join(t.TempDir(), "state.json")}, func(_ context.Context, event Event) error {
+				events = append(events, event)
+				return nil
+			})
+			poll := func(at time.Time, change func(store.Writer) error) {
+				t.Helper()
+				publish(t, log, private, at, change)
+				if err := m.Poll(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			peak := 0
+			for i := range checks {
+				// Leaf 0 relates only to the domain that "alpha" registers last.
+				name := fmt.Sprintf("other%d.test", i)
+				if i == 0 && tc.domains == nil {
+					name = "www.alpha.test"
+				}
+				poll(baseTime.Add(time.Duration(i)*time.Minute), registerDomains(fmt.Sprintf("other%d", i), name))
+				peak = max(peak, len(m.seen))
+			}
+			if peak != tc.kept || m.Found() || len(events) != 0 {
+				t.Fatalf("kept %d heads, want %d; events %+v", peak, tc.kept, events)
+			}
+			poll(baseTime.Add(checks*time.Minute), registerDomains("alpha", "alpha.test"))
+			if !m.Found() || len(m.seen) != 1 {
+				t.Fatalf("found %t, %d heads", m.Found(), len(m.seen))
+			}
+			var covered []int64
+			for _, event := range events {
+				covered = append(covered, event.CoveredBy.Size)
+				if want := baseTime.Add(time.Duration(event.CoveredBy.Size-1) * time.Minute); !event.CoveredBy.Time.Equal(want) {
+					t.Errorf("leaf %d is covered at %s, want %s", event.Index, event.CoveredBy.Time, want)
+				}
+			}
+			if !slices.Equal(covered, tc.covered) {
+				t.Fatalf("events are covered by %v, want %v", covered, tc.covered)
+			}
+		})
 	}
 }
 

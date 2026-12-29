@@ -39,7 +39,7 @@ Constraint flags and activities are fixed lists. An action that falls under two 
 
 Constraint flags are `no-dos`, `no-data-exfil`, `business-hours-only`. The daily business-hours window applies every local calendar day. A caller checks the requested operation against the signed activities and non-time constraints. The verifier checks a requested activity against the signed list and `dos` against `no-dos`. It never checks `no-data-exfil`, which the caller must respect itself.
 
-Time zone names are those of the IANA database in their exact letter case. Every build carries its own copy of the rules, currently release 2026c, and never uses the files of the machine. A build that does not have the zone of a signed grant answers `unverifiable` with `timezone_unknown`.
+Time zone names are those of the IANA database in their exact letter case. The CLI, server and MCP binaries carry IANA release 2026c and never use the machine's time zone files. The checkpoint witness does not interpret grants. A build that does not have the zone of a signed grant answers `unverifiable` with `timezone_unknown`.
 
 A target contains a `type`, the fields from the table and a `basis` of `org-domain` or `asserted`. Exclusions use the same selector without a basis.
 
@@ -97,7 +97,7 @@ A tester proves possession of the key in the grant with an Ed25519 signature ove
 {"audience":"https://scopex.example.test","grant_digest":"<base64>","nonce":"<base64 of 32 bytes>","target":"https://ok.example.test/api"}
 ```
 
-`audience` is the public origin of the verifier, or `local` when one process makes and checks the proof. `target` is the exact query string that the verifier was asked about. Each side builds the message from its own values and never takes the audience from the other side. The verifier generates, keeps and consumes each nonce.
+`audience` is the public origin of the verifier, or `local` when one process makes and checks the proof. `target` is the exact query string that the verifier was asked about. scopexd refuses a request whose `target` has more than 4,096 bytes. Each side builds the message from its own values and never takes the audience from the other side. The verifier generates, keeps and consumes each nonce.
 
 ## Verdict reference
 
@@ -117,7 +117,7 @@ Code inside this module compares `v` with `verify.VerdictVersion`, never a liter
 
 | Status | Meaning |
 |---|---|
-| `valid` | Every check that the policy asks for passed, and a verified revocation status is among them. The only status that authorises on its own. |
+| `valid` | Every check that the policy asks for passed, and a verified revocation status is among them. It covers only the activity in `activity`, and without that member no activity at all. The status alone does not authorise testing, see below. |
 | `valid-with-warnings` | A signed, in-date grant with a named weakness, for example that nobody was asked about a revocation. |
 | `invalid` | The bundle, a signature, a log proof or a signer fails, or the caller's signer policy is not met. |
 | `expired` | The grant's window has ended. |
@@ -129,7 +129,7 @@ Code inside this module compares `v` with `verify.VerdictVersion`, never a liter
 | `tester-unbound` | The policy requires a tester proof and none was supplied. |
 | `unverifiable` | The verifier lacks a setting, a usable time, a time zone, a DNS answer, enough witnesses or a fresh enough answer to decide. |
 
-A consumer must not act on `valid-with-warnings` unless its operator has explicitly accepted each warning reason present. `check_target` in scopex-mcp reports `in_scope: false` for it, with two exceptions that its operator can switch on: `target_basis_asserted` with `--accept-asserted`, and `revocation_unchecked` with `--accept-unchecked-revocation`. Every other status denies. `valid` covers only the activity echoed in `activity`: without that member, no activity was checked and the verdict carries `activity_unchecked`. It can carry informational reason codes.
+A consumer must not act on `valid-with-warnings` unless its operator has explicitly accepted each warning reason present. `check_target` in scopex-mcp reports `in_scope: false` for it, with two exceptions that its operator can switch on: `target_basis_asserted` with `--accept-asserted`, and `revocation_unchecked` with `--accept-unchecked-revocation`. Every other status denies. `valid` covers only the activity echoed in `activity`: without that member, no activity was checked, the verdict carries `activity_unchecked` and authorises no test. `valid` can carry informational reason codes. The verdict reports what was checked, and the tool that consumes it decides: `check_target` always needs an activity and answers with `in_scope`, by the rule in [MCP.md](MCP.md#agent-decision-rule).
 
 ### Reason codes
 

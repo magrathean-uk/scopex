@@ -93,7 +93,7 @@ jq -n --arg path "$work/state.sqlite" --arg origin "$origin" --arg key "$work/lo
 
 # start_daemon <SCOPEXD_PROVIDERS value> [flags]
 start_daemon() {
-    local providers="$1"
+    local providers="$1" code
     shift
     : >"$work/server.log" # A restart must not read the previous address.
     SCOPEXD_PROVIDERS="$providers" "$work/scopexd" -config "$work/config.json" "$@" >"$work/server.log" 2>&1 &
@@ -111,9 +111,12 @@ start_daemon() {
     http=(curl --silent --show-error --noproxy '*' --max-time 8 --connect-to "localhost:80:$address")
     # Nothing is signed until the witness has answered.
     for ((attempt=0; attempt<200; attempt++)); do
-        [[ "$("${http[@]}" -o /dev/null -w '%{http_code}' http://localhost/readyz)" == 200 ]] && break
+        code="$("${http[@]}" -o /dev/null -w '%{http_code}' http://localhost/readyz || true)"
+        [[ "$code" == 200 ]] && return
         sleep 0.1
     done
+    printf 'scopexd was not ready after %s attempts, last HTTP %s\n' "$attempt" "$code" >&2
+    exit 1
 }
 stop_daemon() {
     kill -TERM "$daemon_pid"
@@ -285,7 +288,11 @@ for ((attempt=0; attempt<100; attempt++)); do
     [[ "$code" == 200 ]] && break
     sleep 0.1
 done
-[[ "$code" == 200 ]] && jq -e 'has("timestamp_proof")' "$work/body" >/dev/null
+if [[ "$code" != 200 ]]; then
+    printf 'No timestamped checkpoint after %s attempts, last HTTP %s\n' "$attempt" "$code" >&2
+    exit 1
+fi
+jq -e 'has("timestamp_proof")' "$work/body" >/dev/null
 
 request 200 tester-nonce http://localhost/v1/verify/nonce
 cp "$work/body" "$work/nonce.json"

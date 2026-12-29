@@ -34,14 +34,6 @@ import (
 // printed that does not have the expected form, and a letter is only built from
 // a bundle that the pinned log key proves.
 
-func init() {
-	extraCommands["tester signup"] = func(c *command) handler { return c.testerSignupOnline }
-	extraCommands["tester join"] = func(c *command) handler { return c.testerJoin }
-	extraCommands["tester draft"] = func(c *command) handler { return c.testerDraft }
-	extraCommands["tester status"] = func(c *command) handler { return c.testerStatus }
-	extraCommands["tester letter"] = func(c *command) handler { return c.testerLetter }
-}
-
 const (
 	descOnlineServer = "Public origin `URL` of the scopexd server, such as https://scopex.example.test. Type it yourself, as its operator gave it to you. Required."
 	descTokenFile    = "Private `file` with the token from 'scopex tester signup'. Required."
@@ -294,7 +286,7 @@ func (c *command) testerJoin(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
-	code, err := c.invitationCode(*codePath)
+	code, err := c.invitationCode(ctx, *codePath)
 	if err != nil {
 		return 2, err
 	}
@@ -312,8 +304,9 @@ func (c *command) testerJoin(ctx context.Context, args []string) (int, error) {
 	return 0, c.output(map[string]string{"org_id": org}, org)
 }
 
-// invitationCode reads the code from a file or one line of standard input.
-func (c *command) invitationCode(path string) (string, error) {
+// invitationCode reads the code from a file or one line of standard input. The
+// end of ctx ends the wait for that line.
+func (c *command) invitationCode(ctx context.Context, path string) (string, error) {
 	const limit = 512
 	var raw []byte
 	if path != "" {
@@ -327,10 +320,23 @@ func (c *command) invitationCode(path string) (string, error) {
 				fmt.Fprintln(c.err, "Paste the invitation code and press Enter:")
 			}
 		}
-		var err error
-		raw, err = bufio.NewReader(io.LimitReader(c.in, limit)).ReadBytes('\n')
-		if err != nil && err != io.EOF {
-			return "", errors.New("could not read the invitation code from standard input")
+		// Nothing can stop a read from a terminal, so it is left behind. The
+		// program ends right after it.
+		done := make(chan error, 1)
+		var line []byte
+		go func() {
+			var err error
+			line, err = bufio.NewReader(io.LimitReader(c.in, limit)).ReadBytes('\n')
+			done <- err
+		}()
+		select {
+		case <-ctx.Done():
+			return "", errors.New("interrupted; no invitation code was sent")
+		case err := <-done:
+			if err != nil && err != io.EOF {
+				return "", errors.New("could not read the invitation code from standard input")
+			}
+			raw = line
 		}
 	}
 	code := strings.TrimSpace(string(raw))

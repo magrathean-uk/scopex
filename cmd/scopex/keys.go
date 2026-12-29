@@ -20,8 +20,8 @@ import (
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
-func (c *command) keygen(kind string) handler {
-	return func(_ context.Context, args []string) (int, error) {
+func keygen(kind string) handler {
+	return func(c *command, _ context.Context, args []string) (int, error) {
 		f := flags("keygen " + kind)
 		privatePath := f.String("private", "", newFile("private key"))
 		publicPath := f.String("public", "", newFile("public key")+" It must differ from -private.")

@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -60,7 +62,7 @@ func newFakeScopexd(t *testing.T) *fakeScopexd {
 		return true
 	}
 	mux := http.NewServeMux()
-	mux.Handle("POST /v1/revocation-status", statusServer(w).Config.Handler)
+	mux.Handle("POST /v1/revocation-status", statusHandler(w))
 	mux.HandleFunc("GET /v1/testers/nonce", func(rw http.ResponseWriter, _ *http.Request) {
 		answer(rw, 200, map[string]any{"nonce": nonce[:], "origin": s.origin, "expires_at": time.Now().UTC()})
 	})
@@ -162,6 +164,48 @@ func (s *fakeScopexd) draftFlags(out string, extra ...string) []string {
 		"-not-after", today.Add(72 * time.Hour).Format(time.RFC3339),
 		"-activities", "recon,vuln-scan", "-constraints", "no-dos", "-contact", "soc@example.test", "-out", s.path(out)}, extra...)
 }
+
+func TestTesterJoinInterrupted(t *testing.T) {
+	s := newFakeScopexd(t)
+	in, typed := io.Pipe() // Nothing is typed, so a read never returns.
+	defer typed.Close()
+	reading := make(chan struct{})
+	ctx, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
+	var out, errOut bytes.Buffer
+	c := command{in: readerFunc(func(p []byte) (int, error) {
+		close(reading)
+		return in.Read(p)
+	}), out: &out, err: &errOut}
+	done := make(chan int, 1)
+	go func() {
+		done <- c.run(ctx, []string{"tester", "join", "-server", s.url, "-token-file", s.path("token")})
+	}()
+	timeout := time.After(30 * time.Second)
+	select {
+	case <-reading:
+	case code := <-done:
+		t.Fatalf("exit %d before the input was read; stderr %q", code, errOut.String())
+	case <-timeout:
+		t.Fatal("the input is not read")
+	}
+	interrupt()
+	select {
+	case code := <-done:
+		if code != 2 || out.Len() != 0 || errOut.String() != "interrupted; no invitation code was sent\n" {
+			t.Errorf("exit %d, stdout %q, stderr %q", code, out.String(), errOut.String())
+		}
+	case <-timeout:
+		t.Fatal("the command still waits for input after the interrupt")
+	}
+	if len(s.calls) != 0 {
+		t.Errorf("the server was asked: %v", s.calls)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 func TestTesterThroughAServer(t *testing.T) {
 	s := newFakeScopexd(t)
