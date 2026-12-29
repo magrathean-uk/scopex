@@ -97,7 +97,7 @@ A tester proves possession of the key in the grant with an Ed25519 signature ove
 {"audience":"https://scopex.example.test","grant_digest":"<base64>","nonce":"<base64 of 32 bytes>","target":"https://ok.example.test/api"}
 ```
 
-`audience` is the public origin of the verifier, or `local` when one process makes and checks the proof. `target` is the exact query string that the verifier was asked about. Each side builds the message from its own values and never takes the audience from the other side. The verifier generates, keeps and consumes each nonce.
+`audience` is the public origin of the verifier, or `local` when one process makes and checks the proof. `target` is the exact query string that the verifier was asked about. scopexd refuses a request whose `target` has more than 4,096 bytes. Each side builds the message from its own values and never takes the audience from the other side. The verifier generates, keeps and consumes each nonce.
 
 ## Verdict reference
 
@@ -117,7 +117,7 @@ Code inside this module compares `v` with `verify.VerdictVersion`, never a liter
 
 | Status | Meaning |
 |---|---|
-| `valid` | Every check that the policy asks for passed, and a verified revocation status is among them. The only status that authorises on its own. |
+| `valid` | Every check that the policy asks for passed, and a verified revocation status is among them. It covers only the activity in `activity`, and without that member no activity at all. The status alone does not authorise testing, see below. |
 | `valid-with-warnings` | A signed, in-date grant with a named weakness, for example that nobody was asked about a revocation. |
 | `invalid` | The bundle, a signature, a log proof or a signer fails, or the caller's signer policy is not met. |
 | `expired` | The grant's window has ended. |
@@ -129,7 +129,7 @@ Code inside this module compares `v` with `verify.VerdictVersion`, never a liter
 | `tester-unbound` | The policy requires a tester proof and none was supplied. |
 | `unverifiable` | The verifier lacks a setting, a usable time, a time zone, a DNS answer, enough witnesses or a fresh enough answer to decide. |
 
-A consumer must not act on `valid-with-warnings` unless its operator has explicitly accepted each warning reason present. `check_target` in scopex-mcp reports `in_scope: false` for it, with two exceptions that its operator can switch on: `target_basis_asserted` with `--accept-asserted`, and `revocation_unchecked` with `--accept-unchecked-revocation`. Every other status denies. `valid` covers only the activity echoed in `activity`: without that member, no activity was checked and the verdict carries `activity_unchecked`. It can carry informational reason codes.
+A consumer must not act on `valid-with-warnings` unless its operator has explicitly accepted each warning reason present. `check_target` in scopex-mcp reports `in_scope: false` for it, with two exceptions that its operator can switch on: `target_basis_asserted` with `--accept-asserted`, and `revocation_unchecked` with `--accept-unchecked-revocation`. Every other status denies. `valid` covers only the activity echoed in `activity`: without that member, no activity was checked, the verdict carries `activity_unchecked` and authorises no test. `valid` can carry informational reason codes. The verdict reports what was checked, and the tool that consumes it decides: `check_target` always needs an activity and answers with `in_scope`, by the rule in [MCP.md](MCP.md#agent-decision-rule).
 
 ### Reason codes
 
