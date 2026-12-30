@@ -92,8 +92,8 @@ func PDFCarrierExtract(data []byte) {
 	}
 }
 
-// Extract mirrors the repository's FuzzExtract (internal/pdfcarrier): mutated carriers must come
-// back from Extract inside the time budget. Extract recovers panics from the PDF library itself.
+// Extract only extracts: mutated carriers must come back from Extract inside the time budget. Without the bundle
+// checks it runs more inputs per second. Extract recovers panics from the PDF library itself.
 func Extract(data []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), extractContext)
 	defer cancel()

@@ -92,6 +92,7 @@ func TestURLExclusionUnicodeForms(t *testing.T) {
 	}
 }
 
+// A public suffix can have several labels. Nobody's keys are looked up above it.
 func TestParentDomains(t *testing.T) {
 	for domain, want := range map[string][]string{
 		"a.b.example.co.uk": {"example.co.uk", "b.example.co.uk"},
@@ -131,23 +132,5 @@ func TestMixedScript(t *testing.T) {
 		if _, mixed, err := NormalizeDomain(host); err != nil || mixed != want {
 			t.Errorf("%s: NormalizeDomain reports %v, %v", host, mixed, err)
 		}
-	}
-}
-
-func TestLiesUnder(t *testing.T) {
-	selectors := []Selector{
-		{Type: Domain, Domain: "example.com"},
-		{Type: Domain, Domain: "*.example.com"},
-		{Type: URL, Scheme: "https", Host: "a.example.com"},
-		{Type: Domain, Domain: "badexample.com"},
-		{Type: CIDR, CIDR: "192.0.2.0/24"},
-		{Type: App, Store: "ios", BundleID: "example.com"},
-	}
-	var got []bool
-	for _, s := range selectors {
-		got = append(got, s.liesUnder("example.com"))
-	}
-	if !slices.Equal(got, []bool{true, true, true, false, false, false}) {
-		t.Errorf("liesUnder = %v", got)
 	}
 }

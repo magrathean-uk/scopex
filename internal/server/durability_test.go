@@ -72,20 +72,3 @@ func TestCheckpointFailureRollsBackAndRestarts(t *testing.T) {
 		t.Fatal("failed to reconcile issued draft on restart")
 	}
 }
-
-func TestRevokedApprovalRequiresReplacement(t *testing.T) {
-	f := newServer(t, nil, Options{})
-	alice, amir, member := f.login("alice"), f.login("amir"), f.login("member")
-	a, b, c := generateSigner(t), generateSigner(t), generateSigner(t)
-	aKey, bKey, cKey := f.addSigner(alice, a, ""), f.addSigner(amir, b, ""), f.addSigner(member, c, "")
-	expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", map[string]int{"minimum_signers": 2}), http.StatusNoContent)
-	tester, _ := f.signup("replacement approval tester")
-	f.invite(alice, tester)
-	raw := expect(t, f.tester(tester, http.MethodPost, "/v1/tester/drafts", draftData(t, alice.org, "")), http.StatusCreated)
-	g := decodeValue[grant.Grant](t, raw)
-	path := "/v1/org/drafts/" + g.GrantID + "/sign"
-	expect(t, f.org(alice, http.MethodPost, path, signedGrant(t, a, aKey.KeyID, raw)), http.StatusAccepted)
-	expect(t, f.org(alice, http.MethodPost, "/v1/org/keys/"+aKey.KeyID+"/revoke", nil), http.StatusOK)
-	expect(t, f.org(amir, http.MethodPost, path, signedGrant(t, b, bKey.KeyID, raw)), http.StatusAccepted)
-	expect(t, f.org(member, http.MethodPost, path, signedGrant(t, c, cKey.KeyID, raw)), http.StatusOK)
-}

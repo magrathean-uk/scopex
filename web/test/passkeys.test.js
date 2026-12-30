@@ -147,6 +147,11 @@ test("a new grant ID clears the review", async () => {
   for (const box of ["grant-box", "asserted-warning", "bundle-box"]) assert.ok(page.element(box).hidden, box);
   for (const part of ["targets", "exclusions", "tester", "terms", "fingerprint", "grant", "grant-state"]) assert.equal(page.text(part), "", part);
   for (const button of ["sign", "prepare-revoke", "revoke"]) assert.ok(page.element(button).disabled, button);
+  // A pending draft only fills in its ID. Nothing is loaded before the review.
+  const loaded = page.sent("GET", grantPath).length;
+  await page.element("drafts").children[0].children[0].fire("click");
+  assert.equal(page.element("grant-id").value, id);
+  assert.equal(page.sent("GET", grantPath).length, loaded);
 });
 
 test("an asserted target shows its label and the warning", async () => {
@@ -265,24 +270,6 @@ test("registration", async (t) => {
   });
 });
 
-test("a pending draft fills in the grant ID", async () => {
-  const page = await open();
-  await page.element("drafts").children[0].children[0].fire("click");
-  assert.equal(page.element("grant-id").value, id);
-  assert.equal(page.sent("GET", grantPath).length, 0);
-});
-
-test("an invitation code is shown once and leaves with the session", async () => {
-  const page = await open({
-    "POST /v1/org/testers/invitations": [201, {invitation_id: "i", invitation_code: "secret-code", expires_at: "2026-12-13T12:00:00Z"}],
-    "POST /v1/logout": [204, ""]
-  });
-  await page.click("invite");
-  assert.equal(page.text("invitation-code"), "secret-code");
-  await page.click("sign-out");
-  assert.equal(page.text("invitation-code"), "");
-});
-
 test("signer policy", async (t) => {
   const request = {minimum_signers: 1, requested_by: "first@example.test", requested_at: "2026-12-06T11:00:00Z", expires_at: "2026-12-07T11:00:00Z"};
   await t.test("a second administrator sees the request and confirms it", async () => {
@@ -392,37 +379,38 @@ test("raising the policy renews the signer counts, and a late first answer does 
 
 test("a late first list of passkeys does not hide a new passkey", async (t) => {
   const added = {...passkey, key_id: "key-two"};
-  for (const [name, late] of [["an old list", [200, []]], ["a lost connection", new Error("offline")]]) {
+  const registers = {
+    "POST /v1/org/keys/webauthn/options": options({user_handle: base64("user"), user_name: "name"}),
+    "POST /v1/org/keys/webauthn": [201, added]
+  };
+  const keepsNewKey = (page) => {
+    assert.equal(page.element("key").value, "key-two");
+    assert.equal(page.element("key").disabled, false);
+    assert.match(page.text("register-status"), /^Passkey registered/);
+    assert.equal(page.text("review-status"), "");
+  };
+  // Without a new passkey the late failure is reported, but it leaves newer messages in place.
+  const keepsMessages = (page) => {
+    assert.match(page.text("register-status"), /sign-in is too old/);
+    assert.equal(page.text("review-status"), "Review the exact grant below before signing.");
+    assert.match(page.text("sign-status"), /^Could not load your passkeys/);
+    assert.ok(page.element("sign").disabled);
+  };
+  for (const {name, start, routes, chosen, late, check} of [
+    {name: "an old list", start: open, routes: registers, chosen: "key-two", late: [200, []], check: keepsNewKey},
+    {name: "a lost connection", start: open, routes: registers, chosen: "key-two", late: new Error("offline"), check: keepsNewKey},
+    {name: "a lost connection after a refused registration", start: review, chosen: "", late: new Error("offline"), check: keepsMessages,
+      routes: {"POST /v1/org/keys/webauthn/options": [403, {error: "recent_sign_in_required"}]}}
+  ]) {
     await t.test(name, async () => {
       const keys = delayFirst(() => [200, [added]]);
-      const page = await open({
-        "GET /v1/org/keys": keys.route,
-        "POST /v1/org/keys/webauthn/options": options({user_handle: base64("user"), user_name: "name"}),
-        "POST /v1/org/keys/webauthn": [201, added]
-      });
+      const page = await start({"GET /v1/org/keys": keys.route, ...routes});
       await page.click("register");
-      assert.equal(page.element("key").value, "key-two");
+      assert.equal(page.element("key").value, chosen);
       await keys.release(late);
-      assert.equal(page.element("key").value, "key-two");
-      assert.equal(page.element("key").disabled, false);
-      assert.match(page.text("register-status"), /^Passkey registered/);
-      assert.equal(page.text("review-status"), "");
+      check(page);
     });
   }
-});
-
-test("a late failure to load the passkeys leaves newer messages in place", async () => {
-  const keys = delayFirst(() => [200, [passkey]]);
-  const page = await review({
-    "GET /v1/org/keys": keys.route,
-    "POST /v1/org/keys/webauthn/options": [403, {error: "recent_sign_in_required"}]
-  });
-  await page.click("register");
-  await keys.release(new Error("offline"));
-  assert.match(page.text("register-status"), /sign-in is too old/);
-  assert.equal(page.text("review-status"), "Review the exact grant below before signing.");
-  assert.match(page.text("sign-status"), /^Could not load your passkeys/);
-  assert.ok(page.element("sign").disabled);
 });
 
 test("an answer that arrives after the sign-out shows nothing", async () => {
@@ -431,9 +419,14 @@ test("an answer that arrives after the sign-out shows nothing", async () => {
   const policy = delayFirst(() => [200, {}]);
   const page = await open({
     "GET /v1/org/keys": keys.route, "GET /v1/org/drafts": drafts.route, "GET /v1/org/policy": policy.route,
+    "POST /v1/org/testers/invitations": [201, {invitation_id: "i", invitation_code: "secret-code", expires_at: "2026-12-13T12:00:00Z"}],
     "POST /v1/logout": [204, ""]
   });
+  // An invitation code is shown once and leaves with the session.
+  await page.click("invite");
+  assert.equal(page.text("invitation-code"), "secret-code");
   await page.click("sign-out");
+  assert.equal(page.text("invitation-code"), "");
   await keys.release([200, [passkey]]);
   await drafts.release([200, {drafts: [{grant_id: id, not_after: "2026-12-12T12:00:00Z", minimum_signers: 2}], next_cursor: 1, has_more: false}]);
   await policy.release([200, {minimum_signers: 2, pending: null, last_change: null}]);

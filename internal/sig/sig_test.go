@@ -14,43 +14,6 @@ import (
 	"github.com/magrathean-uk/scopex/internal/canon"
 )
 
-func TestEd25519(t *testing.T) {
-	public, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	digest := canon.Sum([]byte("grant"))
-	other := canon.Sum([]byte("other"))
-	envelope, err := Sign("signer", private, PurposeGrant, digest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := Verify(envelope, public, PurposeGrant, digest, WebAuthnPolicy{}); err != nil {
-		t.Fatal(err)
-	}
-	wrong, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		key    []byte
-		digest canon.Digest
-	}{
-		{wrong, digest}, {public, other}, {public[:31], digest},
-		{[]byte{1}, digest}, {append([]byte{1}, make([]byte, 31)...), digest},
-	} {
-		if Verify(envelope, tc.key, PurposeGrant, tc.digest, WebAuthnPolicy{}) == nil {
-			t.Error("accepted incorrect digest or public key")
-		}
-	}
-	malleable := envelope
-	malleable.Signature = bytes.Clone(envelope.Signature)
-	malleable.Signature[63] |= 0x80
-	if Verify(malleable, public, PurposeGrant, digest, WebAuthnPolicy{}) == nil {
-		t.Fatal("accepted non-canonical Ed25519 scalar")
-	}
-}
-
 // softwareAuthenticator builds real assertion signatures over browser-style
 // client data and authenticator data with independently settable flags.
 type softwareAuthenticator struct {

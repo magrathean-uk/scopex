@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/magrathean-uk/scopex/internal/authz"
 	"github.com/magrathean-uk/scopex/internal/grant"
@@ -165,19 +164,6 @@ func TestLoweringTheSignersNeedsASecondAdministrator(t *testing.T) {
 	if draft() != 1 {
 		t.Fatal("the confirmed change does not apply")
 	}
-}
-
-func TestPolicyChangeNeedsARecentSignIn(t *testing.T) {
-	f := newServer(t, nil, Options{})
-	start := time.Now().UTC().Truncate(time.Second)
-	f.setClock(start)
-	alice := f.signInAs("alice")
-	f.setClock(start.Add(recentSignInAge + time.Second))
-	body := map[string]int{"minimum_signers": 2}
-	expectCode(t, f.org(alice, http.MethodPut, "/v1/org/policy", body), http.StatusForbidden, "recent_sign_in_required")
-	expect(t, f.org(alice, http.MethodGet, "/v1/org/policy", nil), http.StatusOK)
-	f.setClock(start.Add(recentSignInAge))
-	expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", body), http.StatusNoContent)
 }
 
 // The first of the two administrators has to hold the role still.
@@ -332,7 +318,8 @@ func TestBlockTakesBackPendingApprovals(t *testing.T) {
 	tester, _ := f.signup("x")
 	expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", map[string]int{"minimum_signers": 2}), http.StatusNoContent)
 	raw := expect(t, f.org(alice, http.MethodPost, "/v1/org/drafts", draftData(t, "", tester.TesterID)), http.StatusCreated)
-	path := "/v1/org/drafts/" + decodeValue[grant.Grant](t, raw).GrantID + "/sign"
+	id := decodeValue[grant.Grant](t, raw).GrantID
+	path := "/v1/org/drafts/" + id + "/sign"
 	expect(t, f.org(amir, http.MethodPost, path, signedGrant(t, bPrivate, bKey.KeyID, raw)), http.StatusAccepted)
 	principal := ""
 	for _, m := range f.members(alice) {
@@ -343,5 +330,10 @@ func TestBlockTakesBackPendingApprovals(t *testing.T) {
 		}
 	}
 	expect(t, f.org(alice, http.MethodPost, "/v1/org/members/"+principal+"/sessions/end", nil), http.StatusNoContent)
+	// A block alone hides the approval, so it must stay gone after the block ends.
+	expect(t, f.org(alice, http.MethodDelete, "/v1/org/members/"+principal+"/block", nil), http.StatusNoContent)
 	expect(t, f.org(alice, http.MethodPost, path, signedGrant(t, aPrivate, aKey.KeyID, raw)), http.StatusAccepted)
+	if got := f.stateFor(alice, id); got.Status != "pending" || got.Signatures != 1 {
+		t.Fatalf("the old approval still counts: %+v", got)
+	}
 }

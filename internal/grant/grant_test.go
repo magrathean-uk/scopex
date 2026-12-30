@@ -79,6 +79,8 @@ func TestGrantCanonicalAndLimits(t *testing.T) {
 		{Type: Domain, Domain: "other.example"},
 		{Type: CIDR, CIDR: "192.0.2.0/24"},
 		{Type: CloudAccount, Provider: "aws", AccountID: "123"},
+		// A name that only ends in the same letters is not below the domain.
+		{Type: Domain, Domain: "badexample.com"},
 	} {
 		claimed := g
 		claimed.Targets = []Target{{Selector: selector, Basis: Asserted}}

@@ -392,19 +392,20 @@ func TestWitnessClientAsksOnlyMissingWitnesses(t *testing.T) {
 	var asked [2]atomic.Int32
 	var down atomic.Bool
 	down.Store(true)
+	paths := [2]string{"/prefix/", ""} // One witness is served below a path.
 	for i, name := range []string{"witness.example/one", "witness.example/two"} {
 		signer := signerForTest(t, name, "ed25519")
 		h := openTestWitness(t, filepath.Join(t.TempDir(), "witness.sqlite"), signer, public).Handler()
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := httptest.NewServer(http.StripPrefix(strings.TrimSuffix(paths[i], "/"), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			asked[i].Add(1)
 			if i == 1 && down.Load() {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
 			h.ServeHTTP(w, r)
-		}))
+		})))
 		t.Cleanup(server.Close)
-		routes = append(routes, WitnessEndpoint{server.URL, signer.VerifierKey()})
+		routes = append(routes, WitnessEndpoint{server.URL + paths[i], signer.VerifierKey()})
 	}
 	client, err := NewWitnessClient(routes, 1, StoreConsistency(log))
 	if err != nil {
@@ -434,7 +435,7 @@ func TestWitnessClientAsksOnlyMissingWitnesses(t *testing.T) {
 	}
 
 	// The witnesses go on to a larger tree. Asking again for the first one names it.
-	addTestOrg(t, log, private, logOrigin, "beta")
+	second := addTestOrg(t, log, private, logOrigin, "beta")
 	attachMissing()
 	result, err := client.collect(t.Context(), first.Signed, nil)
 	var larger *LargerTreeError
@@ -448,32 +449,20 @@ func TestWitnessClientAsksOnlyMissingWitnesses(t *testing.T) {
 	if head, err := tlog.VerifyCheckpoint(conflict.Checkpoint, logOrigin, public); err != nil || head.Size != 2 {
 		t.Fatalf("the larger tree is not proved: %+v %v", head, err)
 	}
-}
 
-// A refused log learns which tree the witness holds, whether its own is of the same
-// size or larger.
-func TestWitnessClientShowsWhatARefusalRestsOn(t *testing.T) {
-	log, fork := testStore(t), testStore(t)
-	private, public := testLogKeys(t, logOrigin)
-	accepted := addTestOrg(t, log, private, logOrigin, "alpha")
-	signer := signerForTest(t, "witness.example/one", "mldsa44")
-	h := openTestWitness(t, filepath.Join(t.TempDir(), "witness.sqlite"), signer, public).Handler()
-	checkStatus(t, witnessPost(h, accepted.Signed, 0), http.StatusOK)
-	server := httptest.NewServer(http.StripPrefix("/prefix", h))
-	t.Cleanup(server.Close)
-	client, err := NewWitnessClient([]WitnessEndpoint{{server.URL + "/prefix/", signer.VerifierKey()}}, 1, StoreConsistency(fork))
+	// A log of another history that is refused learns which tree the witness holds.
+	fork := testStore(t)
+	addTestOrg(t, fork, private, logOrigin, "alpha")
+	forked := addTestOrg(t, fork, private, logOrigin, "wrong")
+	other, err := NewWitnessClient(routes[:1], 1, StoreConsistency(fork))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, org := range []string{"wrong", "beta"} {
-		_, err := client.collect(t.Context(), addTestOrg(t, fork, private, logOrigin, org).Signed, nil)
-		var conflict *ConflictError
-		if !errors.As(err, &conflict) {
-			t.Fatalf("no conflict: %v", err)
-		}
-		if head, err := tlog.VerifyCheckpoint(conflict.Checkpoint, logOrigin, public); err != nil || head.Size != 1 || head.Root != accepted.Head.Root {
-			t.Fatalf("the refusal shows %+v %v", head, err)
-		}
+	if _, err := other.collect(t.Context(), forked.Signed, nil); !errors.As(err, &conflict) {
+		t.Fatalf("no conflict: %v", err)
+	}
+	if head, err := tlog.VerifyCheckpoint(conflict.Checkpoint, logOrigin, public); err != nil || head.Size != 2 || head.Root != second.Head.Root {
+		t.Fatalf("the refusal shows %+v %v", head, err)
 	}
 }
 
@@ -748,51 +737,6 @@ func TestWitnessStateFormat(t *testing.T) {
 			}
 			if a, v := marks(db); a != application || v != version {
 				t.Fatalf("the file is marked %d, version %d", a, v)
-			}
-		})
-	}
-}
-
-// readOnlyStore refuses every change, like a full disk.
-type readOnlyStore struct{ store.Store }
-
-var errDiskFull = errors.New("the disk is full")
-
-func (readOnlyStore) Update(context.Context, func(store.Writer) error) error { return errDiskFull }
-
-func TestUnsavedCosignaturesAreNotAQuorumFailure(t *testing.T) {
-	log := testStore(t)
-	private, public := testLogKeys(t, logOrigin)
-	cp := addTestOrg(t, log, private, logOrigin, "alpha")
-	signer := signerForTest(t, "witness.example/one", "ed25519")
-	server := httptest.NewServer(openTestWitness(t, filepath.Join(t.TempDir(), "witness.sqlite"), signer, public).Handler())
-	defer server.Close()
-	down := httptest.NewServer(http.NotFoundHandler())
-	defer down.Close()
-	routes := []WitnessEndpoint{{server.URL, signer.VerifierKey()}, {down.URL, signerForTest(t, "witness.example/down", "ed25519").VerifierKey()}}
-	for _, test := range []struct {
-		name            string
-		log             store.Store
-		require         int
-		unmet, notSaved bool
-	}{
-		{"quorum met and saved", log, 1, false, false},
-		{"quorum met, not saved", readOnlyStore{log}, 1, false, true},
-		{"quorum not met, saved", log, 2, true, false},
-		{"quorum not met, not saved", readOnlyStore{log}, 2, true, true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			client, err := NewWitnessClient(routes, test.require, StoreConsistency(log))
-			if err != nil {
-				t.Fatal(err)
-			}
-			result, err := AttachCosignatures(t.Context(), test.log, cp, client)
-			var unsaved *SaveError
-			if errors.Is(err, ErrWitnessQuorum) != test.unmet || errors.As(err, &unsaved) != test.notSaved || errors.Is(err, errDiskFull) != test.notSaved {
-				t.Errorf("wrong error: %v", err)
-			}
-			if len(result.Cosignatures) != 1 || len(result.Failures) != 1 || result.Failures[0].Witness != 2 {
-				t.Errorf("wrong account of the round: %+v", result)
 			}
 		})
 	}

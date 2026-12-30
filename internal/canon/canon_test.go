@@ -35,22 +35,6 @@ func TestDecodeLimitsEveryArray(t *testing.T) {
 	}
 }
 
-func TestRFC8785Example(t *testing.T) {
-	raw := `{"numbers":[333333333.33333329,1E+30,4.50,2e-3,0.000000000000000000000000001],"string":"\u20ac$\u000f\nA'B\"\\\\\"/","literals":[null,true,false]}`
-	want := `{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}`
-	got, err := JSON([]byte(raw))
-	if err != nil || string(got) != want {
-		t.Fatalf("canonical example = %s, %v", got, err)
-	}
-
-	raw = `{"\u20ac":"euro","\r":"CR","\ufb33":"Hebrew","1":"One","😀":"Emoji","\u0080":"Control","ö":"Latin"}`
-	want = "{\"\\r\":\"CR\",\"1\":\"One\",\"\u0080\":\"Control\",\"ö\":\"Latin\",\"€\":\"euro\",\"😀\":\"Emoji\",\"דּ\":\"Hebrew\"}"
-	got, err = JSON([]byte(raw))
-	if err != nil || string(got) != want {
-		t.Fatalf("canonical property order = %s, %v", got, err)
-	}
-}
-
 func TestRFC8785AppendixBNumbers(t *testing.T) {
 	vectors := map[uint64]string{
 		0x0000000000000000: "0", 0x8000000000000000: "0",
@@ -71,6 +55,19 @@ func TestRFC8785AppendixBNumbers(t *testing.T) {
 		got, err := JSON([]byte(input))
 		if err != nil || string(got) != want {
 			t.Errorf("%016x (%s) = %s, %v, want %s", bits, input, got, err, want)
+		}
+	}
+	// The RFC's own example of a whole document, and its order of property names,
+	// which is by UTF-16 code units and not by bytes.
+	for _, tc := range []struct{ input, want string }{
+		{`{"numbers":[333333333.33333329,1E+30,4.50,2e-3,0.000000000000000000000000001],"string":"\u20ac$\u000f\nA'B\"\\\\\"/","literals":[null,true,false]}`,
+			`{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}`},
+		{`{"\u20ac":"euro","\r":"CR","\ufb33":"Hebrew","1":"One","😀":"Emoji","\u0080":"Control","ö":"Latin"}`,
+			"{\"\\r\":\"CR\",\"1\":\"One\",\"\u0080\":\"Control\",\"ö\":\"Latin\",\"€\":\"euro\",\"😀\":\"Emoji\",\"דּ\":\"Hebrew\"}"},
+	} {
+		got, err := JSON([]byte(tc.input))
+		if err != nil || string(got) != tc.want {
+			t.Errorf("%s = %s, %v, want %s", tc.input, got, err, tc.want)
 		}
 	}
 	for _, input := range []string{`{"x":1,"\u0078":2}`, `"\ud800"`, `"\udc00"`, "\"\xff\"", `1e400`, `NaN`, `Infinity`, `0 0`, `0 /`, `[0,`} {

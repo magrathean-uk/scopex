@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/authz"
+	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
@@ -278,6 +279,15 @@ func TestRetryAfterIsTheTrueWait(t *testing.T) {
 	if got := limited.Header().Get("Retry-After"); got != "360" {
 		t.Fatalf("sign-up limit: Retry-After %q, want 360", got)
 	}
+	// Another address has a limit of its own.
+	raw, err := canon.Marshal(f.signupChallenge().answer("other", generateSigner(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := httptest.NewRequest(http.MethodPost, fakeOrigin+"/v1/testers", strings.NewReader(string(raw)))
+	other.Header.Set("Content-Type", "application/json")
+	other.RemoteAddr = "198.51.100.9:1"
+	expect(t, f.serve(other), http.StatusCreated)
 
 	f.app.ipRate = authz.NewLimiter(8, 100)
 	for range 8 {

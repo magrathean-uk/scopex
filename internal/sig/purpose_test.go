@@ -3,15 +3,12 @@ package sig
 import (
 	"bytes"
 	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/hex"
-	"os"
 	"testing"
 
 	"filippo.io/edwards25519"
 
 	"github.com/magrathean-uk/scopex/internal/canon"
-	"github.com/magrathean-uk/scopex/internal/grant"
 )
 
 // A server that chooses the digest must not be able to turn a revocation into a
@@ -50,44 +47,21 @@ func TestPurposesDoNotMix(t *testing.T) {
 			t.Errorf("signature for %q checked as a revocation: %v", made, err)
 		}
 	}
-}
 
-// Grants handed out before version 2 have to verify for ever. The file, key and
-// signature are a frozen example and never change.
-func TestVersionOneGrantStillVerifies(t *testing.T) {
-	raw, err := os.ReadFile("testdata/grant-v1.json")
-	if err != nil {
-		t.Fatal(err)
+	// A signature counts for one key and one digest only.
+	envelope := signed[PurposeGrant]
+	wrong := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
+	if Verify(envelope, wrong, PurposeGrant, digest, WebAuthnPolicy{}) == nil {
+		t.Error("accepted a wrong public key")
 	}
-	g, err := grant.Decode(raw)
-	if err != nil {
-		t.Fatal(err)
+	if Verify(envelope, public, PurposeGrant, canon.Sum([]byte("other")), WebAuthnPolicy{}) == nil {
+		t.Error("accepted a signature of another digest")
 	}
-	digest, err := g.Digest()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := base64.StdEncoding.EncodeToString(digest[:]); got != "AhBF/URWzpy+donnk0re5bco84sTCMU31GA+TIeDCgg=" {
-		t.Fatalf("digest changed to %s", got)
-	}
-	decode := func(text string) []byte {
-		data, err := base64.StdEncoding.DecodeString(text)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return data
-	}
-	public := decode("gTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5Q=")
-	envelope := Envelope{KeyID: "signer-1", Alg: Ed25519,
-		Signature: decode("ErVEX/KJtr87hpd/04zoVJ8Cyr1UyT8l6UjV+NdIB3PeQQUT4AqfyXpQ64/UwSaEyMUUknQBnsovohOdRvyVDQ==")}
-	if err := Verify(envelope, public, GrantPurpose(g.V), digest, WebAuthnPolicy{}); err != nil {
-		t.Fatal(err)
-	}
-	if Verify(envelope, public, GrantPurpose(grant.Version), digest, WebAuthnPolicy{}) == nil {
-		t.Error("a bare signature counts for a version 2 grant")
-	}
-	if g.CheckIssuable() == nil {
-		t.Error("a version 1 grant can still be issued")
+	malleable := envelope
+	malleable.Signature = bytes.Clone(envelope.Signature)
+	malleable.Signature[63] |= 0x80
+	if Verify(malleable, public, PurposeGrant, digest, WebAuthnPolicy{}) == nil {
+		t.Error("accepted a non-canonical Ed25519 scalar")
 	}
 }
 

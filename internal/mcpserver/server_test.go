@@ -401,8 +401,9 @@ func TestTextContentAndToolErrors(t *testing.T) {
 		}
 	}
 	bundleArg := string(wire)
-	check("check_target", map[string]any{"bundle": bundleArg, "target": testTarget, "activity": "recon"},
-		`{"status":"valid-with-warnings","reason_codes":["witness_unchecked","identity_evidence_unverified","identity_operator_attested","revocation_unchecked","tester_unbound"],"in_scope":true,"scope_basis":"org-domain","org_id":"example-org","valid_until":"2026-12-12T12:00:00Z","constraint_flags":["no-dos"]}`, false)
+	recon := map[string]any{"bundle": bundleArg, "target": testTarget, "activity": "recon"}
+	allowed := `{"status":"valid-with-warnings","reason_codes":["witness_unchecked","identity_evidence_unverified","identity_operator_attested","revocation_unchecked","tester_unbound"],"in_scope":true,"scope_basis":"org-domain","org_id":"example-org","valid_until":"2026-12-12T12:00:00Z","constraint_flags":["no-dos"]}`
+	check("check_target", recon, allowed, false)
 	check("check_target", map[string]any{"bundle": bundleArg, "target": "excluded.example.test", "activity": "recon"},
 		`{"status":"target-not-in-scope","reason_codes":["witness_unchecked","identity_evidence_unverified","identity_operator_attested","revocation_unchecked","target_excluded"],"in_scope":false,"scope_basis":"none","org_id":"example-org","constraint_flags":["no-dos"]}`, false)
 	check("verify_authorisation", map[string]any{"bundle": bundleArg, "target": testTarget},
@@ -412,10 +413,15 @@ func TestTextContentAndToolErrors(t *testing.T) {
 	check("grant_summary", map[string]any{"path": "missing.json"},
 		`{"status":"unverifiable","reason_codes":["source_unavailable"]}`, true)
 	s.now = func() time.Time { panic("injected") }
-	check("check_target", map[string]any{"bundle": bundleArg, "target": testTarget, "activity": "recon"},
+	check("check_target", recon,
 		`{"status":"unverifiable","reason_codes":["internal_error"],"in_scope":false,"scope_basis":"none"}`, true)
+	// The server goes on after a panic.
+	s.now = func() time.Time { return testTime }
+	check("check_target", recon, allowed, false)
 }
 
+// A host may show or cut the raw JSON, so the decision stands before any text
+// that a tester wrote.
 func TestStructuredStatusComesFirst(t *testing.T) {
 	wire, err := jsonv2.Marshal(failure(verify.Invalid, inputInvalid))
 	if err != nil || !bytes.HasPrefix(wire, []byte(`{"status":"invalid","reason_codes":["input_invalid"]`)) {

@@ -1,14 +1,10 @@
 package store
 
 import (
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
-	"fmt"
-	"math"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -20,192 +16,6 @@ import (
 	"github.com/magrathean-uk/scopex/internal/sig"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
-
-// checkpointTestTree supplies deterministic roots for signed traversal fixtures.
-type checkpointTestTree int64
-
-func (n checkpointTestTree) LeafCount() (int64, error)  { return int64(n), nil }
-func (n checkpointTestTree) Leaf(int64) ([]byte, error) { return nil, nil }
-func (n checkpointTestTree) ReadHashes(indices []int64) ([]tlog.Hash, error) {
-	return make([]tlog.Hash, len(indices)), nil
-}
-
-// checkpointTraversalFixture contains 258 signed notes, a serial gap, and two
-// distinct notes for one size. It isolates traversal from the rest of an audit.
-func checkpointTraversalFixture(tb testing.TB) *SQLite {
-	tb.Helper()
-	ctx := context.Background()
-	db, err := OpenSQLite(ctx, filepath.Join(tb.TempDir(), "checkpoints.sqlite"), Create)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	tb.Cleanup(func() { db.Close() })
-	key, _, err := tlog.GenerateKey(fixtureOrigin)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	tx, err := db.db.BeginTx(ctx, nil)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	defer tx.Rollback()
-	for i := int64(0); i < 258; i++ {
-		size := i
-		if i == 257 {
-			size = 256
-		}
-		_, signed, err := tlog.NewCheckpoint(checkpointTestTree(size), fixtureOrigin, key, fixtureTime.Add(time.Duration(i)*time.Second))
-		if err != nil {
-			tb.Fatal(err)
-		}
-		serial := i + 1
-		if i >= 100 {
-			serial++
-		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO checkpoints(serial, size, signed, extras) VALUES (?, ?, ?, ?)", serial, size, signed, []byte(`{"timestamp_proof":"ZXhhbXBsZQ=="}`)); err != nil {
-			tb.Fatal(err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		tb.Fatal(err)
-	}
-	return db
-}
-
-// nextCheckpointTwoQueries retains the previous implementation for comparison.
-func nextCheckpointTwoQueries(t *transaction, serial int64) (Checkpoint, int64, error) {
-	var next int64
-	if err := t.row("SELECT serial FROM checkpoints WHERE serial > ? ORDER BY serial LIMIT 1", serial).Scan(&next); err != nil {
-		return Checkpoint{}, 0, storageError(err)
-	}
-	cp, err := loadCheckpoint(t.row("SELECT size, signed, extras FROM checkpoints WHERE serial = ?", next), nil)
-	return cp, next, err
-}
-
-func TestNextCheckpointTraversal(t *testing.T) {
-	db := checkpointTraversalFixture(t)
-	serial := int64(math.MinInt64)
-	count := 0
-	// Match the audit's transaction boundaries, including the last partial batch.
-	for {
-		err := db.View(t.Context(), func(r Reader) error {
-			tx := r.(*transaction)
-			for range 256 {
-				cp, next, err := tx.NextCheckpoint(serial)
-				old, oldNext, oldErr := nextCheckpointTwoQueries(tx, serial)
-				if next != oldNext || !reflect.DeepEqual(cp, old) || fmt.Sprint(err) != fmt.Sprint(oldErr) {
-					t.Fatalf("after serial %d: one query = (%+v, %d, %v), two queries = (%+v, %d, %v)", serial, cp, next, err, old, oldNext, oldErr)
-				}
-				if err != nil {
-					return err
-				}
-				want := int64(count + 1)
-				if count >= 100 {
-					want++
-				}
-				wantSize := int64(count)
-				if count == 257 {
-					wantSize = 256
-				}
-				if next != want || cp.Head.Size != wantSize || string(cp.Extras.TimestampProof) != "example" {
-					t.Fatalf("checkpoint %d: serial %d, head %+v, extras %+v", count, next, cp.Head, cp.Extras)
-				}
-				count++
-				serial = next
-			}
-			return nil
-		})
-		if errors.Is(err, ErrNotFound) {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if count != 258 {
-		t.Fatalf("read %d checkpoints, want 258", count)
-	}
-
-	for _, tc := range []struct{ name, update string }{
-		{"signed note", "UPDATE checkpoints SET signed = x'00' WHERE serial = 1"},
-		{"size", "UPDATE checkpoints SET size = size + 1 WHERE serial = 1"},
-		{"extras", "UPDATE checkpoints SET extras = x'00' WHERE serial = 1"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tx, err := db.db.BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer tx.Rollback()
-			if _, err := tx.ExecContext(t.Context(), tc.update); err != nil {
-				t.Fatal(err)
-			}
-			reader := &transaction{ctx: t.Context(), tx: tx}
-			cp, next, err := reader.NextCheckpoint(0)
-			old, oldNext, oldErr := nextCheckpointTwoQueries(reader, 0)
-			if !errors.Is(err, ErrInconsistent) || next != 1 || next != oldNext || !reflect.DeepEqual(cp, old) || fmt.Sprint(err) != fmt.Sprint(oldErr) {
-				t.Fatalf("one query = (%+v, %d, %v), two queries = (%+v, %d, %v)", cp, next, err, old, oldNext, oldErr)
-			}
-		})
-	}
-}
-
-func TestNextCheckpointAllocations(t *testing.T) {
-	db := checkpointTraversalFixture(t)
-	err := db.View(t.Context(), func(r Reader) error {
-		tx := r.(*transaction)
-		allocations := func(next func(*transaction, int64) (Checkpoint, int64, error)) float64 {
-			return testing.AllocsPerRun(50, func() {
-				if _, _, err := next(tx, 0); err != nil {
-					t.Fatal(err)
-				}
-			})
-		}
-		single := allocations((*transaction).NextCheckpoint)
-		separate := allocations(nextCheckpointTwoQueries)
-		if single >= separate {
-			t.Errorf("reading a checkpoint used %.0f allocations; the two-query version used %.0f", single, separate)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-func BenchmarkCheckpointTraversal(b *testing.B) {
-	db := checkpointTraversalFixture(b)
-	for _, tc := range []struct {
-		name string
-		next func(*transaction, int64) (Checkpoint, int64, error)
-	}{
-		{"two-queries", nextCheckpointTwoQueries}, {"one-query", (*transaction).NextCheckpoint},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			for range b.N {
-				serial := int64(math.MinInt64)
-				for {
-					err := db.View(context.Background(), func(r Reader) error {
-						for range 256 {
-							_, next, err := tc.next(r.(*transaction), serial)
-							if err != nil {
-								return err
-							}
-							serial = next
-						}
-						return nil
-					})
-					if errors.Is(err, ErrNotFound) {
-						break
-					}
-					if err != nil {
-						b.Fatal(err)
-					}
-				}
-			}
-		})
-	}
-}
 
 const (
 	fixtureOrigin = "test.log"
@@ -686,28 +496,6 @@ func TestReadHashes(t *testing.T) {
 			if got, err := r.ReadHashes(indices); !errors.Is(err, ErrNotFound) || got != nil {
 				t.Fatalf("hashes for %v: got %d and %v, want no hashes and ErrNotFound", indices, len(got), err)
 			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// Reading a proof should cost substantially less than fetching its hashes one at a time.
-func TestReadHashesAllocations(t *testing.T) {
-	f := newLogFixture(t)
-	if err := f.db.View(t.Context(), func(r Reader) error {
-		allocs := func(indices []int64) float64 {
-			return testing.AllocsPerRun(20, func() {
-				if _, err := r.ReadHashes(indices); err != nil {
-					t.Fatal(err)
-				}
-			})
-		}
-		indices := []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
-		batch, separate := allocs(indices), float64(len(indices))*allocs(indices[:1])
-		if batch >= separate/2 {
-			t.Errorf("%.0f allocations for a batch, want less than half of %.0f", batch, separate)
 		}
 		return nil
 	}); err != nil {

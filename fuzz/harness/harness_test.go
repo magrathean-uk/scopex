@@ -14,30 +14,6 @@ import (
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
-var targets = map[string]func([]byte){
-	"bundle_decode_verify": BundleDecodeVerify,
-	"scope_match":          ScopeMatch,
-	"pdfcarrier_extract":   PDFCarrierExtract,
-	"extract":              Extract,
-}
-
-// The seed corpora are regression inputs: every seed must pass every oracle.
-func TestSeeds(t *testing.T) {
-	for target, run := range targets {
-		files, err := filepath.Glob(filepath.Join("..", "seeds", target, "*"))
-		if err != nil || len(files) == 0 {
-			t.Fatalf("%s: no seeds (%v)", target, err)
-		}
-		for _, file := range files {
-			data, err := os.ReadFile(file)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Run(target+"/"+filepath.Base(file), func(t *testing.T) { run(data) })
-		}
-	}
-}
-
 type answer struct {
 	status verify.Status
 	reason verify.Reason
@@ -260,46 +236,33 @@ func TestCarriersAreRead(t *testing.T) {
 	}
 }
 
-// Regressions: every file under fuzz/regressions/<target>/ must pass (empty until a finding is fixed).
-func TestRegressions(t *testing.T) {
-	for target, run := range targets {
-		files, _ := filepath.Glob(filepath.Join("..", "regressions", target, "*"))
-		for _, file := range files {
-			data, err := os.ReadFile(file)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Run(target+"/"+filepath.Base(file), func(t *testing.T) { run(data) })
-		}
-	}
-}
-
-func BenchmarkSeeds(b *testing.B) {
-	for target, run := range targets {
-		files, _ := filepath.Glob(filepath.Join("..", "seeds", target, "*"))
-		for _, file := range files {
-			data, err := os.ReadFile(file)
-			if err != nil {
-				b.Fatal(err)
-			}
-			b.Run(target+"/"+filepath.Base(file), func(b *testing.B) {
-				for range b.N {
-					run(data)
-				}
-			})
-		}
-	}
-}
-
 func FuzzBundleDecodeVerify(f *testing.F) { fuzz(f, "bundle_decode_verify", BundleDecodeVerify) }
 func FuzzScopeMatch(f *testing.F)         { fuzz(f, "scope_match", ScopeMatch) }
 func FuzzPDFCarrierExtract(f *testing.F)  { fuzz(f, "pdfcarrier_extract", PDFCarrierExtract) }
 func FuzzExtract(f *testing.F)            { fuzz(f, "extract", Extract) }
 
+// fuzz starts a target from its seeds and from the inputs of fixed findings. `go test` replays all of them, so each
+// has to pass every oracle.
 func fuzz(f *testing.F, target string, run func([]byte)) {
-	files, _ := filepath.Glob(filepath.Join("..", "seeds", target, "*"))
-	for _, file := range files {
-		if data, err := os.ReadFile(file); err == nil {
+	// The seeds are regression inputs, so a target without any would pass while it checks nothing.
+	for _, source := range []struct {
+		folder   string
+		required bool
+	}{{"seeds", true}, {"regressions", false}} {
+		files, err := filepath.Glob(filepath.Join("..", source.folder, target, "*"))
+		if err != nil {
+			f.Fatal(err)
+		}
+		// .gitkeep only keeps an empty folder in Git.
+		files = slices.DeleteFunc(files, func(file string) bool { return filepath.Base(file) == ".gitkeep" })
+		if source.required && len(files) == 0 {
+			f.Fatalf("%s: no seeds", target)
+		}
+		for _, file := range files {
+			data, err := os.ReadFile(file)
+			if err != nil {
+				f.Fatal(err)
+			}
 			f.Add(data)
 		}
 	}

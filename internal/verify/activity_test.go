@@ -39,18 +39,3 @@ func TestActivityAuthorisation(t *testing.T) {
 		}
 	}
 }
-
-func TestRequireTesterGivesTesterUnbound(t *testing.T) {
-	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
-	f.policy.RequireTester = true
-	v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, nil)
-	if v.Status != TesterNotBound || v.TesterBound || !hasReason(v, TesterProofRequired) {
-		t.Fatalf("unbound tester under RequireTester: %+v", v)
-	}
-	// Warnings collected earlier must not survive as a valid-with-warnings status.
-	f.policy.RequireIndependentIdentity = true
-	v = VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, nil)
-	if v.Status != TesterNotBound {
-		t.Fatalf("warned and unbound tester: %+v", v)
-	}
-}

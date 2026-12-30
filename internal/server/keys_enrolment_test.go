@@ -429,6 +429,13 @@ func TestCeremonyFloodStaysWithItsOrganisation(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, fakeOrigin+"/", nil)
 	other := f.signInAs("other")
 	r.AddCookie(other.cookie)
+	// One member stops at its own quota, long before its organisation's.
+	for range 2 * ceremonyQuota {
+		expect(t, f.org(other, http.MethodPost, "/v1/org/keys/webauthn/options", nil), http.StatusOK)
+	}
+	if n := f.app.registrations.Len(); n != ceremonyQuota+1 {
+		t.Fatalf("one member holds %d registrations", n-1)
+	}
 	for i := range 2 * orgCeremonyQuota {
 		a := actor{org: other.org, principal: fmt.Sprintf("principal-%d", i/ceremonyQuota)}
 		for _, c := range []ceremony{{purpose: registerPasskey}, {purpose: revokeGrant, grantID: fmt.Sprintf("grant-%d", i), keyID: "key-x"}} {

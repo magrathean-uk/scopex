@@ -103,6 +103,10 @@ func TestFullDiskFailsReadiness(t *testing.T) {
 	full.Store(false)
 	f.setClock(time.Now().Add(time.Minute))
 	expect(t, f.call(http.MethodGet, "/readyz", nil, nil, nil), http.StatusOK)
+
+	// A clock behind the head of the log is not ready either.
+	f.setClock(time.Now().Add(-24 * time.Hour))
+	f.notReady("clock")
 }
 
 // On a full disk a small write can still fit where a revocation does not, so it is
@@ -144,11 +148,4 @@ func TestSmallWriteDoesNotEndAFullDisk(t *testing.T) {
 	if left := f.count("SELECT count(*) FROM sqlite_schema WHERE name='server_probe'"); left != 0 {
 		t.Fatal("the scratch table is still there")
 	}
-}
-
-func TestClockBehindTheHeadIsNotReady(t *testing.T) {
-	f := newServer(t, nil, Options{})
-	f.login("alice")
-	f.setClock(time.Now().Add(-24 * time.Hour))
-	f.notReady("clock")
 }

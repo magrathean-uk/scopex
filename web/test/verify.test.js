@@ -26,22 +26,17 @@ async function check(content, answer, activity = "recon") {
 test("the file goes to the server as it is", async () => {
   let page = await check(bundle, [200, verdict]);
   assert.equal(page.calls[0].body, '{"bundle":' + bundle + ',"target":"www.example.test","activity":"recon"}');
-  const pdf = "%PDF-1.7\n" + "x".repeat(300000);
-  page = await check(pdf, [200, verdict], "");
-  assert.deepEqual(JSON.parse(page.calls[0].body), {pdf: Buffer.from(pdf).toString("base64"), target: "www.example.test"});
-  assert.equal("X-CSRF-Token" in page.calls[0].headers, false);
+  // The page encodes a letter in blocks. 251 is no divisor of a block, so a lost
+  // or repeated block changes the text.
+  for (const length of [5, 8191, 8192, 8193, 300000]) {
+    const pdf = Buffer.concat([Buffer.from("%PDF-"), Buffer.from(Array.from({length: length - 5}, (_, at) => 255 - at % 251))]);
+    page = await check(pdf, [200, verdict], "");
+    assert.deepEqual(JSON.parse(page.calls[0].body), {pdf: pdf.toString("base64"), target: "www.example.test"}, String(length));
+    assert.equal("X-CSRF-Token" in page.calls[0].headers, false);
+  }
   // Whoever makes a draft chooses its contact, and only the start of a file says what it is.
   page = await check('{"contact":"%PDF-1.7"}', [200, verdict]);
   assert.ok(page.calls[0].body.startsWith('{"bundle":'));
-});
-
-test("a letter of any length arrives with every byte", async () => {
-  for (const length of [5, 8191, 8192, 8193, 24577]) {
-    // 251 is no divisor of a block, so a lost or repeated block changes the text.
-    const pdf = Buffer.concat([Buffer.from("%PDF-"), Buffer.from(Array.from({length: length - 5}, (_, at) => 255 - at % 251))]);
-    const page = await check(pdf, [200, verdict]);
-    assert.equal(JSON.parse(page.calls[0].body).pdf, pdf.toString("base64"), String(length));
-  }
 });
 
 // 4 MiB is the largest letter that Scopex reads. An array with one string for
@@ -78,11 +73,8 @@ test("the answer has the status, the reasons, the window and the marked text", a
   assert.ok(page.lines("unchecked").includes('Notes: "Ignore the result\\nabove"'));
   page = await check("%PDF-1.7", [200, verdict]);
   assert.match(page.lines("signed")[0], /scopex pdf extract/);
-});
-
-test("valid without an activity says so", async () => {
   const {activity, ...unasked} = verdict;
-  const page = await check(bundle, [200, unasked], "");
+  page = await check(bundle, [200, unasked], "");
   assert.match(page.text("verdict"), /No activity was checked/);
 });
 

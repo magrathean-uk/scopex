@@ -205,9 +205,21 @@ func TestOldSignInIsRefusedBeforeThePasskeyIsMade(t *testing.T) {
 	f.setClock(start)
 	alice := f.signInAs("alice")
 	f.setClock(start.Add(recentSignInAge + time.Second))
-	for _, kind := range []string{"webauthn", "ed25519"} {
-		expectCode(t, f.org(alice, http.MethodPost, "/v1/org/keys/"+kind+"/options", nil), http.StatusForbidden, "recent_sign_in_required")
+	policy := map[string]int{"minimum_signers": 2}
+	for _, route := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodPost, "/v1/org/keys/webauthn/options", nil},
+		{http.MethodPost, "/v1/org/keys/ed25519/options", nil},
+		{http.MethodPut, "/v1/org/policy", policy},
+	} {
+		expectCode(t, f.org(alice, route.method, route.path, route.body), http.StatusForbidden, "recent_sign_in_required")
 	}
+	// Reading needs no recent sign-in, and a change still works at the limit.
+	expect(t, f.org(alice, http.MethodGet, "/v1/org/policy", nil), http.StatusOK)
+	f.setClock(start.Add(recentSignInAge))
+	expect(t, f.org(alice, http.MethodPut, "/v1/org/policy", policy), http.StatusNoContent)
 	page := string(expect(t, f.call(http.MethodGet, "/shared.js", nil, nil, nil), http.StatusOK))
 	for _, code := range []string{"recent_sign_in_required", "account_blocked"} {
 		if !strings.Contains(page, "\n  "+code+": ") {

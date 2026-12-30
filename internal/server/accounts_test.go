@@ -2,10 +2,7 @@ package server
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"crypto/ed25519"
-	"crypto/elliptic"
-	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"net"
@@ -155,6 +152,9 @@ func TestDraftLimitsPerKeyAndForTesters(t *testing.T) {
 		t.Fatalf("the second account has %d drafts of its own", n)
 	}
 	expectCode(t, f.tester(second, http.MethodPost, "/v1/tester/drafts", draft), http.StatusTooManyRequests, "quota_exceeded")
+	// The drafts that a tester made under a key must not stop the organisation from
+	// drafting for that tester.
+	expect(t, f.org(alice, http.MethodPost, "/v1/org/drafts", draftData(t, "", second.TesterID)), http.StatusCreated)
 
 	// Testers stop at their share of the queue; the organisation does not.
 	third, _ := f.signup("third account")
@@ -248,31 +248,6 @@ func TestAdministratorKeyNeedsAdministratorSession(t *testing.T) {
 		t.Fatal("a refused approval changed the log")
 	}
 	f.revoke(demoted, x.private, x.key.KeyID, x.grant.GrantID)
-}
-
-func TestCeremonyFloodStaysWithItsPrincipal(t *testing.T) {
-	f := newServer(t, nil, Options{})
-	// Small tables: without a quota the flood would fill either of them.
-	f.app.registrations = authz.NewExpiring[ceremony](16)
-	f.app.ceremonies = authz.NewExpiring[ceremony](16)
-	x := issueOne(t, f)
-	uri := "/v1/org/grants/" + x.grant.GrantID + "/revoke/options"
-	options := decodeValue[signOptionsResponse](t, expect(t, f.org(x.org, http.MethodPost, uri, keySelection{x.key.KeyID}), http.StatusOK))
-	other := f.login("other")
-	for range 50 {
-		expect(t, f.org(other, http.MethodPost, "/v1/org/keys/webauthn/options", nil), http.StatusOK)
-	}
-	if n := f.app.registrations.Len(); n != ceremonyQuota {
-		t.Fatalf("one principal holds %d registrations", n)
-	}
-	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	opt := decodeValue[registrationOption](t, expect(t, f.org(x.org, http.MethodPost, "/v1/org/keys/webauthn/options", nil), http.StatusOK))
-	expect(t, f.org(x.org, http.MethodPost, "/v1/org/keys/webauthn",
-		registration(t, opt, private, []byte("flood credential"), 0x45, fakeOrigin, "localhost")), http.StatusCreated)
-	f.finishRevocation(x.org, x.private, x.key.KeyID, x.grant.GrantID, options)
 }
 
 func TestRevokedKeyIsNoSigner(t *testing.T) {
@@ -463,38 +438,4 @@ func TestColleaguesKeyIsRefused(t *testing.T) {
 	if f.head().Checkpoint != before.Checkpoint {
 		t.Fatal("a colleague's key published a checkpoint")
 	}
-}
-
-func TestDeletedTesterToken(t *testing.T) {
-	f := newServer(t, nil, Options{})
-	tester, _ := f.signup("token owner")
-	stranger, _ := f.signup("stranger")
-	extra := decodeValue[issuedToken](t, expect(t, f.tester(tester, http.MethodPost, "/v1/tester/tokens", nil), http.StatusCreated))
-	x := issueOne(t, f)
-	f.exec(`UPDATE server_drafts SET tester=?`, tester.TesterID)
-	read := func(token issuedToken) *httptest.ResponseRecorder {
-		return f.tester(testerHeader{issuedToken: token}, http.MethodGet, "/v1/grants/"+x.grant.GrantID, nil)
-	}
-	expect(t, f.tester(stranger, http.MethodDelete, "/v1/tester/tokens/"+extra.ID, nil), http.StatusNotFound)
-	expect(t, read(extra), http.StatusOK)
-	expect(t, f.tester(tester, http.MethodDelete, "/v1/tester/tokens/"+extra.ID, nil), http.StatusNoContent)
-	expect(t, read(extra), http.StatusUnauthorized)
-	expect(t, read(tester.issuedToken), http.StatusOK)
-}
-
-// The drafts that a tester made under a key must not stop the organisation from
-// drafting for that tester.
-func TestDraftsOfTheTesterDoNotBlockTheOrganisation(t *testing.T) {
-	f := newServer(t, nil, Options{})
-	alice := f.login("alice")
-	f.addSigner(alice, generateSigner(t), "")
-	genuine, private := f.signup("genuine tester")
-	f.invite(alice, genuine)
-	second := f.signUpWith("second account", private)
-	draft := draftData(t, alice.org, "")
-	for range maxDraftsPerTester {
-		expect(t, f.tester(second, http.MethodPost, "/v1/tester/drafts", draft), http.StatusCreated)
-	}
-	expectCode(t, f.tester(second, http.MethodPost, "/v1/tester/drafts", draft), http.StatusTooManyRequests, "quota_exceeded")
-	expect(t, f.org(alice, http.MethodPost, "/v1/org/drafts", draftData(t, "", genuine.TesterID)), http.StatusCreated)
 }

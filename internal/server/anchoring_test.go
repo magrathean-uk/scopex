@@ -37,9 +37,6 @@ func TestBitcoinExplorerAddress(t *testing.T) {
 			t.Errorf("explorer %q: requested %q, want %q (%v)", test.configured, requested, test.want, err)
 		}
 	}
-}
-
-func TestWitnessQuorumNeedsWitnesses(t *testing.T) {
 	if _, err := newAnchoring(&AnchoringConfig{WitnessQuorum: 1}, "test.sqlite", nil); err == nil {
 		t.Fatal("accepted a witness quorum without witnesses")
 	}

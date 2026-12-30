@@ -17,39 +17,6 @@ import (
 	"github.com/magrathean-uk/scopex/internal/tlog"
 )
 
-func TestURLExclusionOverlapsHostQuery(t *testing.T) {
-	exclusions := []grant.Exclusion{
-		{Type: grant.URL, Scheme: "https", Host: "admin.example.test", PathPrefix: "/"},
-		{Type: grant.URL, Scheme: "http", Host: "admin.example.test", Port: 8080, PathPrefix: "/private"},
-		{Type: grant.URL, Scheme: "http", Host: "192.0.2.5", Port: 8080, PathPrefix: "/"},
-		{Type: grant.URL, Scheme: "http", Host: "outside.test", PathPrefix: "/"},
-	}
-	f := makeFixture(t, tlog.IDPAdmin, 25*time.Minute, func(g *grant.Grant) { g.Exclusions = exclusions })
-	for _, tc := range []struct{ query, status string }{
-		{"ADMIN.example.test.", "target-partially-excluded"},
-		{"::ffff:192.0.2.5", "target-partially-excluded"},
-		{"https://admin.example.test/", "target-not-in-scope"},
-		{"http://192.0.2.5:8080/", "target-not-in-scope"},
-		{"outside.test", "target-not-in-scope"},
-	} {
-		t.Run(tc.query, func(t *testing.T) {
-			v := VerifyBytes(t.Context(), f.wire, tc.query, fixtureTime, f.policy, nil)
-			if string(v.Status) != tc.status {
-				t.Fatalf("got %s, want %s", v.Status, tc.status)
-			}
-			if v.Status == TargetPartiallyExcluded {
-				want := exclusions[:2]
-				if tc.query == "::ffff:192.0.2.5" {
-					want = exclusions[2:3]
-				}
-				if !slices.Equal(v.ExcludedSelectors, want) || !hasReason(v, TargetPartialExclusion) {
-					t.Fatalf("wrong partial exclusions: %+v", v)
-				}
-			}
-		})
-	}
-}
-
 func TestVerification(t *testing.T) {
 	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation)
 	ctx := context.Background()
@@ -96,6 +63,13 @@ func TestVerification(t *testing.T) {
 	policy.MinimumSigners = 1
 	policy.RequireTester = true
 	require(VerifyBytes(ctx, f.wire, allowedTarget, fixtureTime, policy, nil), TesterNotBound, TesterProofRequired)
+	// Warnings collected earlier must not survive as a valid-with-warnings status.
+	policy.RequireIndependentIdentity = true
+	v = VerifyBytes(ctx, f.wire, allowedTarget, fixtureTime, policy, nil)
+	require(v, TesterNotBound, TesterProofRequired)
+	if v.TesterBound {
+		t.Fatalf("warned and unbound tester counts as bound: %+v", v)
+	}
 	tampered := bytes.Replace(f.wire, []byte("Fixture Tester"), []byte("Untrusted Tester"), 1)
 	require(VerifyBytes(ctx, tampered, allowedTarget, fixtureTime, f.policy, nil), Invalid, SignatureInvalid)
 	tampered = bytes.Replace(f.wire, []byte(`"grant":{`), []byte(`"grant": { `), 1)
@@ -168,8 +142,14 @@ func TestTesterProofBindsVerifierGrantAndTarget(t *testing.T) {
 
 func TestURLExclusionsCoverPathAliases(t *testing.T) {
 	exclusion := grant.Exclusion{Type: grant.URL, Scheme: "https", Host: "ok.example.test", PathPrefix: "/admin"}
+	others := []grant.Exclusion{
+		{Type: grant.URL, Scheme: "https", Host: "admin.example.test", PathPrefix: "/"},
+		{Type: grant.URL, Scheme: "http", Host: "admin.example.test", Port: 8080, PathPrefix: "/private"},
+		{Type: grant.URL, Scheme: "http", Host: "192.0.2.5", Port: 8080, PathPrefix: "/"},
+		{Type: grant.URL, Scheme: "http", Host: "outside.test", PathPrefix: "/"},
+	}
 	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation, func(g *grant.Grant) {
-		g.Exclusions = []grant.Exclusion{exclusion}
+		g.Exclusions = append([]grant.Exclusion{exclusion}, others...)
 	})
 	for _, path := range []string{"/Admin", "/admin.", "/Admin%20/child", "/%61DMIN..//child", "/public/../admin", "/public/%2e%2e/ADMIN./child", "/./admin"} {
 		t.Run(path, func(t *testing.T) {
@@ -181,23 +161,33 @@ func TestURLExclusionsCoverPathAliases(t *testing.T) {
 	}
 	// The signer fenced off a path of an application, which another scheme or
 	// port of the host may serve as well.
+	fenced := []grant.Exclusion{exclusion}
 	for _, tc := range []struct {
 		target string
 		status Status
 		reason Reason
+		named  []grant.Exclusion
 	}{
-		{"https://ok.example.test/administrator", Valid, ""},
-		{"https://ok.example.test:8080/Admin.", TargetPartiallyExcluded, TargetPartialExclusion},
-		{"http://ok.example.test/admin/users", TargetPartiallyExcluded, TargetPartialExclusion},
-		{"http://ok.example.test/administrator", Valid, ""},
-		{"https://ok.example.test/", Valid, ExclusionBelowTarget},
-		{"http://ok.example.test", Valid, ExclusionBelowTarget},
+		{"https://ok.example.test/administrator", Valid, "", nil},
+		{"https://ok.example.test:8080/Admin.", TargetPartiallyExcluded, TargetPartialExclusion, fenced},
+		{"http://ok.example.test/admin/users", TargetPartiallyExcluded, TargetPartialExclusion, fenced},
+		{"http://ok.example.test/administrator", Valid, "", nil},
+		{"https://ok.example.test/", Valid, ExclusionBelowTarget, fenced},
+		{"http://ok.example.test", Valid, ExclusionBelowTarget, fenced},
+		// A query for a host overlaps every URL exclusion on it, also when an
+		// IPv4-mapped address spells the host.
+		{"ADMIN.example.test.", TargetPartiallyExcluded, TargetPartialExclusion, others[:2]},
+		{"::ffff:192.0.2.5", TargetPartiallyExcluded, TargetPartialExclusion, others[2:3]},
+		{"https://admin.example.test/", TargetNotInScope, TargetExcluded, nil},
+		{"http://192.0.2.5:8080/", TargetNotInScope, TargetExcluded, nil},
+		// Partly excluded is an answer about a target of the grant only.
+		{"outside.test", TargetNotInScope, TargetUnmatched, nil},
 	} {
 		v := VerifyBytes(t.Context(), f.wire, tc.target, fixtureTime, f.policy, nil)
 		if v.Status != tc.status || (tc.reason != "" && !hasReason(v, tc.reason)) {
 			t.Errorf("%s: got %s %v, want %s %s", tc.target, v.Status, v.Reasons, tc.status, tc.reason)
 		}
-		if named := slices.Equal(v.ExcludedSelectors, []grant.Exclusion{exclusion}); named != (tc.reason != "") {
+		if !slices.Equal(v.ExcludedSelectors, tc.named) {
 			t.Errorf("%s: verdict names the exclusions %+v", tc.target, v.ExcludedSelectors)
 		}
 	}
@@ -275,15 +265,6 @@ func TestAssertedTargetsWarn(t *testing.T) {
 	}
 }
 
-func TestRetiredSignerWarnsEvenWhenStrong(t *testing.T) {
-	f := makeFixture(t, tlog.IDPAdmin, 25*time.Minute)
-	f.policy.RequireStrongSigners = true
-	v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, nil)
-	if v.Status != ValidWithWarnings || !hasReason(v, KeyRevokedAfterIssuance) {
-		t.Fatalf("retired admin key did not warn: %+v", v)
-	}
-}
-
 type testRevocations struct {
 	at  time.Time
 	err error
@@ -331,6 +312,13 @@ func TestKeyRevocationAndMemberAssurance(t *testing.T) {
 		if v.Status != Invalid || !hasReason(v, SignerAssuranceInsufficient) {
 			t.Fatalf("unexpected strong assurance verdict: %+v", v)
 		}
+	}
+	// A retired key warns, however strong it is.
+	f := makeFixture(t, tlog.IDPAdmin, 25*time.Minute)
+	f.policy.RequireStrongSigners = true
+	v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, nil)
+	if v.Status != ValidWithWarnings || !hasReason(v, KeyRevokedAfterIssuance) {
+		t.Fatalf("retired admin key did not warn: %+v", v)
 	}
 }
 
@@ -522,27 +510,6 @@ func TestPasskeyBundle(t *testing.T) {
 			t.Errorf("%s: got %s %v, want %s %s", tc.name, v.Status, v.Reasons, tc.status, tc.reason)
 		}
 	}
-}
-
-func FuzzBundleDecodeAndVerify(f *testing.F) {
-	_, public := logKeys(f)
-	policy := Policy{LogOrigin: fixtureOrigin, LogVerifierKey: public}
-	for _, name := range []string{"v1/bundle.json", "bundle.json"} {
-		f.Add(readGolden(f, name), allowedTarget)
-	}
-	f.Add([]byte(`{"v":1}`), "")
-	f.Add([]byte{}, "http://[::1]/")
-	f.Fuzz(func(t *testing.T, wire []byte, target string) {
-		v := VerifyBytes(context.Background(), wire, target, fixtureTime, policy, nil)
-		if v.V != VerdictVersion || v.Status == "" {
-			t.Fatal("verification returned an incomplete verdict")
-		}
-		if b, err := bundle.Decode(wire); err == nil {
-			if typed := Verify(context.Background(), b, target, fixtureTime, policy, nil); typed.Status != v.Status {
-				t.Fatalf("typed and wire verification differ: %s and %s", typed.Status, v.Status)
-			}
-		}
-	})
 }
 
 // Anybody can send a bundle. An array with far more elements than any valid one

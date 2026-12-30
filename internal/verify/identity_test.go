@@ -66,30 +66,6 @@ func signerRecord(t *testing.T, f fixture) string {
 	return dnsRecord(signerFingerprint(t, f))
 }
 
-// An operator-minted domain-control key must not pass RequireStrongSigners
-// once the verifier checks DNS itself.
-func TestDNSIdentityDowngradesUnbackedDomainControl(t *testing.T) {
-	f := makeFixture(t, tlog.SignerDomainControl, noKeyRevocation)
-	f.policy.RequireStrongSigners = true
-	resolver := &fakeTXT{records: map[string][]string{fixtureName: {"scopex-key=AAAA", "unrelated"}}}
-	f.policy.KeyIdentity = DNSIdentity{Resolver: resolver}
-	v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, nil)
-	if v.Status != Invalid || !hasReason(v, SignerAssuranceInsufficient) || !hasReason(v, DomainControlUnverified) ||
-		hasReason(v, KeyNotInDNS) || hasReason(v, IdentityLookupFailed) ||
-		v.Signers[0].Level != tlog.IDPMember || v.IdentityBasis != IdentityOperatorAttested {
-		t.Fatalf("unbacked domain-control key: %+v", v)
-	}
-	if len(resolver.names) != 1 || resolver.names[0] != fixtureName {
-		t.Fatalf("looked up %q", resolver.names)
-	}
-
-	f.policy.RequireStrongSigners = false
-	v = VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, nil)
-	if v.Status != ValidWithWarnings || !hasReason(v, SignerMemberAssurance) {
-		t.Fatalf("downgraded key without strong policy: %+v", v)
-	}
-}
-
 // Without a DNS check of the verifier's own, a logged domain-control level is
 // only what the operator says.
 func TestDomainControlNeedsACheck(t *testing.T) {
@@ -119,19 +95,6 @@ func TestDomainControlNeedsACheck(t *testing.T) {
 	v = Verify(t.Context(), b, allowedTarget, fixtureTime, policy, nil)
 	if v.Status != Valid || hasReason(v, DomainControlUnverified) {
 		t.Errorf("organisation level with a listed key: %+v", v)
-	}
-}
-
-func TestDNSIdentityAcceptsListedKey(t *testing.T) {
-	f := makeFixture(t, tlog.SignerDomainControl, noKeyRevocation)
-	f.policy.RequireStrongSigners, f.policy.RequireIndependentIdentity = true, true
-	other := dnsRecord(canon.Sum([]byte("another key")))
-	resolver := &fakeTXT{records: map[string][]string{fixtureName: {"other", other, " " + signerRecord(t, f) + " "}}}
-	f.policy.KeyIdentity = DNSIdentity{Resolver: resolver}
-	v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, nil)
-	if v.Status != Valid || v.IdentityBasis != IdentityDNSVerified || v.Signers[0].Level != tlog.SignerDomainControl ||
-		hasReason(v, IdentityOperatorAttestedReason) || hasReason(v, KeyNotInDNS) || hasReason(v, DomainControlUnverified) {
-		t.Fatalf("listed key: %+v", v)
 	}
 }
 
@@ -178,30 +141,36 @@ func TestDNSIdentityFollowsTheTargetDomain(t *testing.T) {
 	f.policy.RevocationStatus = log.status(t, fixtureTime)
 	f.policy.RequireIndependentIdentity = true
 	record := []string{signerRecord(t, f)}
+	// The signing key counts among other records and with space around it.
+	among := []string{"other", dnsRecord(canon.Sum([]byte("another key"))), " " + record[0] + " "}
 	const covering, unrelated = fixtureName, "_scopex.other.test."
 	for _, tc := range []struct {
 		name    string
 		target  string
 		records map[string][]string
+		strong  bool
 		status  Status
 		basis   IdentityBasis
 		level   tlog.SignerAssurance
 		lookups []string
 	}{
-		{"unrelated domain", allowedTarget, map[string][]string{unrelated: record},
+		{"unrelated domain", allowedTarget, map[string][]string{unrelated: record}, false,
 			ValidWithWarnings, IdentityOperatorAttested, tlog.IDPMember, []string{covering}},
-		{"covering domain", allowedTarget, map[string][]string{covering: record},
+		{"covering domain", allowedTarget, map[string][]string{covering: among}, true,
 			Valid, IdentityDNSVerified, tlog.SignerDomainControl, []string{covering}},
-		{"no org-domain target", "192.0.2.5", map[string][]string{covering: record, unrelated: record},
+		{"no org-domain target", "192.0.2.5", map[string][]string{covering: record, unrelated: record}, false,
 			ValidWithWarnings, IdentityOperatorAttested, tlog.SignerDomainControl, []string{covering, unrelated}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resolver := &fakeTXT{records: tc.records}
 			policy := f.policy
 			policy.KeyIdentity = DNSIdentity{Resolver: resolver}
+			policy.RequireStrongSigners = tc.strong
 			v := Verify(t.Context(), b, tc.target, fixtureTime, policy, nil)
 			if v.Status != tc.status || v.IdentityBasis != tc.basis || v.Signers[0].Level != tc.level ||
-				hasReason(v, DomainControlUnverified) != (tc.level == tlog.IDPMember) {
+				hasReason(v, DomainControlUnverified) != (tc.level == tlog.IDPMember) ||
+				hasReason(v, IdentityOperatorAttestedReason) != (tc.basis == IdentityOperatorAttested) ||
+				hasReason(v, KeyNotInDNS) {
 				t.Fatalf("got %+v", v)
 			}
 			slices.Sort(resolver.names)
@@ -297,33 +266,53 @@ type acceptIdentity struct{}
 func (acceptIdentity) VerifyIdentity(context.Context, tlog.Entry, []byte) error { return nil }
 
 // A resolver outage says nothing about the grant, so a strict policy must not
-// answer with the status of a forgery. It still denies.
+// answer with the status of a forgery. It still denies. An answer without the
+// key is another matter: an operator-minted domain-control key must not pass
+// RequireStrongSigners once the verifier checks DNS itself.
 func TestDNSFailureIsNotAMissingKey(t *testing.T) {
 	domainControl := makeFixture(t, tlog.SignerDomainControl, noKeyRevocation)
 	member := makeFixture(t, tlog.IDPMember, noKeyRevocation)
+	unlisted := func() *fakeTXT {
+		return &fakeTXT{records: map[string][]string{fixtureName: {"scopex-key=AAAA", "unrelated"}}}
+	}
 	for _, tc := range []struct {
 		name     string
 		f        fixture
 		resolver TXTResolver
 		strong   bool
+		failed   bool // the lookup failed
 		status   Status
 	}{
-		{"server failure", domainControl, &fakeTXT{broken: []string{fixtureName}}, false, ValidWithWarnings},
-		{"server failure, strong signers required", domainControl, &fakeTXT{broken: []string{fixtureName}}, true, Unverifiable},
-		{"no answer, strong signers required", domainControl, &fakeTXT{silent: []string{fixtureName}}, true, Unverifiable},
-		{"no resolver, strong signers required", domainControl, nil, true, Unverifiable},
+		{"server failure", domainControl, &fakeTXT{broken: []string{fixtureName}}, false, true, ValidWithWarnings},
+		{"server failure, strong signers required", domainControl, &fakeTXT{broken: []string{fixtureName}}, true, true, Unverifiable},
+		{"no answer, strong signers required", domainControl, &fakeTXT{silent: []string{fixtureName}}, true, true, Unverifiable},
+		{"no resolver, strong signers required", domainControl, nil, true, true, Unverifiable},
 		// DNS could not have helped: the log itself claims no more than a member.
-		{"member key, strong signers required", member, &fakeTXT{broken: []string{fixtureName}}, true, Invalid},
+		{"member key, strong signers required", member, &fakeTXT{broken: []string{fixtureName}}, true, true, Invalid},
+		{"answered, not listed", domainControl, unlisted(), false, false, ValidWithWarnings},
+		{"answered, not listed, strong signers required", domainControl, unlisted(), true, false, Invalid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			policy := tc.f.policy
 			policy.RequireStrongSigners = tc.strong
-			policy.KeyIdentity = DNSIdentity{Resolver: tc.resolver, Timeout: 20 * time.Millisecond}
+			dns := DNSIdentity{Resolver: tc.resolver}
+			if tc.failed {
+				dns.Timeout = 20 * time.Millisecond
+			}
+			policy.KeyIdentity = dns
 			start := time.Now()
 			v := VerifyBytes(t.Context(), tc.f.wire, allowedTarget, fixtureTime, policy, nil)
-			if v.Status != tc.status || !hasReason(v, IdentityLookupFailed) || hasReason(v, KeyNotInDNS) ||
-				hasReason(v, SignerAssuranceInsufficient) != tc.strong || time.Since(start) > 2*time.Second {
+			claimed := tc.f.bundle.Keys[0].Enrolment.Entry.Assurance
+			if v.Status != tc.status || hasReason(v, IdentityLookupFailed) != tc.failed || hasReason(v, KeyNotInDNS) ||
+				hasReason(v, SignerAssuranceInsufficient) != tc.strong || hasReason(v, SignerMemberAssurance) == tc.strong ||
+				hasReason(v, DomainControlUnverified) != (claimed == tlog.SignerDomainControl) ||
+				v.Signers[0].Level != tlog.IDPMember || v.IdentityBasis != IdentityOperatorAttested ||
+				time.Since(start) > 2*time.Second {
 				t.Fatalf("got %+v after %v", v, time.Since(start))
+			}
+			// Only an answered lookup is sure to have ended.
+			if r, ok := tc.resolver.(*fakeTXT); ok && !tc.failed && !slices.Equal(r.names, []string{fixtureName}) {
+				t.Fatalf("looked up %q", r.names)
 			}
 		})
 	}

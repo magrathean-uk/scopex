@@ -1,16 +1,13 @@
 package evidence_test
 
 import (
-	"context"
 	"errors"
-	"maps"
 	"slices"
 	"testing"
 	"time"
 
 	"golang.org/x/mod/sumdb/note"
 
-	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/evidence"
 	"github.com/magrathean-uk/scopex/internal/logsign"
 	"github.com/magrathean-uk/scopex/internal/logsign/logtest"
@@ -21,7 +18,7 @@ import (
 
 // grantLog is a log with a grant signed by key "a", and with a key "b" of the
 // same organisation that signed nothing.
-func grantLog(t *testing.T) (l *logtest.Log, grantID string, q verify.RevocationQuery, revoke func(store.Writer) error) {
+func grantLog(t *testing.T) (l *logtest.Log, q verify.RevocationQuery, revoke func(store.Writer) error) {
 	t.Helper()
 	l = logtest.New(t)
 	l.Append(t, logtest.Time, logtest.Register(logtest.OrgID, "example.test"), l.AddKey(t, "a"), l.AddKey(t, "b"))
@@ -29,7 +26,7 @@ func grantLog(t *testing.T) (l *logtest.Log, grantID string, q verify.Revocation
 	cp := l.Append(t, logtest.Time, issue)
 	q = verify.RevocationQuery{V: verify.RevocationStatusVersion, OrgID: logtest.OrgID, GrantDigest: logtest.Digest(t, g),
 		SignerKeyIDs: []string{"a"}, From: cp.Head.Size}
-	return l, g.GrantID, q, l.RevokeGrant(t, g, "b", logtest.Time)
+	return l, q, l.RevokeGrant(t, g, "b", logtest.Time)
 }
 
 func status(t *testing.T, l *logtest.Log, q verify.RevocationQuery, signer *logsign.Signer) (verify.RevocationStatus, error) {
@@ -39,7 +36,7 @@ func status(t *testing.T, l *logtest.Log, q verify.RevocationQuery, signer *logs
 }
 
 func TestStatus(t *testing.T) {
-	l, _, q, revoke := grantLog(t)
+	l, q, revoke := grantLog(t)
 	absence := func(s verify.RevocationStatus, size int64, grant bool, keys []string) {
 		t.Helper()
 		want, err := verify.AbsenceNote(s.Checkpoint, size, q, grant, keys)
@@ -90,10 +87,22 @@ func TestStatus(t *testing.T) {
 	if err != nil || len(s.Revocations) != 2 || s.NotRevoked != "" {
 		t.Errorf("with everything revoked there is no absence to state: %+v (%v)", s, err)
 	}
+
+	// The signer's own key revoked the grant and is revoked: its one record serves both proofs.
+	own := logtest.New(t)
+	own.Append(t, logtest.Time, logtest.Register(logtest.OrgID, "example.test"), own.AddKey(t, "a"))
+	g, issue := own.Issue(t, "a")
+	q.From = own.Append(t, logtest.Time, issue).Head.Size
+	q.GrantDigest = logtest.Digest(t, g)
+	own.Append(t, logtest.Time, own.RevokeGrant(t, g, "a", logtest.Time), own.RevokeKey("a", logtest.Time.Add(time.Second)))
+	s, err = status(t, own, q, own.Signer)
+	if err != nil || len(s.Revocations) != 2 || s.NotRevoked != "" || s.RevokingKey == nil || s.RevokingKey.Entry.KeyID != "a" {
+		t.Errorf("revoked by the signer's key: %+v (%v)", s, err)
+	}
 }
 
 func TestStatusQueryMustMatchTheGrant(t *testing.T) {
-	l, _, q, _ := grantLog(t)
+	l, q, _ := grantLog(t)
 	for name, change := range map[string]func(*verify.RevocationQuery){
 		"other signer":            func(q *verify.RevocationQuery) { q.SignerKeyIDs = []string{"b"} },
 		"no signer":               func(q *verify.RevocationQuery) { q.SignerKeyIDs = nil },
@@ -118,73 +127,6 @@ func TestStatusQueryMustMatchTheGrant(t *testing.T) {
 	}
 }
 
-// countedStore counts how often each grant and key is read.
-type countedStore struct {
-	store.Store
-	reads map[string]int
-}
-
-type countedReader struct {
-	store.Reader
-	reads map[string]int
-}
-
-func (s countedStore) View(ctx context.Context, fn func(store.Reader) error) error {
-	return s.Store.View(ctx, func(r store.Reader) error { return fn(countedReader{r, s.reads}) })
-}
-
-func (r countedReader) GrantStatus(orgID string, digest canon.Digest) (store.Record, *store.Record, error) {
-	r.reads["grant"]++
-	return r.Reader.GrantStatus(orgID, digest)
-}
-
-func (r countedReader) Key(orgID, keyID string) (store.Key, error) {
-	r.reads["key "+keyID]++
-	return r.Reader.Key(orgID, keyID)
-}
-
-func TestStatusReadsEachRecordOnce(t *testing.T) {
-	for _, tc := range []struct {
-		revokedBy string // Empty for a grant in force.
-		want      map[string]int
-	}{
-		{"", map[string]int{"grant": 1, "key a": 1}},
-		{"a", map[string]int{"grant": 1, "key a": 1}},
-		{"b", map[string]int{"grant": 1, "key a": 1, "key b": 1}},
-	} {
-		t.Run("revoked by "+tc.revokedBy, func(t *testing.T) {
-			l := logtest.New(t)
-			l.Append(t, logtest.Time, logtest.Register(logtest.OrgID, "example.test"), l.AddKey(t, "a"), l.AddKey(t, "b"))
-			g, issue := l.Issue(t, "a")
-			from := l.Append(t, logtest.Time, issue).Head.Size
-			revocations := 0
-			if tc.revokedBy != "" {
-				// The signer's key is revoked too: its record serves both proofs.
-				l.Append(t, logtest.Time, l.RevokeGrant(t, g, tc.revokedBy, logtest.Time), l.RevokeKey("a", logtest.Time.Add(time.Second)))
-				revocations = 2
-			}
-			counted := countedStore{l.Store, make(map[string]int)}
-			lookup := evidence.Revocations{Store: counted, Signer: l.Signer, Now: func() time.Time { return logtest.Time }}
-			q := verify.RevocationQuery{V: verify.RevocationStatusVersion, OrgID: logtest.OrgID, GrantDigest: logtest.Digest(t, g),
-				SignerKeyIDs: []string{"a"}, From: from}
-			// The second request must read again: the log can have changed.
-			for range 2 {
-				clear(counted.reads)
-				s, err := lookup.LookupRevocations(t.Context(), q)
-				if err != nil || len(s.Revocations) != revocations || (s.NotRevoked == "") != (revocations == 2) {
-					t.Fatalf("got %+v (%v)", s, err)
-				}
-				if s.RevokingKey != nil && s.RevokingKey.Entry.KeyID != tc.revokedBy {
-					t.Errorf("revoking key %q", s.RevokingKey.Entry.KeyID)
-				}
-				if !maps.Equal(counted.reads, tc.want) {
-					t.Errorf("reads %v, want %v", counted.reads, tc.want)
-				}
-			}
-		})
-	}
-}
-
 func TestStatusIsNotSignedFromADamagedLog(t *testing.T) {
 	for _, tc := range []struct {
 		name, change string
@@ -198,7 +140,7 @@ func TestStatusIsNotSignedFromADamagedLog(t *testing.T) {
 		{"tree hash changed", "UPDATE hashes SET hash = zeroblob(32) WHERE idx = 6", logsign.ErrHeadMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			l, _, q, revoke := grantLog(t)
+			l, q, revoke := grantLog(t)
 			l.Append(t, logtest.Time, revoke)
 			l.Exec(t, tc.change)
 			if s, err := status(t, l, q, l.Signer); !errors.Is(err, tc.want) {
@@ -208,29 +150,8 @@ func TestStatusIsNotSignedFromADamagedLog(t *testing.T) {
 	}
 }
 
-// The verifier has to accept what this package builds.
-func TestBundleAndStatusVerify(t *testing.T) {
-	l, grantID, _, revoke := grantLog(t)
-	b, err := evidence.Build(t.Context(), l.Store, grantID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	policy := verify.Policy{LogOrigin: logtest.Origin, LogVerifierKey: l.Signer.VerifierKey(),
-		RevocationStatus: evidence.Revocations{Store: l.Store, Signer: l.Signer, Now: func() time.Time { return logtest.Time }}}
-	check := func() verify.Verdict {
-		return verify.Verify(t.Context(), b, logtest.Target, logtest.Time, policy, nil)
-	}
-	if v := check(); v.Status != verify.Valid {
-		t.Fatalf("a grant in force: %+v", v)
-	}
-	l.Append(t, logtest.Time, revoke)
-	if v := check(); v.Status != verify.Revoked || slices.Contains(v.Reasons, verify.RevocationUnverified) {
-		t.Fatalf("a revoked grant: %+v", v)
-	}
-}
-
 func TestBundleNeedsACheckpointThatCoversTheGrant(t *testing.T) {
-	l, _, _, _ := grantLog(t)
+	l, _, _ := grantLog(t)
 	g, issue := l.Issue(t, "a")
 	l.Append(t, logtest.Time, issue)
 	if err := l.Store.View(t.Context(), func(r store.Reader) error {

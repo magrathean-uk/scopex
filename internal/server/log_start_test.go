@@ -84,6 +84,10 @@ func TestRefusedStartNamesItsCause(t *testing.T) {
 			if err := f.startWith(change); err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("got %v, want %q", err, test.want)
 			}
+			// A wrong path must not get a new database, or a second log.
+			if _, err := os.Stat(f.config.Database + ".elsewhere"); !os.IsNotExist(err) {
+				t.Fatal("the refused start left a database behind")
+			}
 		})
 	}
 
