@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the image, starts it on a fresh volume with the example configuration
 # and puts the example proxy in front of it. Needs docker, openssl, curl and jq,
-# and the free loopback ports 443 and 8080. All keys are made here and deleted.
+# and the free ports 443 and 8080 of 127.0.0.1. All keys are made here and deleted.
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")/.."
@@ -13,8 +13,11 @@ fail() { printf '%s\n' "$1" >&2; exit 1; }
 cleanup() {
     local status=$?
     if [[ "$status" != 0 ]]; then
-        docker logs "$name" >&2 2>/dev/null || true
-        docker logs "$name-proxy" >&2 2>/dev/null || true
+        # nginx and scopexd write their errors to standard error, so keep both streams.
+        docker ps -a --filter "name=$name" --format '{{.Names}}: {{.Status}}' >&2 || true
+        ss -Hltn >&2 || true
+        docker logs "$name" >&2 || true
+        docker logs "$name-proxy" >&2 || true
     fi
     docker rm -f "$name" "$name-proxy" >/dev/null 2>&1 || true
     docker volume rm "$name" "$name-key" >/dev/null 2>&1 || true
@@ -56,11 +59,20 @@ start "$gateway/32" # The log and the volume survive a restart without the flag.
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=scopex.example.test \
     -addext subjectAltName=DNS:scopex.example.test -keyout "$work/scopex.key" -out "$work/scopex.pem" 2>/dev/null
+docker run --rm --network none -v "$work:/etc/nginx/tls:ro" \
+    -v "$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro" "$nginx" nginx -t -q
+# Some GitHub runners have a proxy of their own on 127.0.0.2:443, and then nginx
+# cannot take the port on every address. Only the listen lines differ from the example.
+sed -e 's/^    listen 443 ssl;$/    listen 127.0.0.1:443 ssl;/' -e '/^    listen \[::\]:443 ssl;$/d' \
+    deploy/nginx.conf >"$work/nginx.conf"
+[[ "$(grep -E '^ *listen ' "$work/nginx.conf")" == '    listen 127.0.0.1:443 ssl;' ]] ||
+    fail 'The listen lines of deploy/nginx.conf changed. Adapt the lines above.'
 docker run -d --name "$name-proxy" --network host -v "$work:/etc/nginx/tls:ro" \
-    -v "$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro" "$nginx" >/dev/null
+    -v "$work/nginx.conf:/etc/nginx/conf.d/default.conf:ro" "$nginx" >/dev/null
 proxied=(curl -sS --noproxy '*' --max-time 10 --cacert "$work/scopex.pem" --resolve scopex.example.test:443:127.0.0.1)
 for ((attempt=0; attempt<120; attempt++)); do
     "${proxied[@]}" -f https://scopex.example.test/healthz >/dev/null 2>&1 && break
+    [[ "$(docker inspect -f '{{.State.Running}}' "$name-proxy")" == true ]] || fail 'The proxy stopped during its start.'
     sleep 0.5
 done
 "${proxied[@]}" -f 'https://scopex.example.test/healthz?secret=query-marker' >/dev/null
