@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +18,7 @@ import (
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/cosign"
+	"github.com/magrathean-uk/scopex/internal/tlog"
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
@@ -143,5 +147,75 @@ func TestConfigureRefusals(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Any process on this machine can reach the loopback address, so the program must
+// put the token check in front of its tools. The check has its own test in mcpserver.
+func TestHTTPAsksForTheToken(t *testing.T) {
+	const origin = "log.example.test/scopex"
+	dir, token := t.TempDir(), strings.Repeat("t", 43)
+	_, public, err := tlog.GenerateKey(origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--root", dir, "--dns-check=false", "--log-public-key", writeFile(t, dir, "log.pub", public, 0o644), "--origin", origin,
+		"--http", "127.0.0.1:0", "--http-token-file", writeFile(t, dir, "http.token", token, 0o600)}
+
+	// The program reports the port that it was given on standard error only.
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	stderr := os.Stderr
+	os.Stderr = writer
+	ctx, cancel := context.WithCancel(t.Context())
+	ended := make(chan error, 1)
+	go func() {
+		err := run(ctx, args)
+		writer.Close()
+		ended <- err
+	}()
+	defer func() {
+		cancel()
+		if err := <-ended; err != nil {
+			t.Errorf("the program ended with %v", err)
+		}
+		os.Stderr = stderr
+	}()
+	address := ""
+	for lines := bufio.NewScanner(reader); address == "" && lines.Scan(); {
+		if rest, ok := strings.CutPrefix(lines.Text(), "scopex-mcp listening on "); ok {
+			address = rest
+		}
+	}
+	if address == "" {
+		t.Fatal("the program does not listen")
+	}
+
+	for authorization, want := range map[string]int{
+		"":                      http.StatusUnauthorized,
+		"Bearer " + token + "t": http.StatusUnauthorized,
+		"Bearer " + token:       http.StatusOK,
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+address+"/mcp",
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if authorization != "" {
+			req.Header.Set("Authorization", authorization)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != want {
+			t.Errorf("authorization %q: HTTP %d, want %d", authorization, res.StatusCode, want)
+		}
 	}
 }

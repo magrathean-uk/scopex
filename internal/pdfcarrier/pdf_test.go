@@ -347,6 +347,21 @@ func TestExtractStopsWithItsContext(t *testing.T) {
 	}
 }
 
+// brokenContext makes the parser panic when it reads, as a fault in the PDF
+// library would.
+type brokenContext struct{ context.Context }
+
+func (brokenContext) Err() error { panic("a fault in the PDF library") }
+
+// The PDF library is not ours and gets hostile files. Its panic must refuse the
+// file, and must not end a server or an agent's tools.
+func TestExtractSurvivesAPanic(t *testing.T) {
+	_, pdf, _ := fixture(t)
+	if data, err := Extract(brokenContext{t.Context()}, pdf); data != nil || err != errPDF {
+		t.Errorf("got %d bytes and %v, want %v", len(data), err, errPDF)
+	}
+}
+
 func TestLetterEmbedsAFontWhereNeeded(t *testing.T) {
 	wire, pdf, _ := fixture(t)
 	if bytes.Contains(pdf, []byte("/FontFile2")) {
