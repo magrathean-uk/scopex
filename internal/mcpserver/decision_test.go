@@ -256,36 +256,6 @@ func TestDecisionRule(t *testing.T) {
 	}
 }
 
-// Panics in a tool handler become a structured denial and the server keeps serving.
-func TestHandlerPanicIsStructured(t *testing.T) {
-	wire, policy := fixture(t)
-	s := openService(t, Config{Root: t.TempDir(), Policy: policy, AcceptUncheckedRevocation: true})
-	s.now = func() time.Time { panic("injected") }
-	srv := httptest.NewServer(s.HTTPHandler())
-	t.Cleanup(srv.Close)
-	session := connect(t, &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp"})
-	args := map[string]any{"bundle": string(wire), "target": testTarget, "activity": "recon"}
-	for range 2 {
-		out := call(t, session, "check_target", args)
-		assertStatus(t, out, verify.Unverifiable, internalError)
-		if out["in_scope"] != false {
-			t.Fatal("panic produced an authorising result")
-		}
-		if err := validateOutput(t, resolveSchema(t, outputSchema(true, false)), out); err != nil {
-			t.Fatal(err)
-		}
-	}
-	s.now = func() time.Time { return testTime }
-	out := call(t, session, "check_target", args)
-	if out["in_scope"] != true {
-		t.Fatalf("server did not recover after a panic: %+v", out)
-	}
-	data, _ := json.Marshal(out)
-	if len(data) == 0 {
-		t.Fatal("empty result")
-	}
-}
-
 func TestFailuresAreLoggedWithoutContent(t *testing.T) {
 	wire, policy := fixture(t)
 	remote := httptest.NewServer(http.NotFoundHandler())

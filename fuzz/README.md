@@ -15,7 +15,7 @@ the go-118-fuzz-build shim out of the product `go.mod`, and the root checks (`go
 | `bundle_decode_verify` | 3 | raw bundle JSON | **Forgery oracle.** The oracle pins the throwaway log key and a passkey policy, and holds a universe of 7 really signed and logged bundles (`oracle/universe/`, from `gen`), one of them signed with a passkey. Any input that gets through `bundle.Decode` and `verify.Verify` far enough to authenticate (signatures, log proofs and bindings all accepted: the verdict carries untrusted text) must carry a grant byte-identical to one of the signed ones, with exactly that grant's signatures, organisation entry, key enrolments, issue entry, inclusion proofs and signed checkpoint. The verdict must state the logged assurance levels (domain-control only as idp-member, because no harness asks DNS) and the signed text, and for each of 11 concrete targets the status written down in `oracle/oracle.go`. Anything else is a finding: a `FORGERY:` message is a bypass, critical. |
 | `scope_match` | 3 | target selector, exclusion selector and query, one on each line | A query that a second, plain reading of the scope rules (`oracle/scope.go`) finds covered by the exclusion, or not covered by the target, is never authorised. |
 | `pdfcarrier_extract` | 3 | raw PDF | `Extract` returns inside 5 s in `go test` (its own context is 2 s; the libFuzzer build leaves hangs to libFuzzer's `-timeout`, see `harness/slowcap_fuzzbuild.go`), with a nil attachment on error and 1 byte to 2 MiB on success; whatever it extracts goes through the same forgery oracle; a bundle that decodes must survive `Build` then `Extract` byte for byte. |
-| `extract` | 2 | raw PDF | Mirrors the existing `FuzzExtract` in `internal/pdfcarrier`: back inside the time budget. Kept as its own target because its cheaper path (no bundle checks) gives more executions per second. |
+| `extract` | 2 | raw PDF | Only `Extract`: back inside the time budget. It is a target of its own because its cheaper path (no bundle checks) gives more executions per second. |
 
 Caps (also in `harness/harness.go`): input size = libFuzzer `-max_len` from `campaign.tsv` (the extractor refuses over 4 MiB
 on its own); per input the extractor runs under a 2 s context and `go test` fails an input that takes over 5 s (the libFuzzer build does not, only libFuzzer's `-timeout`, because instrumented and on a loaded core it is 20 to 60 times slower);
@@ -35,8 +35,7 @@ warnings, never the status.
 so that a tampered bundle has to be refused by the check meant for it and not by a later one. It holds the same for
 `dishonest/`: bundles with genuine signatures, proofs and checkpoint from a log whose entries do not fit the grant, each wrong
 in one respect (the entry of another organisation or grant, a wrong order or time, a key revoked before the issue).
-`oracle/oracle_test.go` checks genuine bundles outside their window, outside their hours and without a passkey policy, and hands
-the oracle what a verifier with one missing check would let through. The expected status of each universe bundle for each
+`oracle/oracle_test.go` hands the oracle what a verifier with one missing check would let through. The expected status of each universe bundle for each
 target is written by hand; the oracle panics at start-up if the verifier disagrees.
 
 The universe also includes bundles with a revoked key, a key of the level domain-control, two signers, a passkey, URL/CIDR/cloud/app selectors, business hours

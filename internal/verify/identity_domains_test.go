@@ -20,6 +20,9 @@ func TestIdentityDomainsCoverAllTargets(t *testing.T) {
 		{[]string{"a.example.test", "b.other.test"}, []string{"example.test", "other.test"}, nil},
 		{[]string{"app.example.test", "www.example.test"}, []string{"app.example.test", "example.test"}, []string{"example.test"}},
 		{[]string{"www.example.test", "app.example.test"}, []string{"app.example.test", "example.test"}, []string{"example.test"}},
+		// A public suffix covers the names but proves no owner, so its DNS may
+		// not accept a key.
+		{[]string{"app.example.test", "www.example.test"}, []string{"test", "example.test"}, []string{"example.test"}},
 	} {
 		g := grant.Grant{Targets: []grant.Target{target(tc.targets[0]), target(tc.targets[1])}}
 		got, ok := identityDomains(g, []int{0, 1}, tc.logged)

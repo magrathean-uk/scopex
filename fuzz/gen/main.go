@@ -357,7 +357,7 @@ func main() {
 		"seeds/bundle_decode_verify": bundleSeeds,
 		"seeds/scope_match":          scopeSeeds,
 		"seeds/pdfcarrier_extract":   pdfSeeds,
-		"seeds/extract":              pdfSeeds, // the existing FuzzExtract target takes the same carriers
+		"seeds/extract":              pdfSeeds, // the extract target takes the same carriers
 	}))
 }
 

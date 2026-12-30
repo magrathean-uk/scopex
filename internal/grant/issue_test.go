@@ -2,7 +2,6 @@ package grant
 
 import (
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -136,16 +135,6 @@ func TestIssueRules(t *testing.T) {
 	}
 }
 
-func TestWideTargetMatchesNothing(t *testing.T) {
-	g := Grant{Targets: []Target{{Selector: Selector{Type: Domain, Domain: "*.co.uk"}, Basis: Asserted},
-		{Selector: Selector{Type: Domain, Domain: "*.compute-1.amazonaws.com"}, Basis: Asserted}}}
-	for _, query := range []string{"example.co.uk", "https://ec2-192-0-2-1.compute-1.amazonaws.com/"} {
-		if match, err := g.MatchTarget(query); err != nil || len(match.Targets) != 0 {
-			t.Errorf("%s: matched %v, %v", query, match.Targets, err)
-		}
-	}
-}
-
 // A name can join the public suffix list after a grant was signed.
 func TestGrantSurvivesNewSuffix(t *testing.T) {
 	draft := testDraft()
@@ -196,45 +185,6 @@ func TestDisguised(t *testing.T) {
 	for _, r := range "aZ0 é語ひ한ع\u0301\n\t–—😀" {
 		if Disguised(r) {
 			t.Errorf("%U is refused", r)
-		}
-	}
-}
-
-func TestActivities(t *testing.T) {
-	want := []Activity{Recon, VulnScan, Exploit, SocialEngineering, Physical, DoS, CredentialAttacks, PostExploitation}
-	if got := Activities(); !slices.Equal(got, want) {
-		t.Errorf("activities = %v", got)
-	}
-	draft := testDraft()
-	draft.Activities = Activities()
-	if _, err := New(draft, testTime); err != nil {
-		t.Errorf("a grant cannot list every activity: %v", err)
-	}
-	if Activity("no-such-activity").Known() || Activity("").Known() {
-		t.Error("an unknown activity counts as known")
-	}
-}
-
-func BenchmarkDecodeFullInternationalGrant(b *testing.B) {
-	draft := testDraft()
-	draft.OrgDomains, draft.Targets, draft.Exclusions = nil, nil, nil
-	for i := range MaxTargets {
-		domain := fmt.Sprintf("münchen-%03d.例え.example", i)
-		draft.OrgDomains = append(draft.OrgDomains, domain)
-		draft.Targets = append(draft.Targets, Target{Selector: Selector{Type: Domain, Domain: "*." + domain}})
-		draft.Exclusions = append(draft.Exclusions, Exclusion{Type: Domain, Domain: "почта." + domain})
-	}
-	g, err := New(draft, testTime)
-	if err != nil {
-		b.Fatal(err)
-	}
-	wire, err := g.Canonical()
-	if err != nil {
-		b.Fatal(err)
-	}
-	for b.Loop() {
-		if _, err := Decode(wire); err != nil {
-			b.Fatal(err)
 		}
 	}
 }

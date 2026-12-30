@@ -316,13 +316,8 @@ func ParentDomains(domain string) []string {
 	return parents
 }
 
-// liesUnder reports a selector whose host name is the domain or a name below it.
-func (s Selector) liesUnder(domain string) bool {
-	name, ok := s.dnsName()
-	return ok && nameUnder(name, domain)
-}
-
-// liesUnderAny is liesUnder for a list. It reads the host name once.
+// liesUnderAny reports a selector whose host name is one of the domains or a
+// name below one. It reads the host name once.
 func (s Selector) liesUnderAny(domains []string) bool {
 	name, ok := s.dnsName()
 	return ok && slices.ContainsFunc(domains, func(domain string) bool { return nameUnder(name, domain) })

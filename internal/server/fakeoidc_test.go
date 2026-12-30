@@ -55,9 +55,12 @@ type fakeIdP struct {
 	outage    int // status that the token endpoint answers instead of a token
 }
 
+// A key for each server took half of the package's processor time.
+var idpKey = sync.OnceValues(func() (*rsa.PrivateKey, error) { return rsa.GenerateKey(rand.Reader, 2048) })
+
 func newFakeIdP(t *testing.T, origin string) *fakeIdP {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := idpKey()
 	if err != nil {
 		t.Fatal(err)
 	}

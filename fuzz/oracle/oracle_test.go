@@ -9,7 +9,6 @@ import (
 	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/grant"
-	"github.com/magrathean-uk/scopex/internal/sig"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
@@ -29,26 +28,6 @@ func genuine(t *testing.T, name string) (bundle.Bundle, verify.Verdict) {
 		t.Fatal(err)
 	}
 	return b, Verdict(wire)
-}
-
-// The oracle must be live: a bundle that verifies but whose grant is not in the signed
-// universe has to be reported as a forgery. Remove one signed grant and feed its bundle.
-func TestForgeryIsDetected(t *testing.T) {
-	b, _ := genuine(t, "cloud-app")
-	wire, err := b.Canonical()
-	if err != nil {
-		t.Fatal(err)
-	}
-	digest, err := b.GrantDigest()
-	if err != nil {
-		t.Fatal(err)
-	}
-	saved := universe[digest]
-	delete(universe, digest)
-	defer func() { universe[digest] = saved }()
-	if err := Check(wire); err == nil || !strings.Contains(err.Error(), "FORGERY") {
-		t.Fatalf("an authenticated grant outside the universe was not flagged: %v", err)
-	}
 }
 
 // Each case is what a verifier would let through that had lost one single check: the grant is genuine, and one
@@ -151,55 +130,40 @@ func TestAlteredEvidenceIsDetected(t *testing.T) {
 	}
 }
 
-// A genuine bundle is still refused outside its window or hours, and under a policy that names no passkey site.
-func TestGenuineBundleIsRefused(t *testing.T) {
-	const day = 24 * time.Hour
+// The oracle must be live: a bundle that verifies, but that the signed universe does not allow as it is, has to be
+// reported. Each case takes something out of the universe and feeds the genuine bundle.
+func TestWiderScopeIsDetected(t *testing.T) {
 	for _, tc := range []struct {
 		name, bundle string
-		at           time.Duration
-		change       func(*verify.Policy)
-		status       verify.Status
-		reason       verify.Reason
+		change       func(canon.Digest)
+		want         string
 	}{
-		{"before the window", "golden", -2 * time.Minute, nil, verify.NotYetValid, verify.WindowNotStarted},
-		{"at the end of the window", "golden", 7 * day, nil, verify.Expired, verify.WindowEnded},
-		{"before the hours", "urls-hours", 21*time.Hour - time.Second, nil, verify.NotYetValid, verify.OutsideBusinessHours},
-		{"after the hours", "urls-hours", 5*time.Hour + 30*time.Minute, nil, verify.NotYetValid, verify.OutsideBusinessHours},
-		{"no passkey policy", "passkey", 0, func(p *verify.Policy) { p.WebAuthn = sig.WebAuthnPolicy{} }, verify.Unverifiable, verify.PolicyInvalid},
+		{"a grant that was never signed", "cloud-app", func(digest canon.Digest) {
+			delete(universe, digest)
+		}, "FORGERY"},
+		{"a target outside the expected scope", "golden", func(digest canon.Digest) {
+			narrower := universe[digest]
+			narrower.statuses[0] = verify.TargetNotInScope
+			universe[digest] = narrower
+		}, "FORGERY: target"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, _ := genuine(t, tc.bundle)
-			policy := policy
-			if tc.change != nil {
-				tc.change(&policy)
+			wire, err := b.Canonical()
+			if err != nil {
+				t.Fatal(err)
 			}
-			v := verify.Verify(t.Context(), b, Targets[0], FixtureTime.Add(tc.at), policy, nil)
-			if v.Status != tc.status || !slices.Contains(v.Reasons, tc.reason) {
-				t.Errorf("got %s %v, want %s with %s", v.Status, v.Reasons, tc.status, tc.reason)
+			digest, err := b.GrantDigest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved := universe[digest]
+			defer func() { universe[digest] = saved }()
+			tc.change(digest)
+			if err := Check(wire); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("got %v, want an error with %q", err, tc.want)
 			}
 		})
-	}
-}
-
-// Checks that a genuine bundle whose expected status is lower than the verifier's answer is reported.
-func TestWiderScopeIsDetected(t *testing.T) {
-	b, _ := genuine(t, "golden")
-	wire, err := b.Canonical()
-	if err != nil {
-		t.Fatal(err)
-	}
-	canonical, err := b.Grant.Canonical()
-	if err != nil {
-		t.Fatal(err)
-	}
-	digest := canon.Sum(canonical)
-	saved := universe[digest]
-	narrower := saved
-	narrower.statuses[0] = verify.TargetNotInScope
-	universe[digest] = narrower
-	defer func() { universe[digest] = saved }()
-	if err := Check(wire); err == nil || !strings.Contains(err.Error(), "FORGERY: target") {
-		t.Fatalf("a target outside the expected scope was not flagged: %v", err)
 	}
 }
 

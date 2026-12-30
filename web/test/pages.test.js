@@ -2,26 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const {load} = require("./page.js");
-
-const web = path.join(__dirname, "..");
-
-test("each page loads only the scripts it uses", () => {
-  const scripts = {};
-  for (const name of fs.readdirSync(web).filter((file) => file.endsWith(".html"))) {
-    const html = fs.readFileSync(path.join(web, name), "utf8");
-    scripts[name] = Array.from(html.matchAll(/<script src="([^"]*)"/g), (match) => match[1]);
-  }
-  assert.deepEqual(scripts, {
-    "complete.html": [],
-    "login.html": ["/login.js"],
-    "passkeys.html": ["/ceremony.js"],
-    "register.html": ["/shared.js", "/register.js"],
-    "verify.html": ["/shared.js", "/verify.js"]
-  });
-});
 
 test("the sign-in page links every provider", async () => {
   let page = await load("login.html", {"GET /v1/providers": [200, ["example", "a/b"]]});

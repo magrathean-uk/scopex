@@ -596,11 +596,22 @@ func TestMonitorReportsRelatedRegistrations(t *testing.T) {
 			server := httptest.NewServer(publicLog(func() *memLog { return log }, public, nil))
 			defer server.Close()
 			var got []int64
+			fail := test.name == "same domain"
 			m := openMonitor(t, Config{Server: server.URL, OrgID: test.orgID, Domains: test.domains, LogPublicKey: public,
 				StatePath: filepath.Join(t.TempDir(), "state.json")}, func(_ context.Context, event Event) error {
+				if fail {
+					fail = false
+					return ErrDelivery
+				}
 				got = append(got, event.Index)
 				return nil
 			})
+			// A registration that was not delivered must not be passed over.
+			if fail {
+				if err := m.Poll(t.Context()); !errors.Is(err, ErrDelivery) {
+					t.Fatal(err)
+				}
+			}
 			for range 2 {
 				if err := m.Poll(t.Context()); err != nil {
 					t.Fatal(err)
@@ -610,29 +621,6 @@ func TestMonitorReportsRelatedRegistrations(t *testing.T) {
 				t.Fatalf("events %v, conflict %t, state %+v", got, m.Flagged(), m.state)
 			}
 		})
-	}
-}
-
-func TestMonitorRepeatsFailedRegistrationDelivery(t *testing.T) {
-	log, _ := openTestLog(t)
-	private, public := logKeys(t)
-	publish(t, log, private, baseTime, registerDomains("alpha", "example.test"))
-	server := httptest.NewServer(publicLog(func() *store.SQLite { return log }, public, nil))
-	defer server.Close()
-	attempts := 0
-	m := openMonitor(t, Config{Server: server.URL, Domains: []string{"example.test"}, LogPublicKey: public,
-		StatePath: filepath.Join(t.TempDir(), "state.json")}, func(context.Context, Event) error {
-		attempts++
-		if attempts == 1 {
-			return ErrDelivery
-		}
-		return nil
-	})
-	if err := m.Poll(t.Context()); !errors.Is(err, ErrDelivery) {
-		t.Fatal(err)
-	}
-	if err := m.Poll(t.Context()); err != nil || attempts != 2 {
-		t.Fatalf("registration was not delivered again: %d %v", attempts, err)
 	}
 }
 

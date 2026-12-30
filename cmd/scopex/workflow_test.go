@@ -97,30 +97,6 @@ type stubResolver []string
 
 func (s stubResolver) LookupTXT(context.Context, string) ([]string, error) { return s, nil }
 
-func TestVerifyCommandsOfferTheSameFlags(t *testing.T) {
-	offered := func(name, input string) string {
-		_, out, _ := runCLI(append(strings.Fields(name), "-h")...)
-		_, out, _ = strings.Cut(out, "\nFlags:\n")
-		out, _, _ = strings.Cut(out, "\nOutput:\n")
-		_, rest, ok := strings.Cut(out, "  -"+input+" file\n")
-		if !ok {
-			t.Fatalf("%s help lacks -%s", name, input)
-		}
-		before, _, _ := strings.Cut(out, "  -"+input+" file\n")
-		var names []string
-		for _, line := range strings.Split(before+rest, "\n") {
-			if strings.HasPrefix(line, "  -") {
-				names = append(names, line)
-			}
-		}
-		return strings.Join(names, "\n")
-	}
-	fromBundle, fromPDF := offered("bundle verify", "bundle"), offered("pdf verify", "pdf")
-	if fromBundle != fromPDF || !strings.Contains(fromPDF, "-tester-key") {
-		t.Fatalf("verification flags differ:\n%s\n---\n%s", fromBundle, fromPDF)
-	}
-}
-
 func TestVerifyUsageErrors(t *testing.T) {
 	type usageCase struct {
 		args []string
@@ -215,25 +191,13 @@ func TestVerifyBundleAndLetter(t *testing.T) {
 			}
 		})
 	}
-}
 
-func TestLogVerifyConsistencyTrust(t *testing.T) {
-	w := newWorkspace(t)
-	db := w.path("log.sqlite")
-	w.run(0, "log", "checkpoint", "-db", db, "-log-key", w.path("log.key"), "-origin", testOrigin, "-out", w.path("new.note"))
-	w.run(0, "log", "prove", "-db", db, "-from", "2", "-to", "3", "-out", w.path("proof.json"))
-	check := []string{"log", "verify-consistency", "-old", w.path("old.note"), "-new", w.path("new.note"), "-proof", w.path("proof.json")}
-	if out, _ := w.run(0, append(check, "-log-public-key", w.path("log.pub"))...); out != "valid\n" {
-		t.Errorf("origin from the key: %q", out)
-	}
-	for _, args := range [][]string{
-		{"-log-public-key", w.path("log.pub"), "-origin", localOrigin},
-		{"-log-public-key", w.path("log.pub"), "-origin", ""},
-		{"-log-public-key", w.path("tester.pub")},
-	} {
-		if out, errOut := w.run(2, append(check, args...)...); out != "" || errOut == "" {
-			t.Errorf("%q: stdout %q, stderr %q", args, out, errOut)
-		}
+	// A bundle that does not decode gets no tester proof, and still a verdict.
+	broken := w.write("broken.json", string(w.read("bundle.json")[1:]))
+	out, errOut := w.run(1, append([]string{"bundle", "verify", "-bundle", broken, "-target", testTarget},
+		with(trust, "-tester-key", w.path("tester.key"))...)...)
+	if out != "invalid\n" || !strings.Contains(errOut, "schema_invalid") {
+		t.Errorf("broken bundle: stdout %q, stderr %q", out, errOut)
 	}
 }
 

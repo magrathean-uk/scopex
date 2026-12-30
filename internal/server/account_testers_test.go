@@ -85,6 +85,15 @@ func TestTesterSeesAndEndsOtherTokens(t *testing.T) {
 	if len(list(tester.issuedToken)) != 1 || len(list(stranger.issuedToken)) != 1 {
 		t.Fatal("the wrong tokens were revoked")
 	}
+
+	// One token is ended by its ID, and only by its own account.
+	extra := decodeValue[issuedToken](t, expect(t, f.tester(tester, http.MethodPost, "/v1/tester/tokens", nil), http.StatusCreated))
+	expect(t, f.tester(stranger, http.MethodDelete, "/v1/tester/tokens/"+extra.ID, nil), http.StatusNotFound)
+	expect(t, f.tester(tester, http.MethodDelete, "/v1/tester/tokens/"+extra.ID, nil), http.StatusNoContent)
+	expect(t, f.tester(testerHeader{issuedToken: extra}, http.MethodGet, "/v1/tester/tokens", nil), http.StatusUnauthorized)
+	if len(list(tester.issuedToken)) != 1 {
+		t.Fatal("another token of the account ended too")
+	}
 }
 
 func TestOrganisationSeesInvitationsAndTesters(t *testing.T) {

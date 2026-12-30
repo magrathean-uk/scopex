@@ -183,33 +183,30 @@ func TestLogAndPolicyChecks(t *testing.T) {
 }
 
 func TestDailyHoursInVerdict(t *testing.T) {
-	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation, func(g *grant.Grant) {
-		g.Constraints.Flags = append(g.Constraints.Flags, grant.BusinessHoursOnly)
-		g.Constraints.BusinessHours = &grant.BusinessHours{Timezone: "UTC", Start: "12:00", End: "13:00"}
-	})
 	for _, tc := range []struct {
+		zone   string
 		at     time.Duration
 		status Status
-	}{{-time.Second, NotYetValid}, {0, Valid}, {time.Hour - time.Second, Valid}, {time.Hour, NotYetValid}} {
+	}{
+		{"UTC", -time.Second, NotYetValid},
+		{"UTC", 0, Valid},
+		{"UTC", time.Hour - time.Second, Valid},
+		{"UTC", time.Hour, NotYetValid},
+		// A build with an older time zone list must say so instead of calling a
+		// signed grant malformed or the moment forbidden.
+		{"Atlantis/Capital", 0, Unverifiable},
+	} {
+		f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation, func(g *grant.Grant) {
+			g.Constraints.Flags = append(g.Constraints.Flags, grant.BusinessHoursOnly)
+			g.Constraints.BusinessHours = &grant.BusinessHours{Timezone: tc.zone, Start: "12:00", End: "13:00"}
+		})
 		at := fixtureTime.Add(tc.at)
 		f.policy.RevocationStatus = f.log.status(t, slices.MaxFunc([]time.Time{fixtureTime, at}, time.Time.Compare))
 		v := VerifyBytes(t.Context(), f.wire, allowedTarget, at, f.policy, nil)
-		if v.Status != tc.status || hasReason(v, OutsideBusinessHours) != (tc.status == NotYetValid) {
-			t.Errorf("offset %s: got %s %v, want %s", tc.at, v.Status, v.Reasons, tc.status)
+		if v.Status != tc.status || hasReason(v, OutsideBusinessHours) != (tc.status == NotYetValid) ||
+			hasReason(v, TimezoneUnknown) != (tc.status == Unverifiable) {
+			t.Errorf("%s, offset %s: got %s %v, want %s", tc.zone, tc.at, v.Status, v.Reasons, tc.status)
 		}
-	}
-}
-
-// A build with an older time zone list must say so instead of calling a signed
-// grant malformed or the moment forbidden.
-func TestUnknownTimezoneIsUnverifiable(t *testing.T) {
-	f := makeFixture(t, tlog.IDPAdmin, noKeyRevocation, func(g *grant.Grant) {
-		g.Constraints.Flags = append(g.Constraints.Flags, grant.BusinessHoursOnly)
-		g.Constraints.BusinessHours = &grant.BusinessHours{Timezone: "Atlantis/Capital", Start: "00:00", End: "23:59"}
-	})
-	v := VerifyBytes(t.Context(), f.wire, allowedTarget, fixtureTime, f.policy, nil)
-	if v.Status != Unverifiable || !hasReason(v, TimezoneUnknown) {
-		t.Fatalf("got %+v", v)
 	}
 }
 

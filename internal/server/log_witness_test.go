@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/magrathean-uk/scopex/internal/anchor"
+	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/cosign"
 	"github.com/magrathean-uk/scopex/internal/logsign"
 )
@@ -110,22 +111,11 @@ func restoredFolder(t *testing.T, witness testWitness) (*httpFixture, cookieHead
 	return f, alice
 }
 
-func TestWitnessOfALargerTreeStopsSigning(t *testing.T) {
-	witness := newTestWitness(t, "witness.example.test")
-	f, alice := restoredFolder(t, witness)
-	if err := f.startWith(func(*Config) {}); err != nil {
-		t.Fatal(err)
-	}
-	// The restored checkpoint brings the cosignature of the witness with it.
-	eventually(t, "the word of the witness", func() bool { return f.app.witnessAhead.Load() != 0 })
-	f.signsNothing(alice, "log_behind_witness")
-	f.notReady("log_behind_witness")
-}
-
-// The restored log can grow before the witness answers. Then it is not smaller than
-// the witnessed tree any more, but it is still another history.
+// A restored log is smaller than the witnessed tree. It can grow before the witness
+// answers: then it is not smaller any more, but it is still another history. The
+// restored checkpoint brings the cosignature of the witness with it.
 func TestWitnessOfAnotherHistoryStopsSigning(t *testing.T) {
-	for name, writes := range map[string]int{"same size": 1, "larger": 2} {
+	for name, writes := range map[string]int{"smaller": 0, "same size": 1, "larger": 2} {
 		t.Run(name, func(t *testing.T) {
 			witness := newTestWitness(t, "witness.example.test")
 			f, alice := restoredFolder(t, witness)
@@ -144,7 +134,7 @@ func TestWitnessOfAnotherHistoryStopsSigning(t *testing.T) {
 			// Its silence afterwards takes nothing back.
 			witness.answer(nil)
 			f.logs.Reset()
-			eventually(t, "another round", func() bool { return strings.Count(f.logs.String(), "another history") > 1 })
+			eventually(t, "another round", func() bool { return strings.Count(f.logs.String(), "nothing is signed any more") > 1 })
 			f.signsNothing(alice, "log_behind_witness")
 		})
 	}
@@ -219,14 +209,22 @@ func TestNothingIsSignedBeforeTheWitnessesAnswer(t *testing.T) {
 }
 
 // One witness is enough for the quorum here. The other is asked again for the
-// same checkpoint, although nothing new is published.
+// same checkpoint, although nothing new is published. The bundles that are handed
+// out carry what the witnesses signed.
 func TestMissingWitnessIsAskedAgain(t *testing.T) {
 	first, second := newTestWitness(t, "first.example.test"), newTestWitness(t, "second.example.test")
 	f := newServer(t, withWitnesses(1, first, second), Options{})
 	first.watch(t, f)
-	f.login("alice")
+	x := issueOne(t, f)
 	eventually(t, "the first witness", func() bool { return f.cosignatures() == 1 })
 	second.watch(t, f)
 	eventually(t, "the second witness", func() bool { return f.cosignatures() == 2 })
 	expect(t, f.call(http.MethodGet, "/readyz", nil, nil, nil), http.StatusOK)
+	b, err := bundle.Decode(expect(t, f.tester(x.tester, http.MethodGet, "/v1/grants/"+x.grant.GrantID+"/bundle", nil), http.StatusOK))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Cosignatures) == 0 {
+		t.Fatal("served bundle carries no witness cosignature")
+	}
 }

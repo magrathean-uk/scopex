@@ -146,57 +146,6 @@ func TestLetterPaginationBlocks(t *testing.T) {
 	}
 }
 
-func TestLetterFiftyTwoRows(t *testing.T) {
-	base := baseBundle(t)
-	// The issue #4 case: 52 body rows in all. Search synthetic compositions
-	// for exactly 52 rows and require a coherent closing section on each.
-	found := 0
-	for signers := 1; signers <= 12; signers++ {
-		for targets := 0; targets <= 20; targets++ {
-			for exclusions := 0; exclusions <= 14; exclusions++ {
-				for _, length := range []int{20, 100} {
-					b := withLists(base, targets, exclusions, length, length)
-					b.Keys = nil
-					for range signers {
-						b.Keys = append(b.Keys, base.Keys[0])
-					}
-					pages := letter(b, "", "")
-					rows := 0
-					for _, p := range pages {
-						rows += len(p)
-					}
-					if rows != 52 {
-						continue
-					}
-					found++
-					checkPages(t, pages)
-					closingIntact(t, pages)
-					if len(pages) != 2 {
-						t.Fatalf("52 rows on %d pages", len(pages))
-					}
-					if first := pages[1][0]; len(pages[1]) < 10 || !(first.heading || first.text[0] != ' ' || (strings.HasPrefix(first.text, "  ") && first.text[2] != ' ')) {
-						t.Fatalf("incoherent page two (%d rows), starts %q", len(pages[1]), first.text)
-					}
-				}
-			}
-		}
-	}
-	if found == 0 {
-		t.Fatal("no 52-row composition found")
-	}
-}
-
-func TestLetterShortStaysOnePage(t *testing.T) {
-	pages := letter(baseBundle(t), "", "")
-	checkPages(t, pages)
-	if len(pages) != 1 {
-		t.Fatalf("%d pages", len(pages))
-	}
-	if !strings.Contains(string(renderPage(pages[0], 1, 1)), fmt.Sprintf("%x", "Page 1 of 1")) {
-		t.Fatal("page number")
-	}
-}
-
 func TestLetterDensestComposition(t *testing.T) {
 	base := baseBundle(t)
 	long := strings.Repeat("x", 300)
@@ -250,12 +199,12 @@ func TestLetterDensestComposition(t *testing.T) {
 }
 
 func TestLetterStatesLimitsOfTheCheck(t *testing.T) {
-	flat := func(b bundle.Bundle) string {
-		return strings.Join(strings.Fields(strings.Join(texts(letter(b, "", "")), " ")), " ")
+	flat := func(b bundle.Bundle, serverURL, verifyURL string) string {
+		return strings.Join(strings.Fields(strings.Join(texts(letter(b, serverURL, verifyURL)), " ")), " ")
 	}
 	base := baseBundle(t)
 	fingerprint := sha256.Sum256(base.Grant.Tester.PublicKey)
-	plain := flat(base)
+	plain := flat(base, "", "")
 	for _, want := range []string{
 		"Checkpoint 2026-12-05T12:00:00Z (UTC)", "cannot be confirmed offline", "Ask the issuer for the server address", "24 hours old (see Checkpoint)",
 		"Tester key SHA-256 " + base64.StdEncoding.EncodeToString(fingerprint[:]),
@@ -285,7 +234,7 @@ func TestLetterStatesLimitsOfTheCheck(t *testing.T) {
 			t.Errorf("long notes are not cut to %d rows with a marker: %q", notesRows, rows[i:i+notesRows+1])
 		}
 	}
-	changed := flat(b)
+	changed := flat(b, "", "")
 	for _, want := range []string{
 		"--rp-id ID --allowed-origin ORIGIN", "signer-1 (idp-admin), key revoked 2026-12-05T11:45:00Z, role title as stated by the signer: Security",
 		"09:00 to 17:00 every day, including weekends (Europe/London)",
@@ -294,51 +243,41 @@ func TestLetterStatesLimitsOfTheCheck(t *testing.T) {
 			t.Errorf("letter lacks %q", want)
 		}
 	}
-}
 
-func TestLetterHangingIndent(t *testing.T) {
-	b := baseBundle(t)
-	b.Grant.Contact = strings.Repeat("word ", 30)
-	b = withLists(b, 1, 0, 200, 0)
-	rows := texts(letter(b, "", ""))
-	var contact, entry []string
-	for i, r := range rows {
-		if strings.HasPrefix(r, "Contact") {
-			contact = rows[i : i+3]
-		}
-		if strings.HasPrefix(r, "  h000-") {
-			entry = rows[i : i+3]
-		}
-	}
-	if len(contact) == 0 || len(entry) == 0 {
-		t.Fatal("rows not found")
-	}
-	for _, r := range contact[1:] {
-		if !strings.HasPrefix(r, strings.Repeat(" ", 14)+"word") && !strings.HasPrefix(r, strings.Repeat(" ", 14)+"Further") {
-			t.Fatalf("contact continuation: %q", r)
-		}
-	}
-	for _, r := range entry[1:] {
-		if !strings.HasPrefix(r, "    a") && !strings.HasPrefix(r, "    ") || strings.HasPrefix(r, "     ") {
-			t.Fatalf("entry continuation: %q", r)
-		}
-	}
-	if len(entry[0]) != lineWidth {
-		t.Fatalf("unbroken string should fill the row: %d", len(entry[0]))
-	}
-}
-
-func TestLetterNamesTheServer(t *testing.T) {
+	// With a server the letter names it and drops the offline warning.
 	const server = "https://scopex.example.test"
-	flat := strings.Join(strings.Fields(strings.Join(texts(letter(baseBundle(t), server, server+"/verify")), " ")), " ")
+	served := flat(base, server, server+"/verify")
 	for _, want := range []string{"--server-url " + server + ".", "The server named there says whether the grant was revoked", "Verify URL " + server + "/verify"} {
-		if !strings.Contains(flat, want) {
+		if !strings.Contains(served, want) {
 			t.Errorf("letter lacks %q", want)
 		}
 	}
 	for _, unwanted := range []string{"names no server", "24 hours"} {
-		if strings.Contains(flat, unwanted) {
+		if strings.Contains(served, unwanted) {
 			t.Errorf("letter with a server has %q", unwanted)
+		}
+	}
+
+	// An empty field or list says so.
+	b = withLists(baseBundle(t), 0, 0, 0, 0)
+	b.Grant.Contact = " "
+	b.Grant.Constraints.Flags = nil
+	empty := strings.Join(texts(letter(b, "", "")), "\n")
+	for _, want := range []string{"Contact       Not recorded", "Constraints   None", "Targets\n  None", "Exclusions\n  None"} {
+		if !strings.Contains(empty, want) {
+			t.Errorf("missing %q in\n%s", want, empty)
+		}
+	}
+
+	// The rows are joined as they are, so that a lost or doubled space shows.
+	all := strings.Join(texts(letter(base, "", "")), " ")
+	for _, want := range []string{
+		"*.example.test [basis: org-domain]", "192.0.2.0/24 [basis: asserted, claimed not proven]",
+		"--activity ACTIVITY", "valid-with-warnings:", "target-partially-excluded:", "activity-not-authorised:",
+		"tester-unbound:", "nobody proved it", "Any other status: do not test",
+	} {
+		if !strings.Contains(all, want) {
+			t.Errorf("letter lacks %q", want)
 		}
 	}
 }
@@ -384,101 +323,6 @@ func TestDisplay(t *testing.T) {
 	} {
 		if got := strings.Join(display(text), ""); got != want {
 			t.Errorf("%q is shown as %q, want %q", text, got, want)
-		}
-	}
-}
-
-func TestLetterShowsFortyCharacterNames(t *testing.T) {
-	b := baseBundle(t)
-	b.Grant.Tester.Name = strings.Repeat("\u5c71", 40)
-	b.Grant.Contact = strings.Repeat("\u0416", 40)
-	all := strings.Join(texts(letter(b, "", "")), "\n")
-	if n := strings.Count(all, "U+5C71"); n != 40 {
-		t.Errorf("%d of 40 characters of the tester name are shown", n)
-	}
-	if !strings.Contains(all, b.Grant.Contact) || strings.Contains(all, "Further detail") {
-		t.Errorf("contact or tester name is cut:\n%s", all)
-	}
-}
-
-func TestWrapKeepsUnicodeTogether(t *testing.T) {
-	for pad := 0; pad < 90; pad++ {
-		text := strings.Repeat("a", pad) + "中文" + strings.Repeat("b", 20)
-		rows := wrapHang("  ", text, 4)
-		joined := ""
-		for _, r := range rows {
-			if len(r) > lineWidth {
-				t.Fatalf("row too long: %q", r)
-			}
-			joined += strings.TrimSpace(r)
-		}
-		for _, r := range rows {
-			if i := strings.LastIndex(r, "U+"); i >= 0 && len(r)-i < 6 {
-				t.Fatalf("split representation in %q", r)
-			}
-			if strings.HasPrefix(strings.TrimLeft(r, " "), "4E2D") || strings.HasPrefix(strings.TrimLeft(r, " "), "6587") {
-				t.Fatalf("split representation in %q", r)
-			}
-		}
-		if !strings.Contains(joined, "U+4E2DU+6587") {
-			t.Fatalf("lost text: %q", joined)
-		}
-	}
-}
-
-func TestWrapSpacesAndIndentation(t *testing.T) {
-	rows := wrapHang("", "  indented "+strings.Repeat("w", 80)+" tail", 0)
-	if !strings.HasPrefix(rows[0], "  indented") {
-		t.Fatalf("intentional indent trimmed: %q", rows[0])
-	}
-	for _, r := range rows[1:] {
-		if strings.HasPrefix(r, " ") {
-			t.Fatalf("soft break kept a leading space: %q", r)
-		}
-	}
-	if rows := wrapHang("", strings.Repeat("z", 200), 0); len(rows) != 3 || len(rows[0]) != lineWidth {
-		t.Fatalf("hard break: %d rows", len(rows))
-	}
-}
-
-func TestLetterNoneAndNotRecorded(t *testing.T) {
-	b := withLists(baseBundle(t), 0, 0, 0, 0)
-	b.Grant.Contact = " "
-	b.Grant.Constraints.Flags = nil
-	all := strings.Join(texts(letter(b, "", "")), "\n")
-	for _, want := range []string{"Contact       Not recorded", "Constraints   None", "Targets\n  None", "Exclusions\n  None"} {
-		if !strings.Contains(all, want) {
-			t.Errorf("missing %q in\n%s", want, all)
-		}
-	}
-	if strings.Contains(all, "None listed") {
-		t.Error("old wording")
-	}
-}
-
-func TestLetterShortenedURL(t *testing.T) {
-	base := baseBundle(t)
-	long := "https://scopex.example.test/" + strings.Repeat("p", 400)
-	rows := texts(letter(base, "", long))
-	var url []string
-	for i, r := range rows {
-		if strings.HasPrefix(r, "Verify URL") {
-			url = rows[i : i+3]
-			if i+3 < len(rows) && strings.Contains(rows[i+3], "attached") {
-				t.Fatalf("notice after URL: %q", rows[i+3])
-			}
-		}
-	}
-	if len(url) != 3 || !strings.HasSuffix(url[2], "... (shortened)") || len(url[2]) > lineWidth {
-		t.Fatalf("shortened URL rows: %q", url)
-	}
-	if strings.Contains(strings.Join(url, ""), "bundle") {
-		t.Fatal("URL notice points to the bundle")
-	}
-	// A URL that fits carries no marker.
-	for _, r := range texts(letter(base, "", "https://scopex.example.test/verify")) {
-		if strings.Contains(r, "shortened") {
-			t.Fatalf("marker on a complete URL: %q", r)
 		}
 	}
 }

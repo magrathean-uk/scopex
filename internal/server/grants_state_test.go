@@ -151,6 +151,12 @@ func TestStoredApprovalEndsWithItsAuthority(t *testing.T) {
 		"blocked": func(f *httpFixture) {
 			f.exec(`UPDATE server_members SET blocked=1 WHERE principal IN (SELECT principal FROM server_approvals)`)
 		},
+		"key revoked": func(f *httpFixture) {
+			alice := f.login("alice")
+			for id := range f.listKeys(alice, "") {
+				expect(f.t, f.org(alice, http.MethodPost, "/v1/org/keys/"+id+"/revoke", nil), http.StatusOK)
+			}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newServer(t, nil, Options{})

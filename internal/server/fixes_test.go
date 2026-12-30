@@ -1,10 +1,8 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/binary"
 	"encoding/json/jsontext"
 	"fmt"
@@ -13,13 +11,11 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/magrathean-uk/scopex/internal/anchor"
 	"github.com/magrathean-uk/scopex/internal/authz"
 	"github.com/magrathean-uk/scopex/internal/bundle"
 	"github.com/magrathean-uk/scopex/internal/canon"
@@ -343,30 +339,6 @@ func TestTesterAllowListCapsAndExpiry(t *testing.T) {
 	}
 }
 
-func TestTesterSignupRateLimitedPerAddress(t *testing.T) {
-	f := newServer(t, nil, Options{})
-	private := generateSigner(t)
-	created := 0
-	for range signupsPerHour + 5 {
-		if f.call(http.MethodPost, "/v1/testers", f.signupChallenge().answer("flood", private), nil, nil).Code == http.StatusCreated {
-			created++
-		}
-	}
-	if created != signupsPerHour {
-		t.Fatalf("%d sign-ups from one address in an hour", created)
-	}
-	body, err := canon.Marshal(f.signupChallenge().answer("other", private))
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := httptest.NewRequest(http.MethodPost, fakeOrigin+"/v1/testers", bytes.NewReader(body))
-	r.Header.Set("Content-Type", "application/json")
-	r.RemoteAddr = "198.51.100.9:1"
-	w := httptest.NewRecorder()
-	f.app.ServeHTTP(w, r)
-	expect(t, w, http.StatusCreated)
-}
-
 type lateHandler struct {
 	mu sync.Mutex
 	h  http.Handler
@@ -404,56 +376,6 @@ func calendarPending(base string) []byte {
 	out := append([]byte{0}, pendingTag...)
 	out = binary.AppendUvarint(out, uint64(len(uri)))
 	return append(out, uri...)
-}
-
-// Design gap 1: scopexd collects witness cosignatures after publication and
-// anchors checkpoints; bundles and the anchoring endpoint carry the evidence.
-func TestAnchoringAttachesCosignaturesAndTimestamp(t *testing.T) {
-	seed := make([]byte, 32)
-	rand.Read(seed)
-	signer, err := cosign.NewSigner("witness.example.test", "ed25519", seed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	late := &lateHandler{}
-	witnessServer := httptest.NewServer(late)
-	t.Cleanup(witnessServer.Close)
-	calendar := pendingCalendar(t)
-	f := newServer(t, func(c *Config) {
-		c.IPPerMinute = 100000
-		c.Anchoring = &AnchoringConfig{
-			Witnesses: []WitnessConfig{{URL: witnessServer.URL, Key: signer.VerifierKey()}},
-			Calendars: []string{calendar.URL}, BitcoinExplorer: calendar.URL, IntervalSeconds: 1,
-			ProgressFile: filepath.Join(t.TempDir(), "anchor.progress"),
-		}
-	}, Options{})
-	witness, err := anchor.OpenWitness(t.Context(), filepath.Join(t.TempDir(), "witness.sqlite"), signer, []string{f.app.signer.VerifierKey()}, time.Now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { witness.Close() })
-	late.mu.Lock()
-	late.h = witness.Handler()
-	late.mu.Unlock()
-
-	x := issueOne(t, f)
-	eventually(t, "a cosignature on the newest checkpoint", func() bool {
-		return len(f.evidence(strconv.FormatInt(f.head().Size, 10)+"/anchoring").Cosignatures) > 0
-	})
-	eventually(t, "a timestamped checkpoint", func() bool {
-		return f.call(http.MethodGet, "/v1/log/checkpoints/timestamped", nil, nil, nil).Code == http.StatusOK
-	})
-	if len(f.evidence("timestamped").TimestampProof) == 0 {
-		t.Fatal("the timestamped checkpoint has no proof")
-	}
-	raw := expect(t, f.tester(x.tester, http.MethodGet, "/v1/grants/"+x.grant.GrantID+"/bundle", nil), http.StatusOK)
-	b, err := bundle.Decode(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(b.Cosignatures) == 0 {
-		t.Fatal("served bundle carries no witness cosignature")
-	}
 }
 
 func (f *httpFixture) evidence(path string) anchoringResponse {

@@ -142,6 +142,9 @@ func TestVersionOneStaysReadable(t *testing.T) {
 	if err != nil || g.V != grant.LegacyVersion || digest != log.entries[2].GrantDigest {
 		t.Fatalf("version %d, digest matches the log: %t, error %v", g.V, digest == log.entries[2].GrantDigest, err)
 	}
+	if g.CheckIssuable() == nil {
+		t.Error("a version 1 grant can still be issued")
+	}
 
 	_, public := logKeys(t)
 	policy := Policy{LogOrigin: fixtureOrigin, LogVerifierKey: public, Activity: grant.Recon}

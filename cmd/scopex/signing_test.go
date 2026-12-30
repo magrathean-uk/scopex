@@ -97,12 +97,20 @@ func TestInvisibleTextIsShownAndNotSigned(t *testing.T) {
 	}
 }
 
+// The log has no checkpoint yet, so the store takes a grant for any origin and
+// only the command's own check can refuse this one.
 func TestIssueRefusesAGrantForAnotherLog(t *testing.T) {
-	w := newWorkspace(t)
+	w := workspace{t: t, dir: t.TempDir()}
+	db := w.path("log.sqlite")
+	w.keygen("signer", "signer")
+	w.keygen("tester", "tester")
+	w.keygen("log", "log", "-origin", testOrigin)
+	w.run(0, "org", "add", "-create", "-db", db, "-org", "demo", "-domains", "example.test", "-evidence", w.write("evidence", testEvidence))
+	w.run(0, "key", "add", "-db", db, "-org", "demo", "-key-id", "key-1", "-public", w.path("signer.pub"), "-assurance", "idp-admin")
 	leaves := w.leaves()
 	w.openGrant("elsewhere.json", "-origin", "other.example.test")
 	w.sign("elsewhere.json", "elsewhere.sig")
-	if errOut := w.issue(2, "elsewhere.json", "elsewhere.sig", "elsewhere-bundle.json"); !strings.Contains(errOut, "another log") {
+	if errOut := w.issue(2, "elsewhere.json", "elsewhere.sig", "elsewhere-bundle.json"); !strings.Contains(errOut, "made for another log than this log key") {
 		t.Errorf("stderr %q", errOut)
 	}
 	if w.leaves() != leaves {
@@ -442,6 +450,31 @@ func TestLogProofs(t *testing.T) {
 		out, errOut := w.run(tc.code, args...)
 		if want := []string{"valid\n", "invalid\n", ""}[tc.code]; out != want || !strings.Contains(errOut, tc.stderr) {
 			t.Errorf("%s: stdout %q, stderr %q", tc.name, out, errOut)
+		}
+	}
+
+	// The origin comes from the log key: another one is refused, and so is a
+	// file that holds no log key.
+	check := []string{"log", "verify-consistency", "-old", w.path("old.note"), "-new", w.path("signed.note"), "-proof", w.path("proof")}
+	for _, args := range [][]string{
+		{"-log-public-key", w.path("log.pub"), "-origin", localOrigin},
+		{"-log-public-key", w.path("log.pub"), "-origin", ""},
+		{"-log-public-key", w.path("tester.pub")},
+	} {
+		if out, errOut := w.run(2, append(check, args...)...); out != "" || errOut == "" {
+			t.Errorf("%q: stdout %q, stderr %q", args, out, errOut)
+		}
+	}
+
+	// The proof is JSON anyway, so --json changes nothing, and the file holds
+	// the same bytes.
+	for _, query := range [][]string{{"-index", "1"}, {"-from", "2"}} {
+		args := append([]string{"log", "prove", "-db", db}, query...)
+		file := "printed" + query[0]
+		plain, notes := w.run(0, append(args, "-out", w.path(file))...)
+		asJSON, sameNotes := w.run(0, append(args, "--json")...)
+		if plain != asJSON || notes != sameNotes || plain != string(w.read(file))+"\n" || !strings.HasPrefix(plain, "{") {
+			t.Errorf("%v: %q, with --json %q; stderr %q and %q", query, plain, asJSON, notes, sameNotes)
 		}
 	}
 }

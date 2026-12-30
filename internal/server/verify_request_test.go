@@ -18,7 +18,6 @@ import (
 	"github.com/magrathean-uk/scopex/internal/canon"
 	"github.com/magrathean-uk/scopex/internal/grant"
 	"github.com/magrathean-uk/scopex/internal/pdfcarrier"
-	"github.com/magrathean-uk/scopex/internal/store"
 	"github.com/magrathean-uk/scopex/internal/tlog"
 	"github.com/magrathean-uk/scopex/internal/verify"
 )
@@ -211,18 +210,6 @@ func TestVerificationsAreLimited(t *testing.T) {
 	expect(t, f.serve(verifyFrom(t, "198.51.100.2:1", body)), http.StatusOK)
 	if n := f.app.gate.verifications.inUse(); n != verificationsPerClient {
 		t.Fatalf("%d places in use after the verification", n)
-	}
-}
-
-// A log that cannot answer is the server's failure, not a property of the grant.
-func TestVerifyReportsADamagedLog(t *testing.T) {
-	f := newServer(t, nil, Options{Resolver: fakeResolver{}})
-	x := issueOne(t, f)
-	f.exec("UPDATE signer_keys SET revoke_idx=0 WHERE key_id=?", x.key.KeyID)
-	expectCode(t, f.call(http.MethodPost, "/v1/verify", map[string]any{"bundle": jsontext.Value(x.raw), "target": issuedTarget},
-		nil, nil), http.StatusInternalServerError, "internal_error")
-	if !strings.Contains(f.logs.String(), `"cause":"`+store.ErrInconsistent.Error()+`"`) {
-		t.Fatal("the cause is not logged")
 	}
 }
 

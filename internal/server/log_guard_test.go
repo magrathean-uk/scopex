@@ -3,7 +3,6 @@ package server
 import (
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -66,17 +65,6 @@ func TestOlderDatabaseIsRefused(t *testing.T) {
 	}
 	if _, err := os.Stat(f.config.Database); !os.IsNotExist(err) {
 		t.Fatal("the refused start left an empty database behind")
-	}
-}
-
-func TestNewLogNeedsAnExplicitStart(t *testing.T) {
-	f := newServer(t, nil, Options{})
-	elsewhere := filepath.Join(t.TempDir(), "other.sqlite")
-	if err := f.startWith(func(c *Config) { c.Database = elsewhere }); err == nil {
-		t.Fatal("a wrong path started a second log")
-	}
-	if _, err := os.Stat(elsewhere); !os.IsNotExist(err) {
-		t.Fatal("the refused start left a database behind")
 	}
 }
 

@@ -76,6 +76,11 @@ func TestOpenRefusesOtherFiles(t *testing.T) {
 			} else if !bytes.Equal(readTest(t, path), before) {
 				t.Error("the file was changed")
 			}
+			// An interrupted creation leaves an empty file, which Create must accept.
+			if tc.name == "empty file" {
+				openTest(t, path, Create)
+				openTest(t, path, Existing)
+			}
 		})
 	}
 }
@@ -87,16 +92,6 @@ func readTest(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return data
-}
-
-// An interrupted creation leaves an empty file, which Create must accept.
-func TestCreateFillsAnEmptyFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "empty.sqlite")
-	if err := os.WriteFile(path, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	openTest(t, path, Create)
-	openTest(t, path, Existing)
 }
 
 // A log of version 1 can hold one domain twice. Reading leaves the file as it

@@ -34,8 +34,21 @@ func TestLoadConfig(t *testing.T) {
 		perMinute         int
 		providers         []string
 		invalid           bool
+		more              func(Config) bool // Settings that only some rows are about.
 	}{
-		{name: "defaults", listen: "127.0.0.1:8080", logOrigin: "scopex", perMinute: 120},
+		{name: "defaults", listen: "127.0.0.1:8080", logOrigin: "scopex", perMinute: 120,
+			more: func(c Config) bool {
+				return c.GrantsPerOrgDay == 500 && c.OrganisationsPerDay == 100 && c.AuditRetentionDays == 0 &&
+					c.MinFreeBytes == 256<<20 && !c.InitLog
+			}},
+		{name: "limits from variables", env: map[string]string{
+			"SCOPEXD_GRANTS_PER_ORG_DAY": "7", "SCOPEXD_ORGANISATIONS_PER_DAY": "8", "SCOPEXD_AUDIT_RETENTION_DAYS": "9",
+			"SCOPEXD_MIN_FREE_BYTES": "10", "SCOPEXD_SECRET_FILES_DIR": "/run/secrets",
+		}, listen: "127.0.0.1:8080", logOrigin: "scopex", perMinute: 120,
+			more: func(c Config) bool {
+				return c.GrantsPerOrgDay == 7 && c.OrganisationsPerDay == 8 && c.AuditRetentionDays == 9 &&
+					c.MinFreeBytes == 10 && c.SecretFilesDir == "/run/secrets"
+			}},
 		{name: "file", file: file, listen: "127.0.0.1:9000", logOrigin: "from-file", perMinute: 7,
 			providers: []string{"entra", "google"}},
 		{name: "override", file: file, env: map[string]string{"SCOPEXD_LISTEN": "127.0.0.1:9001", "SCOPEXD_IP_PER_MINUTE": "8"},
@@ -74,33 +87,10 @@ func TestLoadConfig(t *testing.T) {
 			if test.name == "provider removed" && cfg.Providers["google"].ClientID != "new" {
 				t.Fatal("the variable did not replace the provider")
 			}
+			if test.more != nil && !test.more(cfg) {
+				t.Fatalf("unexpected settings: %+v", cfg)
+			}
 		})
-	}
-}
-
-func TestConfigDefaults(t *testing.T) {
-	clearEnvironment(t)
-	cfg, err := LoadConfig("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.GrantsPerOrgDay != 500 || cfg.OrganisationsPerDay != 100 || cfg.AuditRetentionDays != 0 ||
-		cfg.MinFreeBytes != 256<<20 || cfg.InitLog {
-		t.Fatalf("unexpected defaults: %+v", cfg)
-	}
-	for name, value := range map[string]string{
-		"SCOPEXD_GRANTS_PER_ORG_DAY": "7", "SCOPEXD_ORGANISATIONS_PER_DAY": "8", "SCOPEXD_AUDIT_RETENTION_DAYS": "9",
-		"SCOPEXD_MIN_FREE_BYTES": "10", "SCOPEXD_SECRET_FILES_DIR": "/run/secrets",
-	} {
-		t.Setenv(name, value)
-	}
-	cfg, err = LoadConfig("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.GrantsPerOrgDay != 7 || cfg.OrganisationsPerDay != 8 || cfg.AuditRetentionDays != 9 ||
-		cfg.MinFreeBytes != 10 || cfg.SecretFilesDir != "/run/secrets" {
-		t.Fatalf("the variables did not apply: %+v", cfg)
 	}
 }
 

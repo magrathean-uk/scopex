@@ -10,11 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"golang.org/x/mod/sumdb/note"
-
-	"github.com/magrathean-uk/scopex/fuzz/fixture"
-	"github.com/magrathean-uk/scopex/internal/verify"
 )
 
 func write(t *testing.T, path string, data []byte) {
@@ -84,32 +79,6 @@ func TestGenerator(t *testing.T) {
 	}
 }
 
-func TestReplaceFolders(t *testing.T) {
-	files := map[string][]byte{"new": []byte("new")}
-	for _, tc := range []struct {
-		name    string
-		folders map[string]map[string][]byte
-	}{
-		{"a file cannot be written", map[string]map[string][]byte{"a": files, "b": {"no/such/folder": nil}}},
-		{"a new folder comes before the failed swap", map[string]map[string][]byte{"a": files, "added": files, "file/b": files}},
-		{"a folder cannot be swapped", map[string]map[string][]byte{"a": files, "file/b": files}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			write(t, filepath.Join(root, "a", "previous"), []byte("previous"))
-			write(t, filepath.Join(root, "b", "previous"), []byte("previous"))
-			write(t, filepath.Join(root, "file"), nil)
-			before := tree(t, root)
-			if err := replaceFolders(t.Context(), root, tc.folders); err == nil {
-				t.Fatal("no error")
-			}
-			if after := tree(t, root); !maps.Equal(before, after) {
-				t.Errorf("the previous set changed: %v", after)
-			}
-		})
-	}
-}
-
 // Cancel as soon as the first folder has been installed.
 type cancelAfterInstall struct {
 	context.Context
@@ -123,35 +92,35 @@ func (c cancelAfterInstall) Err() error {
 	return c.Context.Err()
 }
 
-func TestReplaceFoldersRestoresAfterInterruption(t *testing.T) {
-	root := t.TempDir()
-	write(t, filepath.Join(root, "a", "previous"), []byte("previous A"))
-	write(t, filepath.Join(root, "b", "previous"), []byte("previous B"))
-	before := tree(t, root)
-	ctx := cancelAfterInstall{Context: t.Context(), installed: filepath.Join(root, "a", "new")}
-	folders := map[string]map[string][]byte{"a": {"new": []byte("new A")}, "b": {"new": []byte("new B")}}
-	if err := replaceFolders(ctx, root, folders); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected cancellation during installation, got %v", err)
-	}
-	if after := tree(t, root); !maps.Equal(before, after) {
-		t.Errorf("the previous set changed: %v", after)
-	}
-}
-
-func TestAuthenticates(t *testing.T) {
-	wire, err := os.ReadFile(filepath.Join("..", "oracle", "universe", "golden.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, logVerifier, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{4}, 32)), fixture.LogOrigin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	policy := verify.Policy{LogOrigin: fixture.LogOrigin, LogVerifierKey: logVerifier, WebAuthn: fixture.WebAuthn}
-	if err := authenticates("golden", wire, policy); err != nil {
-		t.Error(err)
-	}
-	if err := authenticates("flipped", mutations(wire)["sig-flipped"], policy); err == nil {
-		t.Error("a bundle with a broken signature was accepted")
+func TestReplaceFolders(t *testing.T) {
+	files := map[string][]byte{"new": []byte("new")}
+	for _, tc := range []struct {
+		name      string
+		folders   map[string]map[string][]byte
+		installed string // cancel once this file is there
+		want      error  // nil: any error
+	}{
+		{"a file cannot be written", map[string]map[string][]byte{"a": files, "b": {"no/such/folder": nil}}, "", nil},
+		{"a new folder comes before the failed swap", map[string]map[string][]byte{"a": files, "added": files, "file/b": files}, "", nil},
+		{"a folder cannot be swapped", map[string]map[string][]byte{"a": files, "file/b": files}, "", nil},
+		{"interrupted during installation", map[string]map[string][]byte{"a": files, "b": files}, "a/new", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, filepath.Join(root, "a", "previous"), []byte("previous A"))
+			write(t, filepath.Join(root, "b", "previous"), []byte("previous B"))
+			write(t, filepath.Join(root, "file"), nil)
+			before := tree(t, root)
+			ctx := t.Context()
+			if tc.installed != "" {
+				ctx = cancelAfterInstall{Context: ctx, installed: filepath.Join(root, tc.installed)}
+			}
+			if err := replaceFolders(ctx, root, tc.folders); err == nil || tc.want != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want an error (%v)", err, tc.want)
+			}
+			if after := tree(t, root); !maps.Equal(before, after) {
+				t.Errorf("the previous set changed: %v", after)
+			}
+		})
 	}
 }

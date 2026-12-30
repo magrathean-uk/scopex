@@ -141,18 +141,32 @@ func TestOpenTimestampsRejectsReorderedOperations(t *testing.T) {
 		t.Fatal("reordered commitment operations verified")
 	}
 	var tooDeep []byte
+	deep := digest
 	for range maxProofDepth + 1 {
 		tooDeep = append(tooDeep, otsSHA256)
+		deep = sha256.Sum256(deep[:])
 	}
-	for _, invalid := range [][]byte{
-		proof(tooDeep),
-		proof([]byte{otsAppend, 0x81, 0, 'A', otsSHA256}), // Noncanonical varuint.
-		proof([]byte{otsAppend, 0}),
-		proof([]byte{otsFork, otsFork}),
-		proof([]byte{otsAppend, 0xff, 0xff, 0x7f}),
+	long := bytes.Repeat([]byte{'A'}, maxOperationData)
+	// Each header holds what a parser without the check would compute, so that the
+	// check alone refuses the proof and not a Merkle root that does not match.
+	for _, test := range []struct {
+		name       string
+		operations []byte
+		root       [32]byte
+	}{
+		{"too deep", tooDeep, deep},
+		{"noncanonical varuint", []byte{otsAppend, 0x81, 0, 'A', otsSHA256}, sha256.Sum256(append(bytes.Clone(digest[:]), 'A'))},
+		{"empty operand", []byte{otsAppend, 0}, digest},
+		// Without the second marker these are two attestations of the digest.
+		{"repeated fork marker", append([]byte{otsFork, otsFork}, testAttestation(bitcoinTag, binary.AppendUvarint(nil, height+1))...), digest},
+		// The bytes are not there, so no parser computes anything from them.
+		{"operand past the end", []byte{otsAppend, 0xff, 0xff, 0x7f}, digest},
+		{"message past the limit", slices.Concat(binary.AppendUvarint([]byte{otsAppend}, maxOperationData), long, []byte{otsSHA256}),
+			sha256.Sum256(slices.Concat(digest[:], long))},
 	} {
-		if _, err := VerifyTimestamp(t.Context(), invalid, digest, headers); err == nil {
-			t.Fatal("malformed operations verified")
+		block := testHeaders{height: commitmentHeader(test.root)}
+		if _, err := VerifyTimestamp(t.Context(), proof(test.operations), digest, block); err == nil {
+			t.Errorf("%s: malformed operations verified", test.name)
 		}
 	}
 }
@@ -519,34 +533,31 @@ func TestUpgradeSeparatesOutagesFromPendingProofs(t *testing.T) {
 	if err := AnchorOnce(t.Context(), s, config); err != nil {
 		t.Fatalf("proof did not survive the outages: %v", err)
 	}
-}
 
-// partialOutage has one calendar that still waits and one that is down.
-type partialOutage struct{}
-
-func (partialOutage) Submit(_ context.Context, base string, _ [32]byte) ([]byte, error) {
-	return pendingTree(base), nil
-}
-
-func (partialOutage) Lookup(_ context.Context, base string, _ []byte) ([]byte, error) {
-	if base == "https://down.example.test" {
-		return nil, errors.New("calendar returned HTTP 503")
-	}
-	return nil, ErrTimestampPending
-}
-
-func TestUpgradeReportsOutageBesidePendingProof(t *testing.T) {
-	client, err := NewTimestampClient([]string{"https://down.example.test", "https://waiting.example.test"}, nil, partialOutage{})
+	// A calendar that still waits must not hide that another one is down. The proof
+	// names the one that is down first, so it is also the first to be looked up.
+	const down, waiting = "https://down.example.test", "https://waiting.example.test"
+	lookups := 0
+	client, err = NewTimestampClient([]string{down, waiting}, nil, testCalendar{
+		submit: func([32]byte) ([]byte, error) {
+			return slices.Concat([]byte{otsFork}, pendingTree(down), pendingTree(waiting)), nil
+		},
+		lookup: func([]byte) ([]byte, error) {
+			if lookups++; lookups == 1 {
+				return nil, errors.New("calendar returned HTTP 503")
+			}
+			return nil, ErrTimestampPending
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest := canon.Sum([]byte("checkpoint"))
 	submission, err := client.Submit(t.Context(), digest, testHeaders{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _, err = client.Upgrade(t.Context(), submission.Proof, digest, testHeaders{})
-	if !errors.Is(err, ErrTimestampPending) || !errors.Is(err, ErrCalendar) || !strings.Contains(err.Error(), "HTTP 503") {
+	if lookups != 2 || !errors.Is(err, ErrTimestampPending) || !errors.Is(err, ErrCalendar) || !strings.Contains(err.Error(), "HTTP 503") {
 		t.Fatalf("a pending proof hid the calendar outage: %v", err)
 	}
 }
